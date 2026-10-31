@@ -25,7 +25,7 @@ import { installInboundTtlRpc } from './inbound-ttl-rpc.mjs';
 import { installSidebarSettingsRpc } from './sidebar-settings.mjs';
 import { installInjectedContext } from './injected-context.mjs';
 import { installSessionSyncCoordinator } from './session-sync-coordinator.mjs';
-import { installWorkspaceNotifier } from './workspace-notifier.mjs';
+import { installWorkspaceNotifier, scheduleStartupNotice } from './workspace-notifier.mjs';
 import { installSessionTitlePrefix } from './session-title-prefix.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
 
@@ -61,6 +61,7 @@ export function createImHostPlugin(internals = {}) {
     ?? installSessionSyncCoordinator;
   const startWorkspaceNotifier = internals.installWorkspaceNotifier
     ?? installWorkspaceNotifier;
+  const startStartupNotice = internals.scheduleStartupNotice ?? scheduleStartupNotice;
   const makeDeliveryService = internals.createDeliveryService ?? createDeliveryService;
   const startFeishu = internals.applyFeishu ?? applyFeishu;
   const startWeixin = internals.applyWeixin ?? applyWeixin;
@@ -265,6 +266,9 @@ export function createImHostPlugin(internals = {}) {
         // which is created before the channels and stays the same object.
         deliveryService.workspaceQuestions = notifier;
         installDsBotQuestionSync(ctx, deliveryService, { logger });
+        // Best-effort one-shot: a freshly booted DSH host may greet the bots
+        // that checked the startup event. Fire-and-forget; it never throws.
+        void startStartupNotice(deliveryService, { logger });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate Session sync; continuing with channels', error);
       }

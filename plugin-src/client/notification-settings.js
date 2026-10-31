@@ -6,6 +6,7 @@ const EVENT_OPTIONS = Object.freeze([
   Object.freeze({ key: 'completed', label: '任务完成', hint: '回合正常结束时发送最终回复' }),
   Object.freeze({ key: 'failed', label: '异常结束', hint: '出错、被阻断或中断时发送原因' }),
   Object.freeze({ key: 'question', label: '交互提问', hint: '需要补充信息时发到聊天，可直接回复作答' }),
+  Object.freeze({ key: 'startup', label: 'DSH 启动', hint: 'DSH 宿主启动完成后通知（与工作区无关，按机器人勾选生效）' }),
 ]);
 
 export function notificationEventsEnabled(events) {
@@ -41,7 +42,7 @@ function Button({ children, kind = 'secondary', ...props }) {
 function useNotificationConfig({ account, rpcCall }) {
   const [phase, setPhase] = React.useState('loading');
   const [error, setError] = React.useState(null);
-  const [events, setEvents] = React.useState({ completed: false, failed: false, question: false });
+  const [events, setEvents] = React.useState({ completed: false, failed: false, question: false, startup: false });
   const [workspaces, setWorkspaces] = React.useState([]);
   const [directories, setDirectories] = React.useState([]);
   const [selectedTargets, setSelectedTargets] = React.useState([]);
@@ -61,7 +62,7 @@ function useNotificationConfig({ account, rpcCall }) {
       ]);
       if (!mounted.current) return;
       const config = settings?.config ?? {};
-      setEvents({ completed: false, failed: false, question: false, ...(config.events ?? {}) });
+      setEvents({ completed: false, failed: false, question: false, startup: false, ...(config.events ?? {}) });
       setWorkspaces(Array.isArray(config.workspaces) ? config.workspaces : []);
       setDirectories(Array.isArray(config.directories) ? config.directories : []);
       setSelectedTargets(Array.isArray(config.targets) ? config.targets : []);

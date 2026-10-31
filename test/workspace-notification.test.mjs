@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -8,7 +8,7 @@ import { BotWorkspaceStore, CURRENT_DOCUMENT_VERSION } from '../src/channels/sha
 import { workspaceMatchesBinding } from '../src/channels/shared/workspace-binding.mjs';
 import { createDeliveryAdapter } from '../plugin-src/host/delivery-adapter.mjs';
 import { createDeliveryService } from '../plugin-src/host/delivery-service.mjs';
-import { createWorkspaceNotifier } from '../plugin-src/host/workspace-notifier.mjs';
+import { createWorkspaceNotifier, scheduleStartupNotice } from '../plugin-src/host/workspace-notifier.mjs';
 
 async function storeWithBot() {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-im-notification-'));
@@ -28,12 +28,12 @@ test('notification config persists and reloads at the current document version',
     directories: [join(workspace, 'nested')],
     targets: ['tgt_one'],
   });
-  assert.deepEqual(saved.events, { completed: true, failed: false, question: true });
+  assert.deepEqual(saved.events, { completed: true, failed: false, question: true, startup: false });
   assert.deepEqual(saved.workspaces, [workspace]);
 
   const document = JSON.parse(await readFile(path, 'utf8'));
   assert.equal(document.version, CURRENT_DOCUMENT_VERSION);
-  assert.deepEqual(document.notifications['bot-a'].events, { completed: true, failed: false, question: true });
+  assert.deepEqual(document.notifications['bot-a'].events, { completed: true, failed: false, question: true, startup: false });
 
   const reloaded = new BotWorkspaceStore(path, { defaultWorkspace: workspace });
   await reloaded.load();
@@ -297,4 +297,142 @@ test('notification targets resolve through exact and folder bindings and deliver
   assert.equal(sends.length, 1);
   assert.equal(sends[0][0], 'bot_one');
   assert.equal(sends[0][2], '任务通知');
+});
+
+test('startup event persists as a pure additive key and old documents still load', async () => {
+  const { path, workspace, store } = await storeWithBot();
+  const saved = await store.setNotification('bot-a', {
+    events: { startup: true },
+    workspaces: [],
+    directories: [],
+    targets: [],
+  });
+  assert.deepEqual(saved.events, { completed: false, failed: false, question: false, startup: true });
+  const document = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(document.version, CURRENT_DOCUMENT_VERSION);
+
+  // 旧 v6 文档的 events 没有 startup 键：加载不受影响，读取时补全为 false。
+  delete document.notifications['bot-a'].events.startup;
+  await writeFile(path, `${JSON.stringify(document, null, 2)}\n`);
+  const reloaded = new BotWorkspaceStore(path, { defaultWorkspace: workspace });
+  await reloaded.load();
+  assert.deepEqual(reloaded.notificationFor('bot-a').events,
+    { completed: false, failed: false, question: false, startup: false });
+
+  // startup 键在白名单内；未列入的键依旧整份拒绝。
+  await assert.rejects(store.setNotification('bot-a', { events: { done: true } }));
+});
+
+function startupAdapter(channel, notificationFor, listDeliveryTargets) {
+  return createDeliveryAdapter({
+    channel,
+    workspaces: {
+      has: () => true,
+      listBotIds: () => ['bot_one', 'bot_two'],
+      listNotificationBots: () => ['bot_one', 'bot_two'],
+      notificationFor,
+      listDeliveryTargets,
+      listSessionSyncTargets: () => [],
+      listDsBotBindings: () => [],
+      dsBotConversationKeys: () => [],
+    },
+    coreController: {
+      async sendProactiveText(...args) { return { sent: true, args }; },
+    },
+    stateFor: async () => ({ snapshot: () => ({ sessions: {} }) }),
+  });
+}
+
+test('startup targets enumerate opted-in bots without workspace bindings and dedupe', async () => {
+  const service = createDeliveryService();
+  // bot_one 勾选 startup（指定 tgt_one），无任何工作区绑定；bot_two 未勾选。
+  service.registerAdapter(startupAdapter('telegram',
+    (botId) => ({
+      events: { completed: false, failed: false, question: false, startup: botId === 'bot_one' },
+      workspaces: [],
+      directories: [],
+      targets: botId === 'bot_one' ? ['tgt_one'] : [],
+    }),
+    () => [
+      { targetId: 'tgt_one', kind: 'chat', route: { chatId: '100' } },
+      { targetId: 'tgt_two', kind: 'chat', route: { chatId: '200' } },
+      { targetId: 'tgt_three', kind: 'chat', route: { chatId: '300' } },
+    ]));
+  // 同一 bot_one+tgt_one 也出现在另一渠道（全部目标），按 bot+target 去重后只保留一份。
+  service.registerAdapter(startupAdapter('slack',
+    (botId) => ({
+      events: { completed: false, failed: false, question: false, startup: botId === 'bot_one' },
+      workspaces: [],
+      directories: [],
+      targets: [],
+    }),
+    () => [
+      { targetId: 'tgt_one', kind: 'chat', route: { chatId: '100' } },
+      { targetId: 'tgt_two', kind: 'chat', route: { chatId: '200' } },
+    ]));
+  const matches = await service.listStartupNotificationTargets();
+  // telegram 只给出 bot_one 勾选的 tgt_one；slack 的 bot_one 未勾选目标 → 全部目标，
+  // 其中 tgt_one 与 telegram 重复被按 bot+target 去重；未勾选 startup 的 bot_two 不出现。
+  assert.deepEqual(matches.map((match) => [match.channel, match.botId, match.targetId]), [
+    ['telegram', 'bot_one', 'tgt_one'],
+    ['slack', 'bot_one', 'tgt_two'],
+  ]);
+});
+
+function startupService({ targets, failTargetId } = {}) {
+  const sends = [];
+  const warnings = [];
+  const service = {
+    listStartupNotificationTargets: async () => targets,
+    sendWorkspaceNotice: async (botId, target, text) => {
+      if (failTargetId !== undefined && target.targetId === failTargetId) {
+        throw Object.assign(new Error('channel down'), { code: 'delivery-failed' });
+      }
+      sends.push({ botId, targetId: target.targetId, text });
+      return { sent: true };
+    },
+  };
+  return { service, sends, warnings, logger: { warn: (message) => warnings.push(message) } };
+}
+
+test('startup notice stays silent for a stale mount or without opted-in bots', async () => {
+  const { service, sends } = startupService({
+    targets: [{ channel: 'telegram', botId: 'bot_one', targetId: 'tgt_one', target: { targetId: 'tgt_one', kind: 'chat', route: { chatId: '100' } } }],
+  });
+  // 插件被重挂进已运行 2 分钟以上的宿主：不是「DSH 启动」，连枚举都不发生。
+  assert.equal(await scheduleStartupNotice(service, { uptime: () => 120, delayMs: 1, unrefTimer: false }), null);
+  assert.equal(sends.length, 0);
+  // 没有机器人勾选 startup：不发、不定时。
+  const idle = startupService({ targets: [] });
+  assert.equal(await scheduleStartupNotice(idle.service, { uptime: () => 5, delayMs: 1, unrefTimer: false }), null);
+  assert.equal(idle.sends.length, 0);
+});
+
+test('startup notice sends once after the grace delay and tolerates a failed target', async () => {
+  const { service, sends, warnings, logger } = startupService({
+    targets: [
+      { channel: 'telegram', botId: 'bot_one', targetId: 'tgt_one', target: { targetId: 'tgt_one', kind: 'chat', route: { chatId: '100' } } },
+      { channel: 'telegram', botId: 'bot_one', targetId: 'tgt_two', target: { targetId: 'tgt_two', kind: 'chat', route: { chatId: '200' } } },
+    ],
+    failTargetId: 'tgt_two',
+  });
+  let unrefCalled = false;
+  let scheduledDelay;
+  await scheduleStartupNotice(service, {
+    logger,
+    uptime: () => 3,
+    delayMs: 1,
+    setTimer: (resolve, ms) => {
+      scheduledDelay = ms;
+      const timer = setTimeout(resolve, ms);
+      // 包装 unref：只记录调用，真实定时器保持引用以便测试等待。
+      return { unref() { unrefCalled = true; } };
+    },
+  });
+  assert.equal(scheduledDelay, 1);
+  assert.equal(unrefCalled, true);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].botId, 'bot_one');
+  assert.match(sends[0].text, /^🚀 DSH 已启动\n时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/u);
+  assert.match(warnings[0], /startup notification delivery failed for 1\/2 target/u);
 });

@@ -507,7 +507,7 @@ export class DeliveryService {
       botId: id,
       channel: adapter.channel,
       config: config ?? {
-        events: { completed: false, failed: false, question: false },
+        events: { completed: false, failed: false, question: false, startup: false },
         workspaces: [],
         directories: [],
         targets: [],
@@ -567,6 +567,55 @@ export class DeliveryService {
           : targets;
         for (const target of selected) {
           if (typeof target?.targetId !== 'string' || typeof target?.kind !== 'string') continue;
+          matches.push({
+            channel: adapter.channel,
+            botId,
+            targetId: target.targetId,
+            target: { targetId: target.targetId, kind: target.kind, route: target.route },
+          });
+        }
+      }
+    }
+    return matches;
+  }
+
+  /**
+   * Every delivery target whose bot selected the startup event. A startup
+   * notice belongs to the DSH host boot, not to any workspace, so bindings
+   * play no role: no workspace match filters the result and an unbound bot
+   * still receives it. Without explicit recipients a bot answers with all of
+   * its delivery targets, and the same bot+target pair seen through two
+   * channels is delivered once.
+   */
+  async listStartupNotificationTargets() {
+    const matches = [];
+    const seen = new Set();
+    for (const { adapter } of this.#adapters.values()) {
+      if (typeof adapter.listNotificationBots !== 'function') continue;
+      let botIds;
+      try {
+        botIds = await adapter.listNotificationBots();
+      } catch {
+        continue;
+      }
+      for (const botId of botIds) {
+        let config;
+        let targets;
+        try {
+          config = await adapter.notificationConfig(botId);
+          if (!config || config.events?.startup !== true) continue;
+          targets = await adapter.listTargets(botId);
+        } catch {
+          continue;
+        }
+        const selected = Array.isArray(config.targets) && config.targets.length > 0
+          ? targets.filter((target) => config.targets.includes(target?.targetId))
+          : targets;
+        for (const target of selected) {
+          if (typeof target?.targetId !== 'string' || typeof target?.kind !== 'string') continue;
+          const key = `${botId}\u0000${target.targetId}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
           matches.push({
             channel: adapter.channel,
             botId,

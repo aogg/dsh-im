@@ -289,7 +289,9 @@ function normalizeNotificationPaths(value, field) {
   return paths;
 }
 
-const NOTIFICATION_EVENTS = Object.freeze(['completed', 'failed', 'question']);
+// 'startup' is workspace-independent: it keys off the bot's checkbox only, so
+// it is a pure additive key and never bumps the document version.
+const NOTIFICATION_EVENTS = Object.freeze(['completed', 'failed', 'question', 'startup']);
 
 function normalizeNotificationConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {

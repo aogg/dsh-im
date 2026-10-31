@@ -12,6 +12,10 @@ const MAX_PROMPT_LENGTH = 120;
 const MAX_SUMMARY_LENGTH = 600;
 /** Session id → first prompt, process-local; a restart simply shows 「—」. */
 const MAX_FIRST_PROMPTS = 500;
+/** A host boot counts only while the process is younger than this. */
+const STARTUP_UPTIME_LIMIT_SECONDS = 120;
+/** Grace delay so the IM channels are connected before the notice goes out. */
+const STARTUP_NOTICE_DELAY_MS = 20_000;
 
 function sessionIdOf(session) {
   const value = session?.id ?? session?.sessionId;
@@ -57,7 +61,8 @@ function promptTextOf(event) {
   return text ? text : null;
 }
 
-function formatLocalTime(ms) {
+/** Shared local-time renderer for every notification body (`时间：` lines). */
+export function formatLocalTime(ms) {
   const date = new Date(ms);
   if (Number.isNaN(date.getTime())) return '—';
   const pad = (value) => String(value).padStart(2, '0');
@@ -136,6 +141,55 @@ function failureText({ label, title, sessionId, firstPrompt, prompt, startedAt, 
     `原因：${kind}`,
     ...(detail === '—' ? [] : [detail]),
   ].join('\n');
+}
+
+/** The startup notice body; same text style as the workspace notices. */
+export function startupNoticeText(now = Date.now()) {
+  return ['🚀 DSH 已启动', `时间：${formatLocalTime(now)}`].join('\n');
+}
+
+/**
+ * Announce one DSH host boot to every bot that checked the startup event. A
+ * plugin re-mounted into a long-running host is not a boot, and with no
+ * subscriber nothing is scheduled at all — no timer, no send. The notice is
+ * workspace-independent (delivered even to unbound bots) and best-effort: a
+ * failed target is warned about, never thrown. The timer is unref'd so a
+ * host shutdown is never delayed by the pending notice. Resolves once the
+ * send pass finished; resolves null when nothing was scheduled.
+ */
+export async function scheduleStartupNotice(deliveryService, {
+  logger = console,
+  uptime = () => process.uptime(),
+  delayMs = STARTUP_NOTICE_DELAY_MS,
+  setTimer = setTimeout,
+  unrefTimer = true,
+} = {}) {
+  // A startup belongs to a freshly booted host; a later plugin reload must
+  // stay silent, so the uptime gate comes before any lookup.
+  if (!(uptime() < STARTUP_UPTIME_LIMIT_SECONDS)) return null;
+  let targets;
+  try {
+    targets = await deliveryService.listStartupNotificationTargets();
+  } catch (error) {
+    logger.warn?.(`[dsh-im] ignored startup notification lookup failure [${error?.code ?? error?.name}]`);
+    return null;
+  }
+  if (targets.length === 0) return null;
+  const text = startupNoticeText();
+  await new Promise((resolve) => {
+    const timer = setTimer(resolve, delayMs);
+    if (unrefTimer && typeof timer?.unref === 'function') timer.unref();
+  });
+  const results = await Promise.allSettled(targets.map((match) => deliveryService.sendWorkspaceNotice(
+    match.botId, match.target, text, { format: 'markdown' },
+  )));
+  const failed = results.filter((result) => result.status === 'rejected');
+  if (failed.length > 0) {
+    logger.warn?.(
+      `[dsh-im] startup notification delivery failed for ${failed.length}/${targets.length} target(s)`,
+    );
+  }
+  return targets.length;
 }
 
 export function createWorkspaceNotifier({

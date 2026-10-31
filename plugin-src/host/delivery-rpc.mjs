@@ -86,7 +86,7 @@ function validNotificationConfig(value) {
   const keys = Object.keys(value);
   if (keys.some((key) => !['events', 'workspaces', 'directories', 'targets'].includes(key))) return false;
   const events = value.events;
-  if (!isRecord(events) || Object.keys(events).some((key) => !['completed', 'failed', 'question'].includes(key))) return false;
+  if (!isRecord(events) || Object.keys(events).some((key) => !['completed', 'failed', 'question', 'startup'].includes(key))) return false;
   if (Object.values(events).some((enabled) => typeof enabled !== 'boolean')) return false;
   for (const field of ['workspaces', 'directories']) {
     const list = value[field];

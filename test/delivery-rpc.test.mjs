@@ -141,3 +141,18 @@ test('delivery RPC uses its own channel and accepts Harness-admitted LAN request
     host: '192.168.1.100:3080', origin: 'http://192.168.1.100:3080',
   }), { ok: true, value: { method: 'listTargets' } });
 });
+
+test('notification.set accepts the startup event key and still rejects unknown keys', async () => {
+  const { service } = serviceFixture();
+  service.setNotification = async () => ({ saved: true });
+  const handle = createDeliveryRpcHandler(service);
+  const payloadWith = (events) => ({
+    botId: 'bot_one',
+    config: { events, workspaces: [], directories: [], targets: [] },
+  });
+  assert.equal((await handle('notification.set', payloadWith({ startup: true }))).ok, true);
+  assert.equal((await handle('notification.set', payloadWith({ completed: true, startup: false }))).ok, true);
+  const rejected = await handle('notification.set', payloadWith({ done: true }));
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.error.code, 'bad-request');
+});

@@ -186,6 +186,8 @@ const EN = Object.freeze({
   '出错、被阻断或中断时发送原因': 'Send the reason when a turn fails, is blocked, or is interrupted',
   '交互提问': 'Interactive questions',
   '需要补充信息时发到聊天，可直接回复作答': 'Send questions to the chat when input is needed; answer right there',
+  'DSH 启动': 'DSH startup',
+  'DSH 宿主启动完成后通知（与工作区无关，按机器人勾选生效）': 'Notify after the DSH host finishes starting (workspace-independent; applies per bot)',
   '绑定工作区': 'Bound workspaces',
   '从工作区列表或文件夹路径绑定；文件夹会自动覆盖其下后续新建的工作区。': 'Bind from the workspace list or a folder path; a folder also covers workspaces created under it later.',
   '绑定后，这些工作区里新开的会话也会自动通知，不必再次配置。': 'Sessions created in these workspaces later are covered automatically; no reconfiguration needed.',
