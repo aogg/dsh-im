@@ -26,6 +26,8 @@ export default {
   '暂时无法获取工作区列表，请稍后重试。':
     'Unable to get the Workspace list right now; please try again later.',
   '当前机器人没有可用的工作区。': 'This bot has no available Workspace.',
+  '当前机器人未绑定工作区，暂不能切换。':
+    'This bot has no bound Workspace, so switching is unavailable.',
   '当前机器人暂不支持按序号选择工作区。':
     'This bot does not support selecting a Workspace by index yet.',
   '工作区序号不存在，请先执行 /workspacelist。':

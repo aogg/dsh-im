@@ -127,6 +127,7 @@ function backButton() {
  *   - workspaces: string[]          (工作区下拉选项)
  *   - workspaceTitles: object      (可选，按绝对路径索引的工作区名称)
  *   - currentWorkspace: string|null (当前工作区,下拉高亮)
+ *   - workspaceSwitchAllowed: boolean (false 时隐藏工作区下拉与工作区列表入口)
  *   - currentSession: {id,title}|null (当前绑定会话,续写目标)
  *   - sessions: {id,title}[]        (最近会话,供会话下拉切换)
  *   - archiveVisible: boolean       (归档显隐开关当前值)
@@ -141,6 +142,7 @@ export function menuCard(ctx) {
     workspaces = [],
     workspaceTitles = {},
     currentWorkspace = null,
+    workspaceSwitchAllowed = true,
     currentSession = null,
     sessions = [],
     archiveVisible = false,
@@ -155,7 +157,9 @@ export function menuCard(ctx) {
 
   const sessionOptions = (Array.isArray(sessions) ? sessions : []).slice(0, 20);
   const hasSessions = sessionOptions.length > 0;
-  const hasWorkspaces = Array.isArray(workspaces) && workspaces.length > 0;
+  // 未绑定工作区的机器人不出现工作区下拉，也不出现工作区列表兜底按钮。
+  const hasWorkspaces = workspaceSwitchAllowed !== false
+    && Array.isArray(workspaces) && workspaces.length > 0;
   const elements = [];
 
   let newSessionLabel = t('🆕 新会话');
@@ -342,7 +346,7 @@ export function menuCard(ctx) {
     newSessionButton.disabled = true;
   }
   elements.push(sessionButtons);
-  if (!hasSessions && !hasWorkspaces) {
+  if (!hasSessions && !hasWorkspaces && workspaceSwitchAllowed !== false) {
     elements.push(button(t('🗂 工作区列表'), 'workspaces'));
   }
   elements.push({ tag: 'hr' });
@@ -1033,9 +1037,11 @@ export const STEP_STREAM_CARD_MAX_BYTES = 24_000;
  * 'sealed' is an overflow spill chunk with no status line at all. Finished
  * turns (and sealed spill chunks) merge every tool/thinking panel into one
  * collapsed "process details" panel so the sealed card stays compact.
+ * `workspaceTitle` prefixes the card header with the conversation's effective
+ * workspace name when the caller can resolve one.
  */
 
-export function stepStreamCard(rawBlocks, { status = 'running', stepCardPanels } = {}) {
+export function stepStreamCard(rawBlocks, { status = 'running', stepCardPanels, workspaceTitle } = {}) {
   const running = status === 'running';
   const panels = normalizeFeishuStepCardPanels(stepCardPanels);
   const elements = [];
@@ -1071,7 +1077,9 @@ export function stepStreamCard(rawBlocks, { status = 'running', stepCardPanels }
   }
   return JSON.stringify({
     schema: '2.0',
-    header: { title: plainText(t('⚙️ 任务过程')), template: 'blue' },
+    header: { title: plainText(workspaceTitle
+      ? t('⚙️ {name} · 任务过程', { name: workspaceTitle })
+      : t('⚙️ 任务过程')), template: 'blue' },
     body: { elements },
   });
 }

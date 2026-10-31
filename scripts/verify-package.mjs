@@ -149,26 +149,31 @@ if (client.includes('settings.plugins.tab') || clientSources.includes('settings.
 // Connections still have no channel-enable toggle. Checkable inputs are owned
 // only by the shared context editor, the saved-target Session sync row, the
 // email settings, the Telegram thinking-traces block, Feishu panel settings,
-// and the conversation-directory settings form.
+// the conversation-directory settings form, and the notification settings
+// (events plus recipients, split across the 事件通知 and 绑定工作区 tabs).
 // The context editor contains one switch template and one mapped field-input
 // template; the delivery target adds one ordinary checkbox template; the
 // Telegram thinking-traces block adds two ordinary checkbox templates (traces
 // and frame numbering). General settings adds one mapped switch template for
 // the two Feishu panel preferences. Conversation-directory settings adds one
-// switch template reused for the bot override and channel default.
+// switch template reused for the bot override and channel default. The
+// notification settings add two ordinary checkbox templates (one per rendered
+// row shape: notification events and delivery-target recipients).
 const contextEditorSource = await readFile(resolve(root, 'plugin-src/client/context-enhancement.js'), 'utf8');
 const deliverySettingsSource = await readFile(resolve(root, 'plugin-src/client/delivery-settings.js'), 'utf8');
 const emailSettingsSource = await readFile(resolve(root, 'plugin-src/client/channels/email/index.js'), 'utf8');
 const thinkingTracesSource = await readFile(resolve(root, 'plugin-src/client/channels/telegram/thinking-traces.js'), 'utf8');
 const botGeneralSettingsSource = await readFile(resolve(root, 'plugin-src/client/bot-general-settings.js'), 'utf8');
 const conversationDirectorySettingsSource = await readFile(resolve(root, 'plugin-src/client/channels/feishu/conversation-directory-settings.js'), 'utf8');
+const notificationSettingsSource = await readFile(resolve(root, 'plugin-src/client/notification-settings.js'), 'utf8');
 const otherClientSources = clientSources
   .replace(contextEditorSource, '')
   .replace(deliverySettingsSource, '')
   .replace(emailSettingsSource, '')
   .replace(thinkingTracesSource, '')
   .replace(botGeneralSettingsSource, '')
-  .replace(conversationDirectorySettingsSource, '');
+  .replace(conversationDirectorySettingsSource, '')
+  .replace(notificationSettingsSource, '');
 if (/role:\s*["']switch|type:\s*["']checkbox/.test(otherClientSources)
   || (deliverySettingsSource.match(/type:\s*["']checkbox["']/g) ?? []).length !== 1
   || /role:\s*["']switch["']/u.test(deliverySettingsSource)
@@ -178,9 +183,11 @@ if (/role:\s*["']switch|type:\s*["']checkbox/.test(otherClientSources)
   || (botGeneralSettingsSource.match(/role:\s*["']switch["']/g) ?? []).length !== 1
   || (conversationDirectorySettingsSource.match(/type:\s*["']checkbox["']/g) ?? []).length !== 1
   || (conversationDirectorySettingsSource.match(/role:\s*["']switch["']/g) ?? []).length !== 1
+  || (notificationSettingsSource.match(/type:\s*["']checkbox["']/g) ?? []).length !== 2
+  || /role:\s*["']switch["']/u.test(notificationSettingsSource)
   || (client.match(/role:\s*["']switch["']/g) ?? []).length !== 3
-  || (client.match(/type:\s*["']checkbox["']/g) ?? []).length !== 7) {
-  throw new Error('checkable inputs must be limited to context enhancement, Session sync, email settings, Telegram thinking traces, Feishu panel settings, and conversation-directory settings');
+  || (client.match(/type:\s*["']checkbox["']/g) ?? []).length !== 9) {
+  throw new Error('checkable inputs must be limited to context enhancement, Session sync, email settings, Telegram thinking traces, Feishu panel settings, conversation-directory settings, and notification settings');
 }
 for (const marker of ['bot.conversation-directory.set', 'bot.conversation-directory.default.set']) {
   if (!host.includes(marker) || !client.includes(marker)) {

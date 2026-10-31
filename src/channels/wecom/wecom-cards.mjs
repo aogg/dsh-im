@@ -40,13 +40,16 @@ export function wecomSettings({ sessions = [], models = [], presets = [], sessio
   };
 }
 
-export function wecomMenu({ workspace, workspaces = [] } = {}) {
+export function wecomMenu({ workspace, workspaces = [], workspaceSwitchAllowed = true } = {}) {
+  // Assistant-center gate: a bot without a notification binding offers no
+  // workspace selector and no switch button on this card.
+  const allowed = workspaceSwitchAllowed !== false;
   return {
     title: t('工作区与任务'),
-    selectors: [selector('workspace', t('工作区'), workspaces,
-      workspace, `/workspace ${workspace}`, '/menu workspaces')],
+    selectors: allowed ? [selector('workspace', t('工作区'), workspaces,
+      workspace, `/workspace ${workspace}`, '/menu workspaces')] : [],
     entries: [
-      [t('切换工作区'), 'select:workspace'],
+      ...(allowed ? [[t('切换工作区'), 'select:workspace']] : []),
       [t('🆕 新会话'), '/new'],
       [t('⏹ 停止'), '/stop'], [t('📐 压缩'), '/compact'],
       [t('📊 状态'), '/status'], [t('📖 帮助'), '/help'],

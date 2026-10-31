@@ -2,6 +2,7 @@ import { captureGroupHistory } from '../shared/group-history.mjs';
 import { BusyMessageDispatcher, canAutomaticallySteer } from '../shared/busy-message-dispatcher.mjs';
 import { isPermissionCommand, runPermissionCommand } from '../shared/permission-command.mjs';
 import { randomUUID } from 'node:crypto';
+import { basename } from 'node:path';
 import { chunkMarkdownText } from '../shared/markdown-chunks.mjs';
 import QRCode from 'qrcode';
 import { waitForFeishuOperation } from './feishu-channel.mjs';
@@ -2780,6 +2781,12 @@ export class FeishuHarnessBridge {
       return;
     }
     if (action === 'workspaces') {
+      // Assistant-center gate: no notification binding, no workspace list.
+      if (typeof this.#harness.workspaceSwitchAllowed === 'function'
+        && this.#harness.workspaceSwitchAllowed() === false) {
+        await this.#send(chatId, t('当前机器人未绑定工作区，暂不能切换。'), { replyTo: messageId });
+        return;
+      }
       await this.#showWorkspaces({ chatId, key, replyTo: messageId }, { updateMessageId: messageId });
       return;
     }
@@ -3482,6 +3489,9 @@ export class FeishuHarnessBridge {
     this.#rememberMenu(key, { kind: 'menu', chatId });
     const menuContext = {
       workspaces, currentWorkspace, workspaceTitles: snapshot.titles,
+      workspaceSwitchAllowed: typeof this.#harness.workspaceSwitchAllowed === 'function'
+        ? this.#harness.workspaceSwitchAllowed() !== false
+        : true,
       currentSession: currentSessionId ? { id: currentSessionId, title: currentSessionTitle } : null,
       sessions, archiveVisible, presetCatalog, modelCatalog,
       newSessionAction: { id: randomUUID(), status: 'idle' },
@@ -4839,6 +4849,7 @@ export class FeishuHarnessBridge {
     let card = this.#stepCards.get(key);
     if (!card) {
       card = {
+        key,
         blocks: [],
         messageId: null,
         chatId,
@@ -4853,6 +4864,9 @@ export class FeishuHarnessBridge {
         renderedCardContents: new Map(),
         answerStart: null,
         answerEnd: null,
+        // Resolved once per turn: the effective workspace name the card header
+        // prefixes (undefined = not resolved yet, null = unresolvable).
+        workspaceTitle: undefined,
         // Answer-integrity tracking: the version bumps every time the draft
         // is rewritten in memory; `renderedAnswerVersion` records the version
         // covered by the last SUCCESSFUL render. The seal may only skip the
@@ -5000,7 +5014,7 @@ export class FeishuHarnessBridge {
       chatId: card.chatId,
       cardIds: [...card.cardIds],
       claimedAt: Date.now(),
-      lastContent: stepStreamCard(liveBlocks, { status, stepCardPanels }),
+      lastContent: stepStreamCard(liveBlocks, { status, stepCardPanels, workspaceTitle: card.workspaceTitle ?? undefined }),
       blocks: structuredClone(card.blocks), answerStart: card.answerStart, answerEnd: card.answerEnd,
       lastSeq: this.#sessionSyncTurns.get(card.sessionSyncKey)?.lastSeq ?? -1,
       pendingStep: this.#sessionSyncTurns.get(card.sessionSyncKey)?.pendingStep ?? null,
@@ -5022,6 +5036,7 @@ export class FeishuHarnessBridge {
     const contents = groups.map((blocks, index) => stepStreamCard(blocks, {
       status: index === groups.length - 1 ? status : 'sealed',
       stepCardPanels,
+      workspaceTitle: card.workspaceTitle ?? undefined,
     }));
     for (let index = 0; index < contents.length; index += 1) {
       let id = activeIds[index];
@@ -5044,8 +5059,27 @@ export class FeishuHarnessBridge {
     card.renderedAnswerVersion = answerVersion;
   }
 
+  /**
+   * The conversation's effective workspace name for a step card header: the
+   * registered workspace title when the entry has one, otherwise the path's
+   * last segment. Null when neither the workspace nor its name resolves.
+   */
+  async #stepCardWorkspaceTitle(key) {
+    const { current, titles } = await workspacePathSnapshot(this.#harness, {
+      signal: this.#cardDataSignal(), includeTitles: true, conversationKey: key,
+    });
+    if (!current) return null;
+    const title = titles?.[current];
+    return typeof title === 'string' && title.trim() ? title.trim() : basename(current);
+  }
+
   async #renderStepCardNow(chatId, card) {
     if (card.broken) return;
+    if (card.workspaceTitle === undefined) {
+      // One workspace lookup per turn, inside the render chain: a failure only
+      // drops the name prefix, never the card itself.
+      card.workspaceTitle = await this.#stepCardWorkspaceTitle(card.key).catch(() => null);
+    }
     const stepCardPanels = this.#stepCardPanels;
     const chunks = splitStepStreamCardBlocks(card.blocks, undefined, undefined, stepCardPanels);
     if (!chunks.length && card.messageId === null) return;
@@ -5095,6 +5129,9 @@ export class FeishuHarnessBridge {
     const stepCardPanels = this.#stepCardPanels;
     const chunks = splitStepStreamCardBlocks(card.blocks, undefined, undefined, stepCardPanels);
     try {
+      if (card.workspaceTitle === undefined) {
+        card.workspaceTitle = await this.#stepCardWorkspaceTitle(key).catch(() => null);
+      }
       await this.#syncStepCardChunks(card, chunks, status, stepCardPanels);
       return { ok: true, cardIds: card.cardIds };
     } catch (error) {

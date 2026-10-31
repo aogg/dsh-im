@@ -981,6 +981,17 @@ export class BotWorkspaceStore {
     return Object.keys(this.#notifications).filter((botId) => this.has(botId)).sort();
   }
 
+  /**
+   * Whether `botId` binds at least one workspace (exact or folder). Only a bot
+   * with a binding may offer the workspace switcher in its IM assistant center.
+   */
+  hasNotificationBinding(botId) {
+    const id = botIdOf(botId);
+    const config = this.#notifications[id];
+    return Boolean(config)
+      && (config.workspaces.length > 0 || config.directories.length > 0);
+  }
+
   async setNotification(botId, config) {
     const id = botIdOf(botId);
     const normalized = config === null ? null : normalizeNotificationConfig(config);
@@ -2194,6 +2205,12 @@ export function createBotWorkspaceScope(
           }
           return workspaces.workspaceFor(botId);
         };
+      }
+      if (property === 'workspaceSwitchAllowed') {
+        // Read-only menu gate: a bot without a notification binding keeps the
+        // workspace entry out of its assistant center. Never throws — a stale
+        // scope simply reports "not allowed" like a bot without bindings.
+        return () => isCurrentScope() && workspaces.hasNotificationBinding(botId);
       }
       if (property === 'assertWorkspaceScope') {
         return () => {

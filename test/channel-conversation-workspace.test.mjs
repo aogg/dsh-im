@@ -25,6 +25,13 @@ async function fixture(t) {
   }).load();
   const botId = 'bot_channel_workspace';
   await workspaces.ensure(botId);
+  // The menus under test must show the workspace entry, which now requires a
+  // notification binding for this bot.
+  await workspaces.setNotification(botId, {
+    events: { completed: true },
+    workspaces: [workspaceA],
+    directories: [],
+  });
   const state = await new StateStore(join(root, 'state.json')).load();
   const listedWorkspaces = [];
   const adoptedSessions = [];

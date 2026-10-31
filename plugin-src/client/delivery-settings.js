@@ -4,7 +4,7 @@ import { AccessPolicySettingsPage } from './access-policy-settings.js';
 import { BotGeneralSettingsPage } from './bot-general-settings.js';
 import { BotSettingsTabs } from './bot-settings-tabs.js';
 import { DsBotSettingsPage } from './ds-bot-settings.js';
-import { NotificationSettingsPage } from './notification-settings.js';
+import { NotificationSettingsPage, WorkspaceBindingSettingsPage } from './notification-settings.js';
 import { FeishuGroupSettingsPage } from './channels/feishu/group-settings.js';
 import { FeishuVoiceSettingsPage } from './channels/feishu/voice-settings.js';
 import { FeishuSlashPanelSettingsPage } from './channels/feishu/slash-panel-settings.js';
@@ -36,6 +36,7 @@ export const BOT_SETTINGS_TABS = Object.freeze([
   Object.freeze({ id: 'general', label: '通用' }),
   Object.freeze({ id: 'delivery', label: '投递设置' }),
   Object.freeze({ id: 'notification', label: '事件通知' }),
+  Object.freeze({ id: 'workspace-binding', label: '绑定工作区' }),
   Object.freeze({ id: 'ds-bot', label: '绑定 DS Bot' }),
   Object.freeze({ id: 'access', label: '访问设置' }),
 ]);
@@ -815,6 +816,12 @@ export function DeliveryTargetSettingsPage({
     : activeTab.id === 'notification'
     ? h(NotificationSettingsPage, {
         key: `${channel}:${account.botId}:notification`,
+        account,
+        rpcCall: invoke,
+      })
+    : activeTab.id === 'workspace-binding'
+    ? h(WorkspaceBindingSettingsPage, {
+        key: `${channel}:${account.botId}:workspace-binding`,
         account,
         rpcCall: invoke,
       })

@@ -393,6 +393,8 @@ test('sentAt renders in the Host time zone, in UTC and in UTC+8 alike', () => {
     env: { ...process.env, TZ: tz },
     encoding: 'utf8',
   });
-  assert.match(renderIn('UTC'), /"sentAt":"2026-09-28 06:03:07"/);
+  // Etc/UTC instead of the bare 'UTC' alias: some containers resolve the alias
+  // to a stray fixed offset, while Etc/UTC is the same zone and always loads.
+  assert.match(renderIn('Etc/UTC'), /"sentAt":"2026-09-28 06:03:07"/);
   assert.match(renderIn('Asia/Shanghai'), /"sentAt":"2026-09-28 14:03:07"/);
 });

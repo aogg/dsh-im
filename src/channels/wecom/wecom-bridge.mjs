@@ -688,6 +688,9 @@ export class WecomHarnessBridge {
     await this.#sendMenu(frame, settingsMenu);
     await this.#sendMenu(frame, wecomMenu({ workspace,
       workspaces: (paths?.paths ?? (workspace ? [workspace] : [])).map((path) => [path, `/workspace ${path}`]),
+      workspaceSwitchAllowed: typeof this.#harness.workspaceSwitchAllowed === 'function'
+        ? this.#harness.workspaceSwitchAllowed() !== false
+        : true,
     }), { active: true });
     this.#clearMenuFailure(previousFailure);
   }
@@ -861,8 +864,14 @@ export class WecomHarnessBridge {
           ]);
         } else if (menu.section === 'workspaces') {
           title = t('🗂 工作区列表');
-          const { paths, current } = await workspacePathSnapshot(this.#harness, options);
-          entries = paths.map((path) => [`${path === current ? '✓ ' : ''}${path}`, `/workspace ${path}`]);
+          if (typeof this.#harness.workspaceSwitchAllowed === 'function'
+            && this.#harness.workspaceSwitchAllowed() === false) {
+            description = t('当前机器人未绑定工作区，暂不能切换。');
+            entries = [];
+          } else {
+            const { paths, current } = await workspacePathSnapshot(this.#harness, options);
+            entries = paths.map((path) => [`${path === current ? '✓ ' : ''}${path}`, `/workspace ${path}`]);
+          }
         } else if (menu.section === 'models') {
           title = t('🧠 切换模型');
           const sessionId = this.#state.sessionFor(key);

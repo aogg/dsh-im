@@ -1,10 +1,17 @@
+import { basename, resolve } from 'node:path';
+
 import {
   AssistantTextAccumulator,
   peekDshImInputOrigin,
   textFromHarnessContent,
 } from '../../src/channels/shared/harness-client.mjs';
+import { normalizeBindingPath } from '../../src/channels/shared/workspace-binding.mjs';
 
 const MAX_BODY_LENGTH = 3_000;
+const MAX_PROMPT_LENGTH = 120;
+const MAX_SUMMARY_LENGTH = 600;
+/** Session id → first prompt, process-local; a restart simply shows 「—」. */
+const MAX_FIRST_PROMPTS = 500;
 
 function sessionIdOf(session) {
   const value = session?.id ?? session?.sessionId;
@@ -35,6 +42,40 @@ function truncate(value) {
   return `${text.slice(0, MAX_BODY_LENGTH)}…`;
 }
 
+/** One field of the notification body; missing values render as 「—」. */
+function clip(value, max) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (!text) return '—';
+  if (text.length <= max) return text;
+  return `${text.slice(0, max)}…`;
+}
+
+/** User prompt text carried by a user/message append event, pre-clipped. */
+function promptTextOf(event) {
+  if (event?.data?.source?.kind !== 'user') return null;
+  const text = textFromHarnessContent(event?.data?.content)?.trim();
+  return text ? text : null;
+}
+
+function formatLocalTime(ms) {
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) return '—';
+  const pad = (value) => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} `
+    + `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  const totalSeconds = Math.round(ms / 1_000);
+  const hours = Math.floor(totalSeconds / 3_600);
+  const minutes = Math.floor((totalSeconds % 3_600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}时${minutes}分${seconds}秒`;
+  if (minutes > 0) return `${minutes}分${seconds}秒`;
+  return `${seconds}秒`;
+}
+
 function failureLabel(reason) {
   const kind = typeof reason === 'string' ? reason : reason?.kind;
   if (kind === 'error') return 'error';
@@ -54,30 +95,55 @@ function userCancelled(reason) {
   return reason?.reason?.kind === 'user';
 }
 
-function completedText({ workspace, title, body }) {
+function workspaceLabel(workspace, entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  const target = normalizeBindingPath(workspace);
+  const match = list.find((entry) => normalizeBindingPath(entry?.path) === target);
+  const title = typeof match?.title === 'string' && match.title.trim()
+    ? match.title.trim()
+    : basename(workspace);
+  return `${title}（${workspace}）`;
+}
+
+function completedText({ label, title, sessionId, firstPrompt, prompt, startedAt, body }) {
   return [
     '✅ 任务完成',
-    `工作区：${workspace}`,
-    ...(title ? [`会话：${title}`] : []),
-    ...(body ? ['', body] : []),
+    `工作区：${label}`,
+    `会话：${title ?? '—'}`,
+    `Session ID：${sessionId ?? '—'}`,
+    `首条提示词：${firstPrompt ?? '—'}`,
+    `本条提示词：${prompt ?? '—'}`,
+    `时间：${formatLocalTime(Date.now())}`,
+    `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
+    '',
+    `最终回复：${body ?? '—'}`,
   ].join('\n');
 }
 
-function failureText({ workspace, title, reason }) {
-  const label = failureLabel(reason);
-  const detail = typeof reason?.error?.message === 'string' ? reason.error.message : null;
+function failureText({ label, title, sessionId, firstPrompt, prompt, startedAt, reason }) {
+  const kind = failureLabel(reason);
+  const detail = clip(reason?.error?.message, MAX_SUMMARY_LENGTH);
   return [
     '⚠️ 任务异常结束',
-    `工作区：${workspace}`,
-    ...(title ? [`会话：${title}`] : []),
-    `原因：${label}`,
-    ...(detail ? ['', truncate(detail)] : []),
+    `工作区：${label}`,
+    `会话：${title ?? '—'}`,
+    `Session ID：${sessionId ?? '—'}`,
+    `首条提示词：${firstPrompt ?? '—'}`,
+    `本条提示词：${prompt ?? '—'}`,
+    `时间：${formatLocalTime(Date.now())}`,
+    `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
+    '',
+    `原因：${kind}`,
+    ...(detail === '—' ? [] : [detail]),
   ].join('\n');
 }
 
-export function createWorkspaceNotifier({ deliveryService, logger = console, inputScope }) {
+export function createWorkspaceNotifier({
+  deliveryService, logger = console, inputScope, workspaceEntries = null,
+}) {
   const turns = new Map();
   const sent = new Set();
+  const firstPrompts = new Map();
   let closed = false;
 
   const remember = (key) => {
@@ -85,6 +151,17 @@ export function createWorkspaceNotifier({ deliveryService, logger = console, inp
     if (sent.size > 2_000) {
       const oldest = sent.values().next().value;
       if (oldest !== undefined) sent.delete(oldest);
+    }
+  };
+
+  const rememberFirstPrompt = (sessionId, event) => {
+    const text = promptTextOf(event);
+    if (!text || firstPrompts.has(sessionId)) return;
+    firstPrompts.set(sessionId, clip(text, MAX_PROMPT_LENGTH));
+    while (firstPrompts.size > MAX_FIRST_PROMPTS) {
+      const oldest = firstPrompts.keys().next().value;
+      if (oldest === undefined) break;
+      firstPrompts.delete(oldest);
     }
   };
 
@@ -139,6 +216,8 @@ export function createWorkspaceNotifier({ deliveryService, logger = console, inp
         step: null,
         origin: 'unknown',
         workspace: sessionWorkspace(session),
+        startedAt: Date.now(),
+        prompt: null,
         assistant: new AssistantTextAccumulator(),
       });
       return;
@@ -153,6 +232,9 @@ export function createWorkspaceNotifier({ deliveryService, logger = console, inp
     if (event.type === 'user/message') {
       if (event.surfaceOp !== 'append') return;
       if (state.origin === 'unknown') state.origin = origin;
+      rememberFirstPrompt(sessionId, event);
+      const prompt = promptTextOf(event);
+      if (prompt) state.prompt = clip(prompt, MAX_PROMPT_LENGTH);
       return;
     }
     if (event.type === 'assistant/message') {
@@ -164,25 +246,31 @@ export function createWorkspaceNotifier({ deliveryService, logger = console, inp
     }
     if (event.type !== 'turn/end' || event.data?.turn !== state.turn) return;
     turns.delete(sessionId);
-    if (state.origin === 'im') return;
     if (!state.workspace) return;
     if (state.session?.header?.origin === 'subagent') return;
     const title = sessionTitle(state.session);
     const reason = event.data?.reason;
+    const entries = typeof workspaceEntries === 'function'
+      ? (() => { try { return workspaceEntries() ?? []; } catch { return []; } })()
+      : [];
+    const label = workspaceLabel(state.workspace, entries);
+    const context = {
+      label,
+      title,
+      sessionId: state.sessionId,
+      firstPrompt: firstPrompts.get(state.sessionId) ?? null,
+      prompt: state.prompt,
+      startedAt: state.startedAt,
+    };
     if (completedTurn(reason)) {
       await notify(state.session, state, 'completed', completedText({
-        workspace: state.workspace,
-        title,
-        body: truncate(state.assistant.text),
+        ...context,
+        body: clip(state.assistant.text, MAX_SUMMARY_LENGTH),
       }));
       return;
     }
     if (userCancelled(reason)) return;
-    await notify(state.session, state, 'failed', failureText({
-      workspace: state.workspace,
-      title,
-      reason,
-    }));
+    await notify(state.session, state, 'failed', failureText({ ...context, reason }));
   };
 
   const tails = new Map();
@@ -222,9 +310,19 @@ export function createWorkspaceNotifier({ deliveryService, logger = console, inp
 export function installWorkspaceNotifier(ctx, deliveryService, {
   logger = console,
   inputScope = ctx?.root ?? ctx,
+  workspaceEntries = null,
 } = {}) {
   if (typeof ctx?.on !== 'function') throw new TypeError('Workspace notifications require Host session events');
-  const notifier = createWorkspaceNotifier({ deliveryService, logger, inputScope });
+  const notifier = createWorkspaceNotifier({
+    deliveryService, logger, inputScope,
+    // Session cwd → workspace title for the notification body; a registry
+    // without a list simply degrades every label to the path's last segment.
+    workspaceEntries: workspaceEntries ?? (() => {
+      const registry = ctx?.workspaceRegistry;
+      if (!registry || typeof registry.list !== 'function') return [];
+      return registry.list();
+    }),
+  });
   const disposeEvent = ctx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session);
     if (!sessionId) return;

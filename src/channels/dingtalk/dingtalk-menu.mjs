@@ -39,11 +39,20 @@ export async function dingtalkMenuSnapshot(harness, state, key, signal) {
     throw new Error(t('会话或工作区已变化，请重新发送 /m。'));
   }
   const [paths, listed, catalog, settings] = results.map((r) => r.status === 'fulfilled' ? r.value : null);
+  // Assistant-center gate: a bot without a notification binding keeps the
+  // workspace selector option-free. The card template is registered on the
+  // DingTalk side and its selector cannot be removed at runtime, so the only
+  // safe payload is a notice option whose press carries no command.
+  const workspaceAllowed = typeof harness.workspaceSwitchAllowed === 'function'
+    ? harness.workspaceSwitchAllowed() !== false
+    : true;
   const selections = {
     session: [[t('新会话'), '/new'], ...(listed?.sessions ?? []).map((item) => [
       item.title || item.sessionId, `/session ${item.sessionId}`,
     ])],
-    workspace: (paths?.paths ?? (workspace ? [workspace] : [])).map((path) => [path, `/workspace ${path}`]),
+    workspace: workspaceAllowed
+      ? (paths?.paths ?? (workspace ? [workspace] : [])).map((path) => [path, `/workspace ${path}`])
+      : [[t('当前机器人未绑定工作区，暂不能切换。'), null]],
     preset: [[t('跟随 Host 默认'), '/preset --default'], ...(settings?.agentPresetCatalog?.items ?? []).map((item) => [
       item.label || item.id, presetCommand(item.id),
     ])],
@@ -60,13 +69,17 @@ export async function dingtalkMenuSnapshot(harness, state, key, signal) {
   const data = { revision: randomUUID(), notice: '' };
   for (const [name, entries] of Object.entries(selections)) {
     // Keep the active value visible even when the session listing is paginated.
-    if (current[name] && !entries.some(([, command]) => command === current[name])) {
+    // A gated workspace selector stays as-is: its single notice option is the
+    // whole point, and re-adding the current switch command would defeat it.
+    if (current[name] && (name !== 'workspace' || workspaceAllowed)
+      && !entries.some(([, command]) => command === current[name])) {
       entries.unshift([name === 'session' ? sessionId : current[name].replace(/^\/\w+\s+/u, ''), current[name]]);
     }
     data[`${name}_options`] = entries.map(([label], index) => ({
       value: String(index), text: { zh_CN: label, en_US: label },
     }));
-    data[`${name}_index`] = entries.findIndex(([, command]) => command === current[name]);
+    const currentIndex = entries.findIndex(([, command]) => command === current[name]);
+    data[`${name}_index`] = name === 'workspace' && !workspaceAllowed ? 0 : currentIndex;
   }
   return { workspace, sessionWorkspace, sessionId, selections, data };
 }

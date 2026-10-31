@@ -93,6 +93,11 @@ export async function qqMenuView(name, harness, state, key, { signal, busy = fal
   const options = { signal };
   const archived = state.includesArchivedSessions?.() === true;
   const visibleSessions = (listed) => (listed?.sessions ?? []).filter((item) => archived || item.archived !== true);
+  // Assistant-center gate: a bot without a notification binding never sees the
+  // workspace switcher. A harness without the flag keeps the entry (old tests).
+  const workspaceAllowed = typeof harness.workspaceSwitchAllowed === 'function'
+    ? harness.workspaceSwitchAllowed() !== false
+    : true;
   if (name === 'main' || name === 'status') {
     if (name === 'status') await harness.ensureRunning(options);
     const results = await Promise.allSettled([
@@ -119,7 +124,8 @@ export async function qqMenuView(name, harness, state, key, { signal, busy = fal
     ].filter(Boolean).join('\n');
     return { title: name === 'main' ? t('🤖 助手中心') : t('📊 状态'), detail,
       columns: 3, entries: name === 'status' ? [back()] : [
-        section(t('💬 会话选择'), 'sessions'), section(t('📁 工作区'), 'workspaces'), section(t('🤖 模式／预设'), 'presets'),
+        section(t('💬 会话选择'), 'sessions'), ...(workspaceAllowed ? [section(t('📁 工作区'), 'workspaces')] : []),
+        section(t('🤖 模式／预设'), 'presets'),
         section(t('🧠 模型'), 'models'), command(t('🆕 新会话'), '/new'), section(t('📋 会话列表'), 'sessions'),
         command(t('⏹ 停止'), '/stop'), command(t('📐 压缩'), '/compact'), command(t('🧹 清空上下文'), '/clear'), section(t('💬 补充指令'), 'steer'),
         { label: t('切换归档显示'), action: { kind: 'archive', include: !archived } },
@@ -132,6 +138,9 @@ export async function qqMenuView(name, harness, state, key, { signal, busy = fal
       command(`${item.sessionId === sessionId ? '✓ ' : ''}${clean(item.title || item.sessionId, 70)}${item.archived ? t('（已归档）') : ''}`, `/session ${item.sessionId}`)) });
   }
   if (name === 'workspaces') {
+    if (!workspaceAllowed) {
+      return { title: t('📁 工作区'), detail: t('当前机器人未绑定工作区，暂不能切换。'), entries: [back()] };
+    }
     const { paths } = await workspacePathSnapshot(harness, options);
     return qqMenuPage({ title: t('📁 工作区'), choices: paths.map((path) =>
       command(`${path === workspace ? '✓ ' : ''}${clean(path)}`, `/workspace ${path}`)) });

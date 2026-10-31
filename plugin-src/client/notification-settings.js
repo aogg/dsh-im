@@ -33,7 +33,12 @@ function Button({ children, kind = 'secondary', ...props }) {
   }, children);
 }
 
-export function NotificationSettingsPage({ account, rpcCall }) {
+/**
+ * Shared loader/saver for the one notification config both settings pages edit.
+ * The data model stays a single notification.get/set document; only the UI is
+ * split (事件通知 tab: events + recipients, 绑定工作区 tab: workspaces + folders).
+ */
+function useNotificationConfig({ account, rpcCall }) {
   const [phase, setPhase] = React.useState('loading');
   const [error, setError] = React.useState(null);
   const [events, setEvents] = React.useState({ completed: false, failed: false, question: false });
@@ -42,8 +47,6 @@ export function NotificationSettingsPage({ account, rpcCall }) {
   const [selectedTargets, setSelectedTargets] = React.useState([]);
   const [targets, setTargets] = React.useState([]);
   const [catalog, setCatalog] = React.useState([]);
-  const [directoryDraft, setDirectoryDraft] = React.useState('');
-  const [workspaceDraft, setWorkspaceDraft] = React.useState('');
   const [saving, setSaving] = React.useState(false);
   const [feedback, setFeedback] = React.useState(null);
   const mounted = React.useRef(true);
@@ -103,10 +106,85 @@ export function NotificationSettingsPage({ account, rpcCall }) {
     }
   };
 
+  const states = { phase, error, load, events, workspaces, directories, selectedTargets, targets, catalog, saving, feedback, save };
+  // Each page re-renders on every state slot it reads.
+  return states;
+}
+
+export function NotificationSettingsPage({ account, rpcCall }) {
+  const { phase, error, load, events, selectedTargets, targets, saving, feedback, save } = useNotificationConfig({ account, rpcCall });
+
   const toggleEvent = (key, enabled) => {
     const next = { ...events, [key]: enabled };
     void save({ events: next });
   };
+
+  const toggleTarget = (targetId, checked) => {
+    const next = checked
+      ? [...new Set([...selectedTargets, targetId])]
+      : selectedTargets.filter((entry) => entry !== targetId);
+    void save({ targets: next });
+  };
+
+  if (phase === 'loading') {
+    return h('div', { className: 'dim-deliveryState', 'aria-busy': 'true' }, '正在读取通知设置…');
+  }
+  if (phase === 'error') {
+    return h('div', { className: 'dim-deliveryState', role: 'alert' },
+      h('p', null, error),
+      h(Button, { onClick: () => void load() }, '重新读取'));
+  }
+
+  return h('section', { className: 'dim-deliveryTargets' },
+    h('div', { className: 'dim-deliverySectionHeading' },
+      h('div', null,
+        h('h3', null, '事件通知'),
+        h('p', null, '这个机器人除了聊天，也可以把绑定工作区里的任务进展发到这里。可多选，也可只开其中一种。'))),
+    h('section', { className: 'dim-targetRow' },
+      h('div', { className: 'dim-targetSummary' },
+        h('div', { className: 'dim-targetTitle' }, h('strong', null, '通知事件'))),
+      EVENT_OPTIONS.map((option) => h('label', { key: option.key, className: 'dim-targetSessionSync' },
+        h('span', { className: 'dim-targetSessionSyncCopy' },
+          h('strong', null, option.label),
+          h('small', null, option.hint)),
+        h('input', {
+          type: 'checkbox',
+          checked: events[option.key] === true,
+          disabled: saving,
+          onChange: (event) => toggleEvent(option.key, event.target.checked),
+          'aria-label': option.label,
+        })))),
+    h('section', { className: 'dim-targetRow' },
+      h('div', { className: 'dim-targetSummary' },
+        h('div', { className: 'dim-targetTitle' }, h('strong', null, '接收目标')),
+        h('p', null, '不勾选时发送给该机器人的全部投递目标。'))),
+    targets.length === 0
+      ? h('p', { className: 'dim-deliveryState' }, '还没有投递目标；先在「投递设置」里新建一个。')
+      : h('div', { className: 'dim-targetList' }, targets.map((target) => h('label', {
+          key: target.targetId,
+          className: 'dim-targetSessionSync',
+        },
+        h('span', { className: 'dim-targetSessionSyncCopy' },
+          h('strong', null, target.name || target.targetId),
+          h('small', null, target.kind)),
+        h('input', {
+          type: 'checkbox',
+          checked: selectedTargets.includes(target.targetId),
+          disabled: saving,
+          onChange: (event) => toggleTarget(target.targetId, event.target.checked),
+          'aria-label': target.targetId,
+        })))),
+    feedback ? h('p', {
+      className: 'dim-targetFeedback',
+      role: 'status',
+      'data-tone': feedback === '已保存' ? 'success' : 'error',
+    }, feedback) : null);
+}
+
+export function WorkspaceBindingSettingsPage({ account, rpcCall }) {
+  const { phase, error, load, workspaces, directories, catalog, saving, feedback, save } = useNotificationConfig({ account, rpcCall });
+  const [directoryDraft, setDirectoryDraft] = React.useState('');
+  const [workspaceDraft, setWorkspaceDraft] = React.useState('');
 
   const addWorkspace = () => {
     const path = workspaceDraft.trim();
@@ -130,13 +208,6 @@ export function NotificationSettingsPage({ account, rpcCall }) {
     void save({ directories: directories.filter((entry) => entry !== path) });
   };
 
-  const toggleTarget = (targetId, checked) => {
-    const next = checked
-      ? [...new Set([...selectedTargets, targetId])]
-      : selectedTargets.filter((entry) => entry !== targetId);
-    void save({ targets: next });
-  };
-
   if (phase === 'loading') {
     return h('div', { className: 'dim-deliveryState', 'aria-busy': 'true' }, '正在读取通知设置…');
   }
@@ -152,22 +223,8 @@ export function NotificationSettingsPage({ account, rpcCall }) {
   return h('section', { className: 'dim-deliveryTargets' },
     h('div', { className: 'dim-deliverySectionHeading' },
       h('div', null,
-        h('h3', null, '事件通知'),
-        h('p', null, '这个机器人除了聊天，也可以把绑定工作区里的任务进展发到这里。可多选，也可只开其中一种。'))),
-    h('section', { className: 'dim-targetRow' },
-      h('div', { className: 'dim-targetSummary' },
-        h('div', { className: 'dim-targetTitle' }, h('strong', null, '通知事件'))),
-      EVENT_OPTIONS.map((option) => h('label', { key: option.key, className: 'dim-targetSessionSync' },
-        h('span', { className: 'dim-targetSessionSyncCopy' },
-          h('strong', null, option.label),
-          h('small', null, option.hint)),
-        h('input', {
-          type: 'checkbox',
-          checked: events[option.key] === true,
-          disabled: saving,
-          onChange: (event) => toggleEvent(option.key, event.target.checked),
-          'aria-label': option.label,
-        })))),
+        h('h3', null, '绑定工作区'),
+        h('p', null, '从工作区列表或文件夹路径绑定；文件夹会自动覆盖其下后续新建的工作区。'))),
     h('section', { className: 'dim-targetRow' },
       h('div', { className: 'dim-targetSummary' },
         h('div', { className: 'dim-targetTitle' }, h('strong', null, '绑定工作区')),
@@ -225,26 +282,6 @@ export function NotificationSettingsPage({ account, rpcCall }) {
       workspaces.length === 0 && directories.length === 0
         ? h('p', { className: 'dim-deliveryState' }, '尚未绑定任何工作区；未绑定时不会发送通知。')
         : null),
-    h('section', { className: 'dim-targetRow' },
-      h('div', { className: 'dim-targetSummary' },
-        h('div', { className: 'dim-targetTitle' }, h('strong', null, '接收目标')),
-        h('p', null, '不勾选时发送给该机器人的全部投递目标。'))),
-    targets.length === 0
-      ? h('p', { className: 'dim-deliveryState' }, '还没有投递目标；先在「投递设置」里新建一个。')
-      : h('div', { className: 'dim-targetList' }, targets.map((target) => h('label', {
-          key: target.targetId,
-          className: 'dim-targetSessionSync',
-        },
-        h('span', { className: 'dim-targetSessionSyncCopy' },
-          h('strong', null, target.name || target.targetId),
-          h('small', null, target.kind)),
-        h('input', {
-          type: 'checkbox',
-          checked: selectedTargets.includes(target.targetId),
-          disabled: saving,
-          onChange: (event) => toggleTarget(target.targetId, event.target.checked),
-          'aria-label': target.targetId,
-        })))),
     feedback ? h('p', {
       className: 'dim-targetFeedback',
       role: 'status',

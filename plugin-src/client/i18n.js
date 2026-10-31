@@ -187,6 +187,7 @@ const EN = Object.freeze({
   '交互提问': 'Interactive questions',
   '需要补充信息时发到聊天，可直接回复作答': 'Send questions to the chat when input is needed; answer right there',
   '绑定工作区': 'Bound workspaces',
+  '从工作区列表或文件夹路径绑定；文件夹会自动覆盖其下后续新建的工作区。': 'Bind from the workspace list or a folder path; a folder also covers workspaces created under it later.',
   '绑定后，这些工作区里新开的会话也会自动通知，不必再次配置。': 'Sessions created in these workspaces later are covered automatically; no reconfiguration needed.',
   '从工作区列表添加': 'Add from workspace list',
   '选择工作区': 'Select a workspace',
