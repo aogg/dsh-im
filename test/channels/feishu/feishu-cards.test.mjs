@@ -692,3 +692,34 @@ test('table and encoded-byte budgets both constrain cards', () => {
     assert.ok(chunk.length <= 5);
   }
 });
+
+test('menu hides the workspace dropdown and list shortcut while switching is not allowed', () => {
+  const actionsOf = (card) => buttons(card).flatMap((button) => (
+    button.behaviors?.map((behavior) => behavior?.value?.action) ?? []
+  ));
+  for (const workspaceSwitchAllowed of [undefined, true]) {
+    const extra = workspaceSwitchAllowed === undefined ? {} : { workspaceSwitchAllowed };
+    const withWorkspaces = JSON.parse(menuCard({
+      workspaces: ['/work'], currentWorkspace: '/work', sessions: [], ...extra,
+    }));
+    assert.ok(selects(withWorkspaces).find((select) => select.name === 'workspace_pick'),
+      'the workspace dropdown stays selectable');
+    const bare = JSON.parse(menuCard({ sessions: [], ...extra }));
+    assert.ok(actionsOf(bare).includes('workspaces'), 'the workspace list shortcut stays');
+  }
+  const gatedDropdown = JSON.parse(menuCard({
+    workspaces: ['/work'], currentWorkspace: '/work', sessions: [], workspaceSwitchAllowed: false,
+  }));
+  assert.equal(selects(gatedDropdown).find((select) => select.name === 'workspace_pick'), undefined,
+    'no workspace dropdown while gated');
+  const gatedBare = JSON.parse(menuCard({ sessions: [], workspaceSwitchAllowed: false }));
+  assert.equal(actionsOf(gatedBare).includes('workspaces'), false,
+    'no workspace list shortcut while gated, even as the no-session fallback');
+});
+
+test('step stream header carries the resolved workspace title only when provided', () => {
+  const blocks = [{ kind: 'notes', lines: ['过程说明'] }];
+  assert.equal(JSON.parse(stepStreamCard(blocks)).header.title.content, '⚙️ 任务过程');
+  assert.equal(JSON.parse(stepStreamCard(blocks, { workspaceTitle: '演示工作区' })).header.title.content,
+    '⚙️ 演示工作区 · 任务过程');
+});

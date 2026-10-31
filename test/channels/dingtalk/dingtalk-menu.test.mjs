@@ -57,3 +57,33 @@ test('all bots use the same native menu template with STREAM callbacks and in-pl
   assert.equal(updates[0].body.outTrackId, creates[0].body.outTrackId);
   assert.equal(updates[0].body.cardData.cardParamMap.preset_index, '1');
 });
+
+test('the workspace selector degrades to one notice option when switching is not allowed', async () => {
+  const menu = await dingtalkMenuSnapshot({
+    currentWorkspace: () => process.cwd(), listWorkspaces: async () => [process.cwd()],
+    agentPresetSettings: async () => ({ agentPresetCatalog: { defaultId: 'standard', items: [] } }),
+    workspaceSwitchAllowed: () => false,
+  }, { sessionFor: () => null }, 'key');
+  assert.deepEqual(menu.selections.workspace, [['当前机器人未绑定工作区，暂不能切换。', null]]);
+  assert.deepEqual(menu.data.workspace_options, [
+    { value: '0', text: { zh_CN: '当前机器人未绑定工作区，暂不能切换。', en_US: '当前机器人未绑定工作区，暂不能切换。' } },
+  ]);
+  assert.equal(menu.data.workspace_index, 0);
+  const callback = (action, params) => ({ content: JSON.stringify({ cardPrivateData: {
+    actionIds: [action], params: { revision: menu.data.revision, ...params },
+  } }) });
+  assert.equal(dingtalkMenuCommand(menu, callback('workspace', { workspace: { index: 0 } })), null,
+    'the notice option carries no switch command');
+});
+
+test('the workspace selector keeps the real options without the flag or with an explicit allow', async () => {
+  for (const extra of [{}, { workspaceSwitchAllowed: () => true }]) {
+    const menu = await dingtalkMenuSnapshot({
+      currentWorkspace: () => process.cwd(), listWorkspaces: async () => [process.cwd()],
+      agentPresetSettings: async () => ({ agentPresetCatalog: { defaultId: 'standard', items: [] } }),
+      ...extra,
+    }, { sessionFor: () => null }, 'key');
+    assert.ok(menu.data.workspace_options.some((option) => option.text.zh_CN === process.cwd()));
+    assert.equal(menu.data.workspace_index, 0);
+  }
+});

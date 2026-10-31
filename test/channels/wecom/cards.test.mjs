@@ -4,7 +4,7 @@ import test from 'node:test';
 
 import { WecomHarnessBridge } from '../../../src/channels/wecom/wecom-bridge.mjs';
 import { WecomRuntime } from '../../../src/channels/wecom/wecom-runtime.mjs';
-import { wecomList, wecomTemplateCard } from '../../../src/channels/wecom/wecom-cards.mjs';
+import { wecomList, wecomMenu, wecomTemplateCard } from '../../../src/channels/wecom/wecom-cards.mjs';
 import { COMMAND_PERMISSION_DENIED_MESSAGE, directAccessPolicy } from '../access-policy-fixture.mjs';
 
 function setup({ harness = {}, accessPolicy, logger = { warn() {} } } = {}) {
@@ -448,5 +448,42 @@ test('runtime stays silent on entry and restart, while both menu commands and ca
     assert.equal(f.state.sessionFor(), null);
     assert.equal(f.sent.filter((item) => item.type === 'card').length, 2);
     await runtime.stop();
+  }
+});
+
+test('wecomMenu omits the workspace selector and switch button only when gated', () => {
+  const workspaces = [['/work', '/workspace /work']];
+  for (const workspaceSwitchAllowed of [undefined, true]) {
+    const open = wecomMenu({ workspace: '/work', workspaces,
+      ...(workspaceSwitchAllowed === undefined ? {} : { workspaceSwitchAllowed }) });
+    assert.deepEqual(open.selectors.map((selector) => selector.key), ['workspace']);
+    assert.deepEqual(open.entries.find(([label]) => label === '切换工作区'), ['切换工作区', 'select:workspace']);
+  }
+  const gated = wecomMenu({ workspace: '/work', workspaces, workspaceSwitchAllowed: false });
+  assert.deepEqual(gated.selectors, [], 'no workspace selector while gated');
+  assert.equal(gated.entries.some(([label]) => label === '切换工作区'), false);
+  assert.ok(gated.entries.some(([label]) => label === '🆕 新会话'), 'the remaining actions stay');
+});
+
+test('a bot without a notification binding gets no workspace entries on the WeCom menu card', async () => {
+  const f = setup({ harness: { workspaceSwitchAllowed: () => false } });
+  await f.bridge.accept(f.frame('/m'));
+  const menu = f.latest();
+  assert.equal(menu.main_title.title, '工作区与任务');
+  assert.equal(menu.button_selection, undefined, 'no workspace selector on the gated card');
+  assert.equal((menu.button_list ?? []).some((button) => button.text.includes('切换工作区')), false);
+  for (const label of ['新会话', '停止', '压缩', '状态', '帮助']) {
+    assert.ok((menu.button_list ?? []).some((button) => button.text.includes(label)), label);
+  }
+});
+
+test('a WeCom harness without workspaceSwitchAllowed keeps the workspace entries', async () => {
+  for (const harness of [{}, { workspaceSwitchAllowed: () => true }]) {
+    const f = setup({ harness });
+    await f.bridge.accept(f.frame('/m'));
+    const menu = f.latest();
+    assert.equal(menu.main_title.title, '工作区与任务');
+    assert.equal(menu.button_selection.question_key, 'workspace');
+    assert.ok((menu.button_list ?? []).some((button) => button.text.includes('切换工作区')));
   }
 });

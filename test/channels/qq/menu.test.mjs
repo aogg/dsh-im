@@ -344,3 +344,24 @@ test('QQ status, help and partial catalogs retain usable navigation and escape M
   await sendQqMenu(f.bot, {}, view, 'token');
   assert.ok(f.sent.at(-1).text.includes('\\[标题\\]'));
 });
+
+test('QQ hides the workspace section while the bot has no notification binding', async (t) => {
+  const gated = await fixture(t);
+  gated.harness.workspaceSwitchAllowed = () => false;
+  await gated.send('/m');
+  assert.doesNotMatch(gated.latestMenu().text, /📁 工作区/);
+  await gated.send('/m workspaces');
+  const page = gated.latestMenu();
+  assert.match(page.text, /当前机器人未绑定工作区，暂不能切换。/);
+  assert.doesNotMatch(page.text, /✓/, 'no workspace paths stay listed while gated');
+
+  for (const workspaceSwitchAllowed of [undefined, () => true]) {
+    const open = await fixture(t);
+    if (workspaceSwitchAllowed) open.harness.workspaceSwitchAllowed = workspaceSwitchAllowed;
+    await open.send('/m');
+    assert.match(open.latestMenu().text, /📁 工作区/);
+    await open.send('/m workspaces');
+    assert.match(open.latestMenu().text, /✓/);
+    assert.ok(open.latestMenu().text.includes(open.dir), 'the bound workspace path stays listed');
+  }
+});
