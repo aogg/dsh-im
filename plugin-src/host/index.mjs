@@ -25,6 +25,7 @@ import { installInboundTtlRpc } from './inbound-ttl-rpc.mjs';
 import { installSidebarSettingsRpc } from './sidebar-settings.mjs';
 import { installInjectedContext } from './injected-context.mjs';
 import { installSessionSyncCoordinator } from './session-sync-coordinator.mjs';
+import { installWorkspaceNotifier } from './workspace-notifier.mjs';
 import { installSessionTitlePrefix } from './session-title-prefix.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
 
@@ -58,6 +59,8 @@ export function createImHostPlugin(internals = {}) {
   const startDeliveryHttp = internals.installDeliveryHttp ?? installDeliveryHttp;
   const startSessionSync = internals.installSessionSyncCoordinator
     ?? installSessionSyncCoordinator;
+  const startWorkspaceNotifier = internals.installWorkspaceNotifier
+    ?? installWorkspaceNotifier;
   const makeDeliveryService = internals.createDeliveryService ?? createDeliveryService;
   const startFeishu = internals.applyFeishu ?? applyFeishu;
   const startWeixin = internals.applyWeixin ?? applyWeixin;
@@ -217,7 +220,19 @@ export function createImHostPlugin(internals = {}) {
         logger.error?.('[dsh-im] failed to activate inbound TTL settings; continuing with channels', error);
       }
       try {
-        startDelivery(ctx, deliveryService, { authority: config.rpcAuthority });
+        startDelivery(ctx, deliveryService, {
+          authority: config.rpcAuthority,
+          // The settings page lists Workspaces to bind; the registry only answers
+          // for this Host account, and paths are what the binding stores.
+          listWorkspaces: () => {
+            const registry = ctx?.workspaceRegistry;
+            if (!registry || typeof registry.list !== 'function') return [];
+            return registry.list().map((workspace) => ({
+              path: workspace.path,
+              title: workspace.title,
+            }));
+          },
+        });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate delivery management; continuing with channels', error);
       }
@@ -242,6 +257,13 @@ export function createImHostPlugin(internals = {}) {
           logger,
           inputScope: ctx.root ?? ctx,
         });
+        const notifier = startWorkspaceNotifier(ctx, deliveryService, {
+          logger,
+          inputScope: ctx.root ?? ctx,
+        });
+        // The Host question waterfall reaches the notifier through the service,
+        // which is created before the channels and stays the same object.
+        deliveryService.workspaceQuestions = notifier;
         installDsBotQuestionSync(ctx, deliveryService, { logger });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate Session sync; continuing with channels', error);

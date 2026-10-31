@@ -1,0 +1,253 @@
+import * as React from 'react';
+
+import { h } from './i18n.js';
+
+const EVENT_OPTIONS = Object.freeze([
+  Object.freeze({ key: 'completed', label: '任务完成', hint: '回合正常结束时发送最终回复' }),
+  Object.freeze({ key: 'failed', label: '异常结束', hint: '出错、被阻断或中断时发送原因' }),
+  Object.freeze({ key: 'question', label: '交互提问', hint: '需要补充信息时发到聊天，可直接回复作答' }),
+]);
+
+export function notificationEventsEnabled(events) {
+  return EVENT_OPTIONS.some((option) => events?.[option.key] === true);
+}
+
+async function invoke(rpcCall, endpoint, payload) {
+  if (typeof rpcCall !== 'function') throw new Error('通知设置暂不可用。');
+  const result = await rpcCall(endpoint, payload);
+  if (result?.ok === true) return result.value;
+  if (result?.ok === false) {
+    const error = new Error(result.error?.message || '请求失败，请稍后重试。');
+    error.code = result.error?.code;
+    throw error;
+  }
+  return result;
+}
+
+function Button({ children, kind = 'secondary', ...props }) {
+  return h('button', {
+    ...props,
+    type: props.type ?? 'button',
+    className: 'dim-deliveryButton',
+    'data-kind': kind,
+  }, children);
+}
+
+export function NotificationSettingsPage({ account, rpcCall }) {
+  const [phase, setPhase] = React.useState('loading');
+  const [error, setError] = React.useState(null);
+  const [events, setEvents] = React.useState({ completed: false, failed: false, question: false });
+  const [workspaces, setWorkspaces] = React.useState([]);
+  const [directories, setDirectories] = React.useState([]);
+  const [selectedTargets, setSelectedTargets] = React.useState([]);
+  const [targets, setTargets] = React.useState([]);
+  const [catalog, setCatalog] = React.useState([]);
+  const [directoryDraft, setDirectoryDraft] = React.useState('');
+  const [workspaceDraft, setWorkspaceDraft] = React.useState('');
+  const [saving, setSaving] = React.useState(false);
+  const [feedback, setFeedback] = React.useState(null);
+  const mounted = React.useRef(true);
+
+  const load = React.useCallback(async () => {
+    setPhase('loading');
+    setError(null);
+    try {
+      const [settings, listed] = await Promise.all([
+        invoke(rpcCall, 'notification.get', { botId: account.botId }),
+        invoke(rpcCall, 'workspace.list', {}).catch(() => []),
+      ]);
+      if (!mounted.current) return;
+      const config = settings?.config ?? {};
+      setEvents({ completed: false, failed: false, question: false, ...(config.events ?? {}) });
+      setWorkspaces(Array.isArray(config.workspaces) ? config.workspaces : []);
+      setDirectories(Array.isArray(config.directories) ? config.directories : []);
+      setSelectedTargets(Array.isArray(config.targets) ? config.targets : []);
+      setTargets(Array.isArray(settings?.targets) ? settings.targets : []);
+      setCatalog(Array.isArray(listed) ? listed : []);
+      setPhase('ready');
+    } catch (caught) {
+      if (!mounted.current) return;
+      setError(caught?.message || '无法读取通知设置，请稍后重试。');
+      setPhase('error');
+    }
+  }, [account.botId, rpcCall]);
+
+  React.useEffect(() => {
+    mounted.current = true;
+    void load();
+    return () => { mounted.current = false; };
+  }, [load]);
+
+  const save = async (next = {}) => {
+    setSaving(true);
+    setFeedback(null);
+    try {
+      await invoke(rpcCall, 'notification.set', {
+        botId: account.botId,
+        config: {
+          events: next.events ?? events,
+          workspaces: next.workspaces ?? workspaces,
+          directories: next.directories ?? directories,
+          targets: next.targets ?? selectedTargets,
+        },
+      });
+      if (next.events) setEvents(next.events);
+      if (next.workspaces) setWorkspaces(next.workspaces);
+      if (next.directories) setDirectories(next.directories);
+      if (next.targets) setSelectedTargets(next.targets);
+      setFeedback('已保存');
+    } catch (caught) {
+      setFeedback(caught?.message || '保存失败，请稍后重试。');
+    } finally {
+      if (mounted.current) setSaving(false);
+    }
+  };
+
+  const toggleEvent = (key, enabled) => {
+    const next = { ...events, [key]: enabled };
+    void save({ events: next });
+  };
+
+  const addWorkspace = () => {
+    const path = workspaceDraft.trim();
+    if (!path || workspaces.includes(path)) return;
+    void save({ workspaces: [...workspaces, path] });
+    setWorkspaceDraft('');
+  };
+
+  const removeWorkspace = (path) => {
+    void save({ workspaces: workspaces.filter((entry) => entry !== path) });
+  };
+
+  const addDirectory = () => {
+    const path = directoryDraft.trim();
+    if (!path || !path.startsWith('/') || directories.includes(path)) return;
+    void save({ directories: [...directories, path] });
+    setDirectoryDraft('');
+  };
+
+  const removeDirectory = (path) => {
+    void save({ directories: directories.filter((entry) => entry !== path) });
+  };
+
+  const toggleTarget = (targetId, checked) => {
+    const next = checked
+      ? [...new Set([...selectedTargets, targetId])]
+      : selectedTargets.filter((entry) => entry !== targetId);
+    void save({ targets: next });
+  };
+
+  if (phase === 'loading') {
+    return h('div', { className: 'dim-deliveryState', 'aria-busy': 'true' }, '正在读取通知设置…');
+  }
+  if (phase === 'error') {
+    return h('div', { className: 'dim-deliveryState', role: 'alert' },
+      h('p', null, error),
+      h(Button, { onClick: () => void load() }, '重新读取'));
+  }
+
+  const boundSet = new Set(workspaces);
+  const available = catalog.filter((entry) => entry?.path && !boundSet.has(entry.path));
+
+  return h('section', { className: 'dim-deliveryTargets' },
+    h('div', { className: 'dim-deliverySectionHeading' },
+      h('div', null,
+        h('h3', null, '事件通知'),
+        h('p', null, '这个机器人除了聊天，也可以把绑定工作区里的任务进展发到这里。可多选，也可只开其中一种。'))),
+    h('section', { className: 'dim-targetRow' },
+      h('div', { className: 'dim-targetSummary' },
+        h('div', { className: 'dim-targetTitle' }, h('strong', null, '通知事件'))),
+      EVENT_OPTIONS.map((option) => h('label', { key: option.key, className: 'dim-targetSessionSync' },
+        h('span', { className: 'dim-targetSessionSyncCopy' },
+          h('strong', null, option.label),
+          h('small', null, option.hint)),
+        h('input', {
+          type: 'checkbox',
+          checked: events[option.key] === true,
+          disabled: saving,
+          onChange: (event) => toggleEvent(option.key, event.target.checked),
+          'aria-label': option.label,
+        })))),
+    h('section', { className: 'dim-targetRow' },
+      h('div', { className: 'dim-targetSummary' },
+        h('div', { className: 'dim-targetTitle' }, h('strong', null, '绑定工作区')),
+        h('p', null, '绑定后，这些工作区里新开的会话也会自动通知，不必再次配置。')),
+      available.length > 0
+        ? h('div', { className: 'dim-targetFormGrid' },
+            h('label', { className: 'dim-targetField' },
+              h('span', null, '从工作区列表添加'),
+              h('select', {
+                value: workspaceDraft,
+                disabled: saving,
+                onChange: (event) => setWorkspaceDraft(event.target.value),
+              },
+              h('option', { value: '' }, '选择工作区'),
+              available.map((entry) => h('option', { key: entry.path, value: entry.path },
+                `${entry.title || entry.path} · ${entry.path}`)))))
+        : null,
+      h('div', { className: 'dim-targetFormGrid' },
+        h('label', { className: 'dim-targetField' },
+          h('span', null, '文件夹路径（自动覆盖其下工作区）'),
+          h('input', {
+            value: directoryDraft,
+            disabled: saving,
+            placeholder: '/code/www/my/github',
+            spellCheck: false,
+            onChange: (event) => setDirectoryDraft(event.target.value),
+          }))),
+      h('div', { className: 'dim-targetFormActions' },
+        available.length > 0
+          ? h(Button, { onClick: addWorkspace, disabled: saving || !workspaceDraft }, '添加选中工作区')
+          : null,
+        h(Button, { onClick: addDirectory, disabled: saving || !directoryDraft.trim() }, '添加文件夹')),
+      workspaces.length > 0
+        ? h('ul', { className: 'dim-targetList' }, workspaces.map((path) => h('li', {
+            key: path,
+            className: 'dim-targetRow',
+          },
+          h('div', { className: 'dim-targetSummary' },
+            h('div', { className: 'dim-targetTitle' }, h('strong', null, path)),
+            h('small', null, '精确绑定')),
+          h('div', { className: 'dim-targetActions' },
+            h(Button, { kind: 'danger', onClick: () => removeWorkspace(path), disabled: saving }, '移除')))))
+        : null,
+      directories.length > 0
+        ? h('ul', { className: 'dim-targetList' }, directories.map((path) => h('li', {
+            key: path,
+            className: 'dim-targetRow',
+          },
+          h('div', { className: 'dim-targetSummary' },
+            h('div', { className: 'dim-targetTitle' }, h('strong', null, path)),
+            h('small', null, '文件夹绑定：其下所有工作区')),
+          h('div', { className: 'dim-targetActions' },
+            h(Button, { kind: 'danger', onClick: () => removeDirectory(path), disabled: saving }, '移除')))))
+        : null,
+      workspaces.length === 0 && directories.length === 0
+        ? h('p', { className: 'dim-deliveryState' }, '尚未绑定任何工作区；未绑定时不会发送通知。')
+        : null),
+    h('section', { className: 'dim-targetRow' },
+      h('div', { className: 'dim-targetSummary' },
+        h('div', { className: 'dim-targetTitle' }, h('strong', null, '接收目标')),
+        h('p', null, '不勾选时发送给该机器人的全部投递目标。'))),
+    targets.length === 0
+      ? h('p', { className: 'dim-deliveryState' }, '还没有投递目标；先在「投递设置」里新建一个。')
+      : h('div', { className: 'dim-targetList' }, targets.map((target) => h('label', {
+          key: target.targetId,
+          className: 'dim-targetSessionSync',
+        },
+        h('span', { className: 'dim-targetSessionSyncCopy' },
+          h('strong', null, target.name || target.targetId),
+          h('small', null, target.kind)),
+        h('input', {
+          type: 'checkbox',
+          checked: selectedTargets.includes(target.targetId),
+          disabled: saving,
+          onChange: (event) => toggleTarget(target.targetId, event.target.checked),
+          'aria-label': target.targetId,
+        })))),
+    feedback ? h('p', {
+      className: 'dim-targetFeedback',
+      role: 'status',
+      'data-tone': feedback === '已保存' ? 'success' : 'error',
+    }, feedback) : null);
+}

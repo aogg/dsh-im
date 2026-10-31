@@ -162,7 +162,11 @@ test('Host provides #65 and installs #84 with the same delivery service', async 
 
   assert.equal(provided[0][0], 'dshIm');
   assert.equal(rpc[0][1], deliveryService);
-  assert.deepEqual(rpc[0][2], { authority: 'trusted-host' });
+  assert.deepEqual(rpc[0][2], {
+    authority: 'trusted-host',
+    listWorkspaces: rpc[0][2].listWorkspaces,
+  });
+  assert.equal(typeof rpc[0][2].listWorkspaces, 'function');
   assert.equal(http[0][1], deliveryService);
   assert.ok(channelServices.every((service) => service === deliveryService));
   assert.deepEqual(await provided[0][1].listTargets('bot_one'), [{ targetId: 'target' }]);

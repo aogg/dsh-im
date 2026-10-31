@@ -169,6 +169,15 @@ export function consumeDshImInputOrigin(scope, rpcId) {
   return origins.delete(rpcId);
 }
 
+/** Read an origin without consuming it; another listener may still claim it. */
+export function peekDshImInputOrigin(scope, rpcId) {
+  if (!scope || !['object', 'function', 'string'].includes(typeof scope)
+    || typeof rpcId !== 'string' || !rpcId) return false;
+  const origins = interactionRegistry(scope).imInputOrigins;
+  pruneImInputOrigins(origins);
+  return origins.has(rpcId);
+}
+
 // A Host RPC may not accept cancellation itself. Bound the caller's wait
 // without retrying an operation that the Host may already have accepted.
 function callWithSignal(call, signal) {

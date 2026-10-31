@@ -529,11 +529,20 @@ export function createDeliveryAdapter({
         { targetIdRequired: false },
       ));
     },
+    notificationConfig: (botId) => workspaces.notificationFor(botId),
+    listNotificationBots: () => workspaces.listNotificationBots(),
+    setNotificationConfig: (botId, config) => workspaces.setNotification(botId, config),
+    /** Present one Host question in a notification target and wait for its reply. */
+    async presentNotificationQuestion(botId, targetId, interaction, options = {}) {
+      const target = workspaces.deliveryTargetFor(botId, targetId);
+      if (!target) return false;
+      if (typeof coreController.presentSessionSyncQuestion !== 'function') return false;
+      return coreController.presentSessionSyncQuestion(botId, target, interaction, options);
+    },
     createTarget: (botId, target) => workspaces.createDeliveryTarget(
       botId,
       normalizeDeliveryTarget(channel, target),
-    ),
-    updateTarget: (botId, targetId, replacement) => workspaces.updateDeliveryTarget(
+    ),    updateTarget: (botId, targetId, replacement) => workspaces.updateDeliveryTarget(
       botId,
       targetId,
       normalizeDeliveryTarget(channel, replacement, { targetIdRequired: false }),

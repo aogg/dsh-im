@@ -1,3 +1,5 @@
+import { isAbsolute } from 'node:path';
+
 import { registerManagementRpc } from '../management-rpc.mjs';
 import { resolveRpcAuthority } from './rpc-authority.mjs';
 
@@ -16,6 +18,9 @@ export const DELIVERY_ENDPOINTS = Object.freeze({
   deleteTarget: 'target.delete',
   setSessionSync: 'target.session-sync.set',
   testTarget: 'target.test',
+  notificationGet: 'notification.get',
+  notificationSet: 'notification.set',
+  workspaceList: 'workspace.list',
 });
 
 const ENDPOINTS = new Set(Object.values(DELIVERY_ENDPOINTS));
@@ -76,8 +81,35 @@ function validDraftTarget(value) {
     && isRecord(value.route);
 }
 
+function validNotificationConfig(value) {
+  if (!isRecord(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.some((key) => !['events', 'workspaces', 'directories', 'targets'].includes(key))) return false;
+  const events = value.events;
+  if (!isRecord(events) || Object.keys(events).some((key) => !['completed', 'failed', 'question'].includes(key))) return false;
+  if (Object.values(events).some((enabled) => typeof enabled !== 'boolean')) return false;
+  for (const field of ['workspaces', 'directories']) {
+    const list = value[field];
+    if (list === undefined) continue;
+    if (!Array.isArray(list) || list.length > 64
+      || list.some((item) => typeof item !== 'string' || !item.trim() || !isAbsolute(item.trim()))) return false;
+  }
+  const targets = value.targets;
+  if (targets !== undefined
+    && (!Array.isArray(targets) || targets.length > 64 || targets.some((id) => !validTargetId(id)))) return false;
+  return true;
+}
+
 function validPayload(endpoint, payload) {
   if (!ENDPOINTS.has(endpoint) || !isRecord(payload)) return false;
+  if (endpoint === DELIVERY_ENDPOINTS.workspaceList) return exactKeys(payload, []);
+  if (endpoint === DELIVERY_ENDPOINTS.notificationGet) {
+    return exactKeys(payload, ['botId']) && validBotId(payload.botId);
+  }
+  if (endpoint === DELIVERY_ENDPOINTS.notificationSet) {
+    return exactKeys(payload, ['botId', 'config'])
+      && validBotId(payload.botId) && validNotificationConfig(payload.config);
+  }
   if (endpoint === DELIVERY_ENDPOINTS.listDsBotSessions) return exactKeys(payload, []);
   if (endpoint === DELIVERY_ENDPOINTS.send) {
     return (exactKeys(payload, ['botId', 'targetId', 'text'])
@@ -128,7 +160,7 @@ function publicError(error) {
   return { code, message: code, details: {} };
 }
 
-export function createDeliveryRpcHandler(service) {
+export function createDeliveryRpcHandler(service, { listWorkspaces } = {}) {
   for (const method of [
     'send',
     'listTargets',
@@ -153,7 +185,15 @@ export function createDeliveryRpcHandler(service) {
     }
     try {
       let value;
-      if (endpoint === DELIVERY_ENDPOINTS.listDsBotSessions) {
+      if (endpoint === DELIVERY_ENDPOINTS.workspaceList) {
+        value = typeof listWorkspaces === 'function' ? await listWorkspaces() : [];
+      } else if (endpoint === DELIVERY_ENDPOINTS.notificationGet) {
+        if (typeof service.getNotification !== 'function') throw new TypeError('Notification settings are unavailable');
+        value = await service.getNotification(payload.botId);
+      } else if (endpoint === DELIVERY_ENDPOINTS.notificationSet) {
+        if (typeof service.setNotification !== 'function') throw new TypeError('Notification settings are unavailable');
+        value = await service.setNotification(payload.botId, payload.config);
+      } else if (endpoint === DELIVERY_ENDPOINTS.listDsBotSessions) {
         value = await service.listDsBotSessions();
       } else if (endpoint === DELIVERY_ENDPOINTS.dsBotStatus) {
         value = await service.dsBotStatus(payload.botId);
@@ -196,10 +236,10 @@ export function createDeliveryRpcHandler(service) {
   };
 }
 
-export function installDeliveryRpc(ctx, service, { authority } = {}) {
+export function installDeliveryRpc(ctx, service, { authority, listWorkspaces } = {}) {
   return registerManagementRpc(ctx,
     DELIVERY_RPC_CHANNEL,
-    createDeliveryRpcHandler(service),
+    createDeliveryRpcHandler(service, { listWorkspaces }),
     { authority: resolveRpcAuthority(authority) },
   );
 }

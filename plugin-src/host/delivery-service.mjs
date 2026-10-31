@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto';
 import { normalizeDeliveryTarget } from './delivery-adapter.mjs';
 import { COMPETITIVE_APPROVAL_CHANNELS } from '../../src/channels/shared/harness-approval.mjs';
 import { t } from '../../src/channels/shared/i18n.mjs';
+import { workspaceMatchesBinding } from '../../src/channels/shared/workspace-binding.mjs';
+import { harnessQuestionText } from '../../src/channels/shared/harness-question.mjs';
 
 const BOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const TARGET_ID_PATTERN = /^[A-Za-z0-9._:@-]{1,128}$/;
@@ -140,6 +142,13 @@ function sessionSyncState(value, available) {
     return { enabled, state };
   }
   return { enabled: false, state: 'unavailable' };
+}
+
+function questionNoticeText(interaction) {
+  const questions = Array.isArray(interaction?.payload?.questions) ? interaction.payload.questions : [];
+  const first = questions[0];
+  if (!first) return t('本会话有问题等待回答，请在桌面端回答。');
+  return harnessQuestionText(first, 0, questions.length, { hasButtons: false });
 }
 
 export class DeliveryService {
@@ -474,6 +483,165 @@ export class DeliveryService {
       }
       throw publicOperationError(error);
     }
+  }
+
+  async getNotification(botId) {
+    const id = botIdOf(botId);
+    const adapter = await this.#adapterFor(id);
+    if (typeof adapter.notificationConfig !== 'function') {
+      throw deliveryError('capability-unavailable');
+    }
+    let config;
+    try {
+      config = await adapter.notificationConfig(id);
+    } catch (error) {
+      throw publicOperationError(error);
+    }
+    let targets = [];
+    try {
+      targets = await adapter.listTargets(id);
+    } catch (error) {
+      throw publicOperationError(error);
+    }
+    return {
+      botId: id,
+      channel: adapter.channel,
+      config: config ?? {
+        events: { completed: false, failed: false, question: false },
+        workspaces: [],
+        directories: [],
+        targets: [],
+      },
+      targets: targets.map((target) => ({
+        targetId: targetIdOf(target?.targetId),
+        kind: typeof target?.kind === 'string' ? target.kind : 'unknown',
+        ...(typeof target?.name === 'string' && target.name ? { name: target.name } : {}),
+      })),
+    };
+  }
+
+  async setNotification(botId, config) {
+    const id = botIdOf(botId);
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      throw deliveryError('bad-request', 'Invalid notification config');
+    }
+    const adapter = await this.#adapterFor(id);
+    if (typeof adapter.setNotificationConfig !== 'function') {
+      throw deliveryError('capability-unavailable');
+    }
+    try {
+      return await adapter.setNotificationConfig(id, config);
+    } catch (error) {
+      throw publicOperationError(error);
+    }
+  }
+
+  /**
+   * Every delivery target whose bot selected `event` for a workspace binding
+   * that contains `workspace`. Adapters that cannot answer stay silent.
+   */
+  async listWorkspaceNotificationTargets(workspace, event) {
+    if (typeof workspace !== 'string' || !workspace) return [];
+    const matches = [];
+    for (const { adapter } of this.#adapters.values()) {
+      if (typeof adapter.listNotificationBots !== 'function') continue;
+      let botIds;
+      try {
+        botIds = await adapter.listNotificationBots();
+      } catch {
+        continue;
+      }
+      for (const botId of botIds) {
+        let config;
+        let targets;
+        try {
+          config = await adapter.notificationConfig(botId);
+          if (!config || config.events?.[event] !== true) continue;
+          if (!workspaceMatchesBinding(workspace, config)) continue;
+          targets = await adapter.listTargets(botId);
+        } catch {
+          continue;
+        }
+        const selected = Array.isArray(config.targets) && config.targets.length > 0
+          ? targets.filter((target) => config.targets.includes(target?.targetId))
+          : targets;
+        for (const target of selected) {
+          if (typeof target?.targetId !== 'string' || typeof target?.kind !== 'string') continue;
+          matches.push({
+            channel: adapter.channel,
+            botId,
+            targetId: target.targetId,
+            target: { targetId: target.targetId, kind: target.kind, route: target.route },
+          });
+        }
+      }
+    }
+    return matches;
+  }
+
+  async sendWorkspaceNotice(botId, target, text, { signal, format = 'plain' } = {}) {
+    const id = botIdOf(botId);
+    if (typeof text !== 'string' || !text.trim()) throw deliveryError('bad-request', 'Invalid notice text');
+    cancellation(signal);
+    const registration = await this.#checkedRegistrationFor(id);
+    const { adapter } = registration;
+    if (typeof adapter.sendText !== 'function') throw deliveryError('capability-unavailable');
+    const normalized = normalizeDeliveryTarget(adapter.channel, {
+      targetId: targetIdOf(target?.targetId),
+      kind: target?.kind,
+      route: structuredClone(target?.route),
+    });
+    this.#assertRegistered(registration);
+    try {
+      const result = await adapter.sendText(id, normalized, text, {
+        signal,
+        ...(format === 'markdown' ? { format } : {}),
+      });
+      if (result === false || result?.sent === false) throw deliveryError('delivery-failed');
+      return { sent: true };
+    } catch (error) {
+      throw publicOperationError(error);
+    }
+  }
+
+  /**
+   * Offer a pending Host question to the notification targets of one workspace.
+   * Targets already mirrored by session sync are skipped. With one target the
+   * channel's interactive question card is used; with several, every target gets
+   * a card and the first answer settles the rest through `completion`.
+   */
+  async presentWorkspaceQuestion(sessionId, workspace, interaction, options = {}) {
+    const { signal, completion } = options;
+    if (signal?.aborted) return false;
+    const matches = await this.listWorkspaceNotificationTargets(workspace, 'question');
+    if (signal?.aborted || matches.length === 0) return false;
+    let synced = [];
+    try {
+      synced = await this.listSessionSyncTargets(sessionId);
+    } catch {
+      synced = [];
+    }
+    const available = matches.filter((match) => !synced.some((target) => (
+      target.botId === match.botId && target.targetId === match.targetId
+    )));
+    if (available.length === 0) return false;
+    const presented = await Promise.allSettled(available.map(async (match) => {
+      const adapter = await this.#adapterFor(match.botId);
+      if (typeof adapter.presentNotificationQuestion !== 'function') return false;
+      return adapter.presentNotificationQuestion(match.botId, match.targetId, interaction, {
+        ...options,
+        key: `notify:${match.botId}:${match.targetId}`,
+      });
+    }));
+    if (presented.some((result) => result.status === 'fulfilled' && result.value === true)) {
+      return true;
+    }
+    if (signal?.aborted) return false;
+    const text = questionNoticeText(interaction);
+    const results = await Promise.allSettled(available.map((match) => this.sendWorkspaceNotice(
+      match.botId, match.target, text, { signal },
+    )));
+    return results.some((result) => result.status === 'fulfilled');
   }
 
   #assertRegistered(registration) {

@@ -1133,6 +1133,11 @@ export class TextHarnessBridge {
           t('直接发送文字、图片或文件即可继续当前会话。'),
           ...commandHelpLines(this.#descriptor.key),
         ].join('\n'));
+        // The help page doubles as the workspace switcher: the same picker /ws
+        // would send, so a reader does not have to type a command to change
+        // workspace. Channels without card support keep the text list above.
+        const listing = await runWorkspaceCommand('/workspace', this.#harness, conversationKey).catch(() => null);
+        if (listing?.listing) await this.#presentWorkspaceCommand(target, listing, conversationKey);
         return;
       }
       if (!hasImages && !hasFiles && command === '/status') {

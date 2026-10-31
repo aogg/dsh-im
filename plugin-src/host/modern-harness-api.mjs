@@ -649,18 +649,43 @@ class ModernHarnessApi {
         question.abort(questionError('the question ended', 'ASK_ABORTED'));
       }
     });
+    // A question in a workspace-bound Session is also offered to the bots that
+    // subscribed to that workspace. Delivery targets already mirrored by session
+    // sync are skipped inside the service, so one chat never gets two cards.
+    const workspace = request?.agent?.session?.header?.cwd;
+    const notify = (typeof workspace === 'string' && workspace
+      && typeof this.#deliveryService?.workspaceQuestions?.presentQuestion === 'function')
+      ? Promise.resolve().then(() => {
+          if (question.signal.aborted) return false;
+          return this.#deliveryService.workspaceQuestions.presentQuestion(
+            sessionId,
+            workspace,
+            { ...im.interaction, withdraw },
+            { signal: question.signal, completion: result },
+          );
+        }).catch((error) => {
+          if (!question.signal.aborted) {
+            console.warn('[dsh-im] workspace question delivery unavailable:', error?.code ?? error?.name);
+          }
+          return false;
+        })
+      : Promise.resolve(false);
     if (!owner) {
       Promise.resolve().then(() => {
         if (question.signal.aborted) return false;
         return this.#deliveryService.presentSessionSyncQuestion(sessionId, {
           ...im.interaction, withdraw,
         }, { signal: question.signal, completion: result });
-      }).then((available) => {
-        if (!available) withdraw();
+      }).then(async (available) => {
+        if (available) return;
+        if (await notify) return;
+        withdraw();
       }, (error) => {
         if (!question.signal.aborted) console.warn('[dsh-im] synced question delivery unavailable:', error?.code ?? error?.name);
-        withdraw();
+        void notify.then((available) => { if (!available) withdraw(); });
       });
+    } else {
+      void notify;
     }
     return result;
   }

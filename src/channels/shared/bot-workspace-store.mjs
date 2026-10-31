@@ -51,7 +51,8 @@ import { conversationDirectoryName, prepareDirectoryPath } from './conversation-
 const DELIVERY_DOCUMENT_VERSION = 2;
 const SESSION_SYNC_DOCUMENT_VERSION = 3;
 const DS_BOT_DOCUMENT_VERSION = 4;
-export const CURRENT_DOCUMENT_VERSION = 5;
+const NOTIFICATION_DOCUMENT_VERSION = 6;
+export const CURRENT_DOCUMENT_VERSION = NOTIFICATION_DOCUMENT_VERSION;
 const EMPTY_DOCUMENT = Object.freeze({ version: 1, workspaces: Object.freeze({}) });
 
 function invalidWorkspaceConfig(field, issue) {
@@ -272,6 +273,73 @@ function normalizeDeliveryTargets(value, { version } = {}) {
   return deliveryTargets;
 }
 
+function normalizeNotificationPaths(value, field) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 64) {
+    throw invalidWorkspaceConfig(field, 'invalid-notification');
+  }
+  const paths = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || !item.trim() || !isAbsolute(item.trim())) {
+      throw invalidWorkspaceConfig(field, 'invalid-notification');
+    }
+    const path = resolve(item.trim());
+    if (!paths.includes(path)) paths.push(path);
+  }
+  return paths;
+}
+
+const NOTIFICATION_EVENTS = Object.freeze(['completed', 'failed', 'question']);
+
+function normalizeNotificationConfig(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw invalidWorkspaceConfig('notification', 'invalid-notification');
+  }
+  const allowed = new Set(['events', 'workspaces', 'directories', 'targets']);
+  if (Object.keys(value).some((key) => !allowed.has(key))) {
+    throw invalidWorkspaceConfig('notification', 'invalid-notification');
+  }
+  const events = value.events ?? {};
+  if (!events || typeof events !== 'object' || Array.isArray(events)) {
+    throw invalidWorkspaceConfig('notification.events', 'invalid-notification');
+  }
+  if (Object.keys(events).some((key) => !NOTIFICATION_EVENTS.includes(key))) {
+    throw invalidWorkspaceConfig('notification.events', 'invalid-notification');
+  }
+  const normalizedEvents = Object.fromEntries(NOTIFICATION_EVENTS.map((key) => [key, events[key] === true]));
+  let targets = [];
+  if (value.targets !== undefined) {
+    if (!Array.isArray(value.targets) || value.targets.length > 64) {
+      throw invalidWorkspaceConfig('notification.targets', 'invalid-notification');
+    }
+    targets = [...new Set(value.targets.map((targetId) => targetIdOf(targetId)))];
+  }
+  return {
+    events: normalizedEvents,
+    workspaces: normalizeNotificationPaths(value.workspaces, 'notification.workspaces'),
+    directories: normalizeNotificationPaths(value.directories, 'notification.directories'),
+    targets,
+  };
+}
+
+function normalizeNotifications(value) {
+  const notifications = Object.create(null);
+  if (value === undefined) return notifications;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return invalidWorkspaceConfig('notifications', 'expected-object');
+  }
+  for (const [botId, config] of Object.entries(value)) {
+    try {
+      botIdOf(botId);
+      notifications[botId] = normalizeNotificationConfig(config);
+    } catch {
+      // A damaged entry must not disable notifications for every other bot.
+      continue;
+    }
+  }
+  return notifications;
+}
+
 function normalizeAccessPolicies(value, workspaces) {
   const accessPolicies = Object.create(null);
   if (value === undefined) return accessPolicies;
@@ -314,7 +382,7 @@ function normalizeDsBotBindings(value) {
 
 function normalizeDocument(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return invalidWorkspaceConfig('$', 'expected-object');
-  if (![1, DELIVERY_DOCUMENT_VERSION, SESSION_SYNC_DOCUMENT_VERSION, DS_BOT_DOCUMENT_VERSION, CURRENT_DOCUMENT_VERSION].includes(value.version)) return invalidWorkspaceConfig('version', 'unsupported-version');
+  if (![1, DELIVERY_DOCUMENT_VERSION, SESSION_SYNC_DOCUMENT_VERSION, DS_BOT_DOCUMENT_VERSION, 5, NOTIFICATION_DOCUMENT_VERSION].includes(value.version)) return invalidWorkspaceConfig('version', 'unsupported-version');
   if (!value.workspaces || typeof value.workspaces !== 'object' || Array.isArray(value.workspaces)) return invalidWorkspaceConfig('workspaces', 'expected-object');
   const workspaces = {};
   for (const [index, [botId, workspace]] of Object.entries(value.workspaces).entries()) {
@@ -385,12 +453,14 @@ function normalizeDocument(value) {
     }
   }
   const accessPolicies = normalizeAccessPolicies(value.accessPolicies, workspaces);
+  const notifications = normalizeNotifications(value.notifications);
   const conversationDirectory = normalizeConversationDirectory(value.conversationDirectory);
   const conversationDirectories = normalizeConversationDirectoryOverrides(value.conversationDirectories);
   const sessionDirectories = normalizeSessionDirectories(value.sessionDirectories);
   const version = Math.max(
     value.version,
     value.accessPolicies === undefined ? 1 : DELIVERY_DOCUMENT_VERSION,
+    Object.keys(notifications).length > 0 ? NOTIFICATION_DOCUMENT_VERSION : 0,
   );
   return {
     // A v1 file cannot be emitted with this optional v2 section. If one is
@@ -407,6 +477,7 @@ function normalizeDocument(value) {
     deliveryTargets,
     dsBotBindings,
     accessPolicies,
+    notifications,
     aliases,
     busyMessageModes,
   };
@@ -425,6 +496,7 @@ function storedDocument({
   deliveryTargets,
   dsBotBindings,
   accessPolicies,
+  notifications,
   aliases,
   busyMessageModes,
 }) {
@@ -448,6 +520,9 @@ function storedDocument({
   }
   if (version >= DELIVERY_DOCUMENT_VERSION && Object.keys(accessPolicies).length > 0) {
     document.accessPolicies = accessPolicies;
+  }
+  if (version >= NOTIFICATION_DOCUMENT_VERSION && Object.keys(notifications).length > 0) {
+    document.notifications = notifications;
   }
   return document;
 }
@@ -501,6 +576,7 @@ export class BotWorkspaceStore {
   #deliveryTargets = Object.create(null);
   #dsBotBindings = Object.create(null);
   #accessPolicies = Object.create(null);
+  #notifications = Object.create(null);
   #conversationWorkspaces = Object.create(null);
   #conversationDirectory = null;
   #conversationDirectories = Object.create(null);
@@ -538,6 +614,7 @@ export class BotWorkspaceStore {
       this.#deliveryTargets = normalized.deliveryTargets;
       this.#dsBotBindings = normalized.dsBotBindings;
       this.#accessPolicies = normalized.accessPolicies;
+      this.#notifications = normalized.notifications;
       this.#conversationWorkspaces = normalized.conversationWorkspaces;
       this.#conversationDirectory = normalized.conversationDirectory;
       this.#conversationDirectories = normalized.conversationDirectories;
@@ -554,6 +631,7 @@ export class BotWorkspaceStore {
       this.#deliveryTargets = Object.create(null);
       this.#dsBotBindings = Object.create(null);
       this.#accessPolicies = Object.create(null);
+      this.#notifications = Object.create(null);
       this.#conversationWorkspaces = Object.create(null);
       this.#conversationDirectory = null;
       this.#conversationDirectories = Object.create(null);
@@ -889,6 +967,48 @@ export class BotWorkspaceStore {
       this.#deliveryTargets = next;
       this.#version = CURRENT_DOCUMENT_VERSION;
       return conversationKey !== null;
+    });
+  }
+
+  notificationFor(botId) {
+    const id = botIdOf(botId);
+    if (!this.has(id)) throw deliveryTargetError('unknown-bot', 'Unknown bot');
+    const config = this.#notifications[id];
+    return config ? structuredClone(config) : null;
+  }
+
+  listNotificationBots() {
+    return Object.keys(this.#notifications).filter((botId) => this.has(botId)).sort();
+  }
+
+  async setNotification(botId, config) {
+    const id = botIdOf(botId);
+    const normalized = config === null ? null : normalizeNotificationConfig(config);
+    return this.#enqueue(id, async () => {
+      if (!this.has(id)) throw deliveryTargetError('unknown-bot', 'Unknown bot');
+      const next = { ...this.#notifications };
+      if (normalized === null) delete next[id];
+      else next[id] = normalized;
+      const nextVersion = normalized === null
+        ? this.#version
+        : Math.max(this.#version, NOTIFICATION_DOCUMENT_VERSION);
+      await this.#persist(
+        this.#contextEnhancement,
+        this.#deliveryTargets,
+        nextVersion,
+        this.#accessPolicies,
+        this.#aliases,
+        this.#conversationWorkspaces,
+        this.#busyMessageModes,
+        this.#dsBotBindings,
+        this.#conversationDirectory,
+        this.#conversationDirectories,
+        this.#sessionDirectories,
+        next,
+      );
+      this.#notifications = next;
+      this.#version = nextVersion;
+      return normalized ? structuredClone(normalized) : null;
     });
   }
 
@@ -1697,6 +1817,7 @@ export class BotWorkspaceStore {
     conversationDirectory = this.#conversationDirectory,
     conversationDirectories = this.#conversationDirectories,
     sessionDirectories = this.#sessionDirectories,
+    notifications = this.#notifications,
   ) {
     await writeStoredDocument(this.#path, storedDocument({
       version,
@@ -1708,6 +1829,7 @@ export class BotWorkspaceStore {
       deliveryTargets,
       dsBotBindings,
       accessPolicies,
+      notifications,
       aliases,
       busyMessageModes,
       conversationDirectory,
@@ -1727,6 +1849,7 @@ export class BotWorkspaceStore {
       || Object.keys(this.#deliveryTargets).length > 0
       || Object.keys(this.#dsBotBindings).length > 0
       || Object.keys(this.#accessPolicies).length > 0
+      || Object.keys(this.#notifications).length > 0
       || Object.keys(this.#conversationWorkspaces).length > 0) {
       await this.#persist();
       return;
