@@ -210,7 +210,8 @@ test('the composed host serves other real channels while Feishu is loading and a
   }));
   const internals = Object.fromEntries([
     'installUpdateRpc', 'installInboundTtlRpc', 'installDeliveryRpc', 'installDeliveryHttp',
-    'installSessionSyncCoordinator', 'installHostLanguage', 'installHostLanguageRpc',
+    'installBotSessionsRpc', 'installSessionSyncCoordinator', 'installHostLanguage',
+    'installHostLanguageRpc',
   ].map(name => [name, () => {}]));
   const fiber = f.start(createImHostPlugin(internals).apply, config);
   try {

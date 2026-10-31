@@ -68,6 +68,7 @@ import {
   DELIVERY_RPC_CHANNEL,
   DeliveryTargetSettingsPage,
 } from './delivery-settings.js';
+import { BotSessionsPanel, BOT_SESSIONS_RPC_CHANNEL } from './bot-sessions-panel.js';
 import {
   GLOBAL_SETTINGS_RPC_CHANNEL,
   GLOBAL_SETTINGS_TAB_ID,
@@ -116,6 +117,11 @@ const CHANNELS = Object.freeze([
   { id: 'email', label: '邮箱', note: '（实验功能）' },
   { id: 'matrix', label: 'Matrix', note: '（实验功能）' },
   { id: 'office', label: 'AI Office', note: '（实验功能）' },
+]);
+
+const VIEWS = Object.freeze([
+  Object.freeze({ key: 'bots', label: '机器人' }),
+  Object.freeze({ key: 'sessions', label: '会话列表' }),
 ]);
 
 function WeixinLogo() {
@@ -236,6 +242,7 @@ export function IMSettingsTab({
   updateRpcCall,
   deliveryRpcCall,
   globalSettingsRpcCall,
+  botSessionsRpcCall,
   workspaceDirectoryPicker,
   preferredSectionId,
   browserLocation = globalThis.location,
@@ -246,6 +253,7 @@ export function IMSettingsTab({
       || CHANNELS.some((channel) => channel.id === preferredSectionId)
       ? preferredSectionId : 'weixin'
   ));
+  const [view, setView] = React.useState('bots');
   const [loopbackRecovery, setLoopbackRecovery] = React.useState(null);
   const [runningVersion, setRunningVersion] = React.useState(IM_PLUGIN_VERSION);
   const [deliverySettings, setDeliverySettings] = React.useState(null);
@@ -288,6 +296,7 @@ export function IMSettingsTab({
     updateRpcCall,
     deliveryRpcCall,
     globalSettingsRpcCall,
+    botSessionsRpcCall,
     imessageRpcCall,
     emailRpcCall,
     matrixRpcCall,
@@ -299,6 +308,7 @@ export function IMSettingsTab({
     dingtalkRpcCall,
     discordRpcCall,
     deliveryRpcCall,
+    botSessionsRpcCall,
     feishuRpcCall,
     globalSettingsRpcCall,
     imessageRpcCall,
@@ -368,6 +378,7 @@ export function IMSettingsTab({
           onClick: () => {
             setSelected(GLOBAL_SETTINGS_TAB_ID);
             setDeliverySettings(null);
+            setView('bots');
           },
         }, h(GlobalSettingsLogoGlyph, { size: 17 })),
         h('span', {
@@ -376,7 +387,45 @@ export function IMSettingsTab({
           role: 'tooltip',
         }, '通用设置'))),
     ),
-    h('div', { className: 'dim-layout' },
+    h('div', { className: 'dim-pageTabsBar' },
+      h('div', {
+        className: 'dim-generalSettingsTabs',
+        role: 'tablist',
+        'aria-label': 'IM 机器人视图',
+      },
+      VIEWS.map((item, index) => h('button', {
+        key: item.key,
+        type: 'button',
+        role: 'tab',
+        id: `dim-im-view-${item.key}`,
+        className: 'dim-generalSettingsTab',
+        'aria-selected': view === item.key,
+        'aria-controls': `dim-im-view-panel-${item.key}`,
+        tabIndex: view === item.key ? 0 : -1,
+        onClick: () => setView(item.key),
+        onKeyDown: (event) => {
+          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+          event.preventDefault();
+          const next = event.key === 'Home' ? 0
+            : event.key === 'End' ? VIEWS.length - 1
+              : (index + (event.key === 'ArrowRight' ? 1 : -1) + VIEWS.length) % VIEWS.length;
+          const target = VIEWS[next];
+          setView(target.key);
+          globalThis.document?.getElementById(`dim-im-view-${target.key}`)?.focus();
+        },
+      }, item.label)))),
+    view === 'sessions'
+      ? h('div', {
+        id: 'dim-im-view-panel-sessions',
+        role: 'tabpanel',
+        'aria-labelledby': 'dim-im-view-sessions',
+      }, h(BotSessionsPanel, { rpcCall: rpcCalls.botSessionsRpcCall }))
+      : h('div', {
+        id: 'dim-im-view-panel-bots',
+        className: 'dim-layout',
+        role: 'tabpanel',
+        'aria-labelledby': 'dim-im-view-bots',
+      },
       h('nav', { className: 'dim-rail', role: 'tablist', 'aria-label': 'IM 设置导航' },
         visibleChannels.map((channel) => h('button', {
           key: channel.id,
@@ -552,6 +601,8 @@ export function apply(ctx) {
     managementRpc(ctx.connection, UPDATE_RPC_CHANNEL, endpoint, payload, signal);
   const deliveryRpcCall = (endpoint, payload, signal) =>
     managementRpc(ctx.connection, DELIVERY_RPC_CHANNEL, endpoint, payload, signal);
+  const botSessionsRpcCall = (endpoint, payload, signal) =>
+    managementRpc(ctx.connection, BOT_SESSIONS_RPC_CHANNEL, endpoint, payload, signal);
   const globalSettingsRpcCall = (endpoint, payload, signal) =>
     managementRpc(ctx.connection, Object.values(SIDEBAR_SETTINGS_ENDPOINTS).includes(endpoint)
       ? SIDEBAR_SETTINGS_RPC_CHANNEL : GLOBAL_SETTINGS_RPC_CHANNEL, endpoint, payload, signal);
@@ -578,6 +629,7 @@ export function apply(ctx) {
     matrixRpcCall,
     updateRpcCall,
     deliveryRpcCall,
+    botSessionsRpcCall,
     globalSettingsRpcCall,
     workspaceDirectoryPicker,
   };

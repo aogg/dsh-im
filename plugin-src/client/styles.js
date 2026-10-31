@@ -701,6 +701,31 @@ const CSS = String.raw`
 .dim-generalSettingsTab[aria-selected="true"]::after { background: var(--dim-blue); transform: scaleX(1); }
 .dim-generalSettingsTab:focus-visible { outline: 2px solid var(--dim-blue); outline-offset: -2px; border-radius: 5px; }
 .dim-generalSettingsTabPanel { min-width: 0; padding-top: 14px; }
+.dim-pageTabsBar { margin: 0 0 18px; border-bottom: 1px solid var(--dsw-alias-border-l2, #dfe1e5); }
+.dim-botSessionsPage { min-width: 0; display: grid; align-content: start; gap: 14px; padding-bottom: 24px; }
+.dim-botSessionsHeading { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.dim-botSessionsHeading p { margin: 0; color: var(--dsw-alias-label-secondary, #646a73); font-size: 12px; line-height: 18px; }
+.dim-botSessionsState { display: grid; justify-items: center; gap: 8px; padding: 26px 18px; border: 1px dashed var(--dsw-alias-border-l2, #dfe1e5); border-radius: 14px; color: var(--dsw-alias-label-secondary, #646a73); font-size: 13px; line-height: 20px; text-align: center; }
+.dim-botSessionsState p { margin: 0; }
+.dim-botSessionsState strong { color: var(--dsw-alias-label-primary, #1f2329); font-size: 14px; line-height: 20px; font-weight: 650; }
+.dim-botSessionGroups { min-width: 0; display: grid; gap: 14px; }
+.dim-botSessionGroup { overflow: hidden; border: 1px solid var(--dsw-alias-border-l2, #e5e6eb); border-radius: 14px; background: var(--dsw-alias-bg-layer-1, #fff); box-shadow: 0 1px 2px rgb(31 35 41 / 3%); }
+.dim-botSessionGroupHead { display: grid; grid-template-columns: 24px minmax(0, 1fr) max-content; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-botSessionGroupIcon { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 7px; color: var(--dim-blue); background: var(--dim-blue-soft); }
+.dim-botSessionGroupCopy { min-width: 0; display: grid; gap: 1px; }
+.dim-botSessionGroupCopy strong { overflow: hidden; color: var(--dsw-alias-label-primary, #1f2329); font-size: 13px; line-height: 19px; font-weight: 620; text-overflow: ellipsis; white-space: nowrap; }
+.dim-botSessionGroupCopy code { overflow: hidden; color: var(--dsw-alias-label-tertiary, #8f959e); font: 11px/16px ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.dim-botSessionGroupCount { padding: 2px 8px; border-radius: 999px; color: var(--dsw-alias-label-secondary, #646a73); background: var(--dsw-alias-bg-module-platform, #f2f3f5); font-size: 11px; line-height: 17px; font-weight: 560; white-space: nowrap; }
+.dim-botSessionList { margin: 0; padding: 0; list-style: none; }
+.dim-botSessionRow { display: grid; grid-template-columns: 28px minmax(0, 1fr) max-content; align-items: center; gap: 10px; padding: 10px 14px; }
+.dim-botSessionRow + .dim-botSessionRow { border-top: 1px solid var(--dsw-alias-border-l1, #f2f3f5); }
+.dim-botSessionLogo { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: var(--dim-bot-session-color, #646a73); background: color-mix(in srgb, var(--dim-bot-session-color, #646a73) 11%, transparent); }
+.dim-botSessionCopy { min-width: 0; display: grid; gap: 1px; }
+.dim-botSessionCopy strong { overflow: hidden; color: var(--dsw-alias-label-primary, #1f2329); font-size: 13px; line-height: 19px; font-weight: 560; text-overflow: ellipsis; white-space: nowrap; }
+.dim-botSessionMeta { display: flex; align-items: center; gap: 8px; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 11px; line-height: 16px; }
+.dim-botSessionTime { padding-left: 8px; border-left: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
+.dim-botSessionRunning { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; color: var(--dsw-alias-state-success-primary, #20a162); background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 12%, transparent); font-size: 11px; line-height: 17px; font-weight: 560; white-space: nowrap; }
+.dim-botSessionRunning::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .dim-groupHistoryControl { width: 104px; }
 .dim-groupHistoryInput { box-sizing: border-box; width: 100%; appearance: textfield; }
 .dim-groupHistoryInput::-webkit-inner-spin-button, .dim-groupHistoryInput::-webkit-outer-spin-button { margin: 0; appearance: none; }

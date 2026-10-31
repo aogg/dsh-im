@@ -58,6 +58,7 @@ test('Host update initialization failure leaves all channel activations availabl
   const internals = Object.fromEntries(channels.map((channel) => [`apply${channel}`, async () => calls.push(channel)]));
   internals.installUpdateRpc = () => { throw new Error('updater unavailable'); };
   internals.installDeliveryRpc = () => {};
+  internals.installBotSessionsRpc = () => {};
   internals.installInboundTtlRpc = () => {};
   internals.installSidebarSettingsRpc = () => {};
   internals.installHostLanguage = () => undefined;

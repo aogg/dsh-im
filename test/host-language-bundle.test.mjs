@@ -19,7 +19,7 @@ async function startHost(t, language) {
   ]));
   for (const installer of [
     'installUpdateRpc', 'installDeliveryRpc', 'installInboundTtlRpc',
-    'installSidebarSettingsRpc', 'installInjectedContext',
+    'installSidebarSettingsRpc', 'installInjectedContext', 'installBotSessionsRpc',
   ]) internals[installer] = () => {};
   internals.createDeliveryService = () => ({});
   let controller;

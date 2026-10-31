@@ -250,7 +250,10 @@ test('preferred section is initial-only, invalid sections retain the web default
   t.after(() => act(() => renderer.unmount()));
   act(() => renderer.root.findByProps({ id: 'dim-tab-qq' }).props.onClick());
   act(() => renderer.update(host.service.render({ preferredSectionId: 'telegram' })));
-  assert.equal(renderer.root.findByProps({ role: 'tabpanel' }).props.id, 'dim-panel-qq');
+  assert.deepEqual(
+    renderer.root.findAllByProps({ role: 'tabpanel' }).map((node) => node.props.id).at(-1),
+    'dim-panel-qq',
+  );
 });
 
 test('embedded panel receives the same management calls and picker, ignoring injected overrides', async (t) => {
@@ -290,7 +293,10 @@ test('embedded panel changes language without remounting and unsubscribes on unm
   assert.equal(host.listeners.size, 2);
   act(() => host.locale('en'));
   assert.match(JSON.stringify(renderer.toJSON()), /General settings/);
-  assert.equal(renderer.root.findByProps({ role: 'tabpanel' }).props.id, 'dim-panel-qq');
+  assert.deepEqual(
+    renderer.root.findAllByProps({ role: 'tabpanel' }).map((node) => node.props.id).at(-1),
+    'dim-panel-qq',
+  );
   act(() => host.locale('zh'));
   assert.match(JSON.stringify(renderer.toJSON()), /通用设置/);
   act(() => renderer.unmount());

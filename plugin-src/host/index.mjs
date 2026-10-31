@@ -27,6 +27,7 @@ import { installInjectedContext } from './injected-context.mjs';
 import { installSessionSyncCoordinator } from './session-sync-coordinator.mjs';
 import { installWorkspaceNotifier, scheduleStartupNotice } from './workspace-notifier.mjs';
 import { installSessionTitlePrefix } from './session-title-prefix.mjs';
+import { installBotSessionsRpc } from './bot-sessions-rpc.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
 
 export const name = 'dsh-im-host';
@@ -56,6 +57,7 @@ export function createImHostPlugin(internals = {}) {
   const startSidebarSettings = internals.installSidebarSettingsRpc ?? installSidebarSettingsRpc;
   const startInjectedContext = internals.installInjectedContext ?? installInjectedContext;
   const startDelivery = internals.installDeliveryRpc ?? installDeliveryRpc;
+  const startBotSessions = internals.installBotSessionsRpc ?? installBotSessionsRpc;
   const startDeliveryHttp = internals.installDeliveryHttp ?? installDeliveryHttp;
   const startSessionSync = internals.installSessionSyncCoordinator
     ?? installSessionSyncCoordinator;
@@ -236,6 +238,13 @@ export function createImHostPlugin(internals = {}) {
         });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate delivery management; continuing with channels', error);
+      }
+      try {
+        // The settings page groups bot Sessions by Workspace, so the list comes
+        // from the same Workspace and Session projections the DSH sidebar reads.
+        startBotSessions(ctx, { authority: config.rpcAuthority });
+      } catch (error) {
+        logger.error?.('[dsh-im] failed to activate bot session listing; continuing with channels', error);
       }
     }
     const failures = [];
