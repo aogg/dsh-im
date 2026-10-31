@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { createImHostPlugin } from '../plugin-src/host/index.mjs';
+
+const CHANNELS = [
+  ['feishu', 'applyFeishu'],
+  ['weixin', 'applyWeixin'],
+  ['dingtalk', 'applyDingtalk'],
+  ['wecom', 'applyWecom'],
+  ['wecomApp', 'applyWecomApp'],
+  ['qq', 'applyQq'],
+  ['slack', 'applySlack'],
+  ['telegram', 'applyTelegram'],
+  ['discord', 'applyDiscord'],
+  ['whatsapp', 'applyWhatsapp'],
+  ['imessage', 'applyIMessage'],
+  ['email', 'applyEmail'],
+  ['matrix', 'applyMatrix'],
+  ['office', 'applyOffice'],
+];
+
+function channelStubs(record) {
+  return Object.fromEntries(CHANNELS.map(([channel, applyName]) => [
+    applyName,
+    async () => { record.push(channel); },
+  ]));
+}
+
+/** 通道之外的宿主安装器全部换成空实现，保证用例只观察被测接线。 */
+function quietInternals(overrides = {}) {
+  return {
+    installHostLanguage: () => ({ ready: Promise.resolve() }),
+    installHostLanguageRpc: () => {},
+    installUpdateRpc: () => {},
+    installInboundTtlRpc: () => {},
+    installSidebarSettingsRpc: () => {},
+    installInjectedContext: () => {},
+    installDeliveryRpc: () => {},
+    installDeliveryHttp: () => {},
+    ...overrides,
+  };
+}
+
+function activation(internals) {
+  const channels = [];
+  const deliveryService = { listDsBotSessions: async () => [] };
+  const logger = { info() {}, warn() {}, error() {} };
+  const errors = [];
+  logger.error = (...args) => errors.push(args);
+  const ctx = {
+    logger,
+    on: () => () => {},
+  };
+  const plugin = createImHostPlugin({
+    ...channelStubs(channels),
+    ...quietInternals({
+      createDeliveryService: () => deliveryService,
+      ...internals,
+    }),
+  });
+  return {
+    deliveryService,
+    logger,
+    errors,
+    channels,
+    apply: () => plugin.apply(ctx, {}),
+  };
+}
+
+test('Host activation schedules the startup notice once through the injected hook', async () => {
+  const sessionSync = [];
+  const notifierInstalls = [];
+  const startupNotices = [];
+  const notifier = { close() {} };
+  const fixture = activation({
+    installSessionSyncCoordinator: (...args) => { sessionSync.push(args); },
+    installWorkspaceNotifier: (...args) => {
+      notifierInstalls.push(args);
+      return notifier;
+    },
+    scheduleStartupNotice: (...args) => {
+      startupNotices.push(args);
+      return Promise.resolve(null);
+    },
+  });
+
+  await fixture.apply();
+
+  assert.deepEqual(fixture.channels, CHANNELS.map(([channel]) => channel));
+  assert.equal(startupNotices.length, 1, '启动通知只排定一次');
+  assert.equal(startupNotices[0][0], fixture.deliveryService, '通知发给同一个投递服务');
+  assert.equal(startupNotices[0][1].logger, fixture.logger, '日志句柄沿安装时的 logger 传递');
+  assert.equal(notifierInstalls.length, 1);
+  assert.equal(notifierInstalls[0][1], fixture.deliveryService);
+  assert.equal(
+    fixture.deliveryService.workspaceQuestions,
+    notifier,
+    'notifier 仍通过 workspaceQuestions 挂到投递服务上',
+  );
+  assert.equal(sessionSync.length, 1, '同一安装流程里 Session sync 协调器照常启动');
+  assert.equal(fixture.errors.length, 0, '正常路径没有错误日志');
+});
+
+test('a failing notifier installation cannot break activation or reach the startup hook', async () => {
+  const startupNotices = [];
+  const fixture = activation({
+    installSessionSyncCoordinator: () => {},
+    installWorkspaceNotifier: () => {
+      throw new Error('notifier exploded');
+    },
+    scheduleStartupNotice: (...args) => { startupNotices.push(args); return Promise.resolve(null); },
+  });
+
+  await assert.doesNotReject(() => fixture.apply());
+
+  assert.deepEqual(fixture.channels, CHANNELS.map(([channel]) => channel),
+    'notifier 安装失败时通道照常激活');
+  assert.equal(fixture.errors.length, 1);
+  assert.match(fixture.errors[0][0], /failed to activate Session sync/u);
+  assert.equal(fixture.errors[0][1]?.message, 'notifier exploded');
+  assert.equal(startupNotices.length, 0,
+    '安装点已失败，启动通知不应再被排定');
+});
+
+test('a synchronous scheduleStartupNotice failure cannot break activation either', async () => {
+  const fixture = activation({
+    installSessionSyncCoordinator: () => {},
+    installWorkspaceNotifier: () => ({ close() {} }),
+    scheduleStartupNotice: () => {
+      throw new Error('startup scheduling exploded');
+    },
+  });
+
+  await assert.doesNotReject(() => fixture.apply());
+
+  assert.deepEqual(fixture.channels, CHANNELS.map(([channel]) => channel));
+  assert.equal(fixture.errors.length, 1);
+  assert.match(fixture.errors[0][0], /failed to activate Session sync/u);
+  assert.equal(fixture.errors[0][1]?.message, 'startup scheduling exploded');
+});
