@@ -708,18 +708,18 @@ const CSS = String.raw`
 .dim-botSessionsState { display: grid; justify-items: center; gap: 8px; padding: 26px 18px; border: 1px dashed var(--dsw-alias-border-l2, #dfe1e5); border-radius: 14px; color: var(--dsw-alias-label-secondary, #646a73); font-size: 13px; line-height: 20px; text-align: center; }
 .dim-botSessionsState p { margin: 0; }
 .dim-botSessionsState strong { color: var(--dsw-alias-label-primary, #1f2329); font-size: 14px; line-height: 20px; font-weight: 650; }
-.dim-botSessionGroups { min-width: 0; display: grid; gap: 14px; }
-.dim-botSessionGroup { overflow: hidden; border: 1px solid var(--dsw-alias-border-l2, #e5e6eb); border-radius: 14px; background: var(--dsw-alias-bg-layer-1, #fff); box-shadow: 0 1px 2px rgb(31 35 41 / 3%); }
-.dim-botSessionGroupHead { display: grid; grid-template-columns: 24px minmax(0, 1fr) max-content; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
-.dim-botSessionGroupIcon { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 7px; color: var(--dim-blue); background: var(--dim-blue-soft); }
-.dim-botSessionGroupCopy { min-width: 0; display: grid; gap: 1px; }
-.dim-botSessionGroupCopy strong { overflow: hidden; color: var(--dsw-alias-label-primary, #1f2329); font-size: 13px; line-height: 19px; font-weight: 620; text-overflow: ellipsis; white-space: nowrap; }
-.dim-botSessionGroupCopy code { overflow: hidden; color: var(--dsw-alias-label-tertiary, #8f959e); font: 11px/16px ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
-.dim-botSessionGroupCount { padding: 2px 8px; border-radius: 999px; color: var(--dsw-alias-label-secondary, #646a73); background: var(--dsw-alias-bg-module-platform, #f2f3f5); font-size: 11px; line-height: 17px; font-weight: 560; white-space: nowrap; }
-.dim-botSessionList { margin: 0; padding: 0; list-style: none; }
-.dim-botSessionRow { display: grid; grid-template-columns: 28px minmax(0, 1fr) max-content; align-items: center; gap: 10px; padding: 10px 14px; }
-.dim-botSessionRow + .dim-botSessionRow { border-top: 1px solid var(--dsw-alias-border-l1, #f2f3f5); }
-.dim-botSessionLogo { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: var(--dim-bot-session-color, #646a73); background: color-mix(in srgb, var(--dim-bot-session-color, #646a73) 11%, transparent); }
+.dim-botSessionGroups { min-width: 0; display: grid; gap: 16px; }
+.dim-botSessionGroup { overflow: hidden; border: 1px solid var(--dsw-alias-border-l2, #e5e6eb); border-radius: 12px; background: var(--dsw-alias-bg-layer-1, #fff); box-shadow: 0 1px 3px rgb(31 35 41 / 5%); }
+.dim-botSessionGroupHead { display: grid; grid-template-columns: 28px minmax(0, 1fr) max-content; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); background: color-mix(in srgb, var(--dim-blue) 4%, var(--dsw-alias-bg-layer-2, #f7f8fa)); box-shadow: inset 3px 0 0 var(--dim-blue); }
+.dim-botSessionGroupIcon { width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; color: var(--dim-blue); background: var(--dim-blue-soft); }
+.dim-botSessionGroupCopy { min-width: 0; display: grid; gap: 2px; }
+.dim-botSessionGroupCopy strong { overflow: hidden; color: var(--dsw-alias-label-primary, #1f2329); font-size: 14px; line-height: 20px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
+.dim-botSessionGroupCopy code { overflow: hidden; color: var(--dsw-alias-label-tertiary, #8f959e); font: 11px/15px ui-monospace, SFMono-Regular, Menlo, monospace; text-overflow: ellipsis; white-space: nowrap; }
+.dim-botSessionGroupCount { padding: 2px 9px; border-radius: 999px; color: var(--dim-blue); background: var(--dim-blue-soft); font-size: 11px; line-height: 17px; font-weight: 600; white-space: nowrap; }
+.dim-botSessionList { margin: 8px 14px 12px 29px; padding: 2px 0 2px 14px; border-left: 2px solid var(--dsw-alias-border-l2, #e5e6eb); display: grid; gap: 2px; list-style: none; }
+.dim-botSessionRow { display: grid; grid-template-columns: 24px minmax(0, 1fr) max-content; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 10px; }
+.dim-botSessionRow:hover { background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-botSessionLogo { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 7px; color: var(--dim-bot-session-color, #646a73); background: color-mix(in srgb, var(--dim-bot-session-color, #646a73) 11%, transparent); }
 .dim-botSessionCopy { min-width: 0; display: grid; gap: 1px; }
 .dim-botSessionCopy strong { overflow: hidden; color: var(--dsw-alias-label-primary, #1f2329); font-size: 13px; line-height: 19px; font-weight: 560; text-overflow: ellipsis; white-space: nowrap; }
 .dim-botSessionMeta { display: flex; align-items: center; gap: 8px; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 11px; line-height: 16px; }

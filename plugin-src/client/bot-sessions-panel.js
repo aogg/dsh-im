@@ -62,7 +62,7 @@ function SessionLogo({ channel }) {
     className: 'dim-botSessionLogo',
     style: { '--dim-bot-session-color': color },
     'aria-hidden': 'true',
-  }, h(Glyph, { size: 14 }));
+  }, h(Glyph, { size: 13 }));
 }
 
 function channelLabel(channel) {
@@ -92,7 +92,7 @@ function GroupBlock({ group }) {
   return h('section', { className: 'dim-botSessionGroup', 'aria-label': title },
     h('header', { className: 'dim-botSessionGroupHead' },
       h('span', { className: 'dim-botSessionGroupIcon', 'aria-hidden': 'true' },
-        h('svg', { width: 15, height: 15, viewBox: '0 0 16 16', fill: 'none' },
+        h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none' },
           h('path', {
             d: 'M1.75 4.25c0-.55.45-1 1-1h3.2c.27 0 .53.11.72.3l.9.9h5.68c.55 0 1 .45 1 1v6.3c0 .55-.45 1-1 1H2.75c-.55 0-1-.45-1-1v-7.5Z',
             fill: 'currentColor',
