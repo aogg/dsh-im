@@ -365,3 +365,21 @@ test('QQ hides the workspace section while the bot has no notification binding',
     assert.ok(open.latestMenu().text.includes(open.dir), 'the bound workspace path stays listed');
   }
 });
+
+test('QQ workspaces page offers workspace creation through /wsnew', async (t) => {
+  const f = await fixture(t);
+  await f.send('/m workspaces');
+  const page = f.latestMenu();
+  const createNumber = Number((page.text.match(/^(\d+)\. .*🆕 新建工作区/m) ?? [])[1]);
+  assert.ok(createNumber > 0, 'the create-workspace entry stays listed on the page');
+  await f.pick(createNumber);
+  assert.ok(f.sent.some((entry) => entry.text?.includes('用法：/wsnew')),
+    'picking the entry runs the /wsnew text command');
+
+  const gated = await fixture(t);
+  gated.harness.workspaceSwitchAllowed = () => false;
+  await gated.send('/m workspaces');
+  assert.doesNotMatch(gated.latestMenu().text, /新建工作区/);
+  assert.ok(gated.calls.length === 0 || gated.calls.every(([op]) => op !== 'workspace'),
+    'a gated bot cannot trigger workspace creation');
+});

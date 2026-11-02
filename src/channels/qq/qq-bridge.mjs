@@ -984,7 +984,7 @@ export class QqHarnessBridge {
     const pendingInteraction = this.#pendingInteractions.has(key) || this.#approvals.hasPending(key);
     const isBusy = () => this.#queues.has(key) || this.#pendingInteractions.has(key)
       || this.#approvals.hasPending(key) || this.#batchInputs.status(key).phase !== 'idle';
-    const needsIdle = /^\/(?:new|session|workspace|compact|clear)(?:\s|$)/u.test(command);
+    const needsIdle = /^\/(?:new|session|workspace|wsnew|compact|clear)(?:\s|$)/u.test(command);
     if (isBusy() && needsIdle) {
       return { message: t('当前任务仍在运行，请先停止任务或等待任务完成后再执行此操作。') };
     }

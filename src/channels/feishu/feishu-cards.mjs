@@ -349,6 +349,11 @@ export function menuCard(ctx) {
   if (!hasSessions && !hasWorkspaces && workspaceSwitchAllowed !== false) {
     elements.push(button(t('🗂 工作区列表'), 'workspaces'));
   }
+  // Same assistant-center gate as the workspace dropdown and the workspace
+  // list entry: without a notification binding there is no create entry either.
+  if (workspaceSwitchAllowed !== false) {
+    elements.push(button(t('🆕 新建工作区'), '/wsnew'));
+  }
   elements.push({ tag: 'hr' });
 
   // ── 任务控制（对运行中任务的操作）────────────────────────
@@ -670,6 +675,7 @@ const HELP_TEXT_COMMANDS = [
   '`/sessionlist [工作区]` 或 `/sessions [工作区]` — 列出会话',
   '`/sessionlist --limit N` 或 `/sessions --limit N` — 仅列出当前工作区前 N 个会话',
   '`/workspace 工作区序号或绝对路径` — 切换工作区',
+  '`/wsnew 名称` — 新建并切换工作区',
   '`/workspacelist` — 列出工作区',
   '`/status` — 查看连接状态',
   '`/compact` — 压缩上下文',

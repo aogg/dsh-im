@@ -13689,3 +13689,49 @@ for (const mode of ['text', 'stream', 'fallback']) {
     assert.equal(status.lastError, null);
   });
 }
+
+test('the /wsnew menu action mirrors the text command and stays gated without a binding', async () => {
+  const fixture = stateFixture();
+  const sent = [];
+  const switched = [];
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async (outgoing) => sent.push(outgoing)),
+    channel: {},
+    harness: {
+      ...sessionsHarness(1),
+      switchWorkspace: async (path) => { switched.push(path); return path; },
+    },
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn() {}, error() {} },
+  });
+  await bridge.accept(event('wsnew-menu-open', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  await bridge.onCardAction(cardActionEvent('om_card_1', '/wsnew', 'ou_owner'));
+  await bridge.waitForIdle();
+  assert.deepEqual(switched, [], 'the bare menu button never switches on its own');
+  const reply = sent.findLast((outgoing) => outgoing.msgType === 'text');
+  assert.match(JSON.parse(reply.content).text, /用法：\/wsnew 名称/u);
+
+  const gated = new FeishuHarnessBridge({
+    client: cardClient(async (outgoing) => sent.push(outgoing)),
+    channel: {},
+    harness: {
+      ...sessionsHarness(1),
+      workspaceSwitchAllowed: () => false,
+      switchWorkspace: async () => { throw new Error('a gated bot must not switch'); },
+    },
+    state: stateFixture().state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn() {}, error() {} },
+  });
+  await gated.accept(event('wsnew-menu-gated', '/m', { senderOpenId: 'ou_owner' }));
+  await gated.waitForIdle();
+  await gated.onCardAction(cardActionEvent('om_card_1', '/wsnew', 'ou_owner'));
+  await gated.waitForIdle();
+  const gatedReply = JSON.parse(sent.findLast((outgoing) => outgoing.msgType === 'text').content).text;
+  assert.match(gatedReply, /当前机器人未绑定工作区，暂不能切换。/u);
+  assert.equal(gatedReply.includes('用法：/wsnew'), false);
+});

@@ -2790,6 +2790,21 @@ export class FeishuHarnessBridge {
       await this.#showWorkspaces({ chatId, key, replyTo: messageId }, { updateMessageId: messageId });
       return;
     }
+    // The menu's create-workspace button carries the text command itself, so
+    // the reply stays identical to typing /wsnew (including the usage prompt).
+    if (action === '/wsnew') {
+      // Same assistant-center gate as the workspace list entry.
+      if (typeof this.#harness.workspaceSwitchAllowed === 'function'
+        && this.#harness.workspaceSwitchAllowed() === false) {
+        await this.#send(chatId, t('当前机器人未绑定工作区，暂不能切换。'), { replyTo: messageId });
+        return;
+      }
+      const workspaceCommand = await runWorkspaceCommand('/wsnew', this.#harness, key);
+      for (const reply of workspaceCommand?.messages ?? (workspaceCommand?.message ? [workspaceCommand.message] : [])) {
+        await this.#send(chatId, reply, { replyTo: messageId });
+      }
+      return;
+    }
     if (action === 'watchlist') {
       await this.#showWatchList(key, chatId, { updateMessageId: messageId, replyTo: messageId });
       return;

@@ -1,11 +1,14 @@
 import { isSessionNotFound } from './session-error.mjs';
-import { realpath, stat } from 'node:fs/promises';
+import { mkdir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 
 import { t } from './i18n.mjs';
+import { defaultImWorkspace } from './default-workspace.mjs';
+import { prepareDirectoryPath } from './conversation-directory-ensure.mjs';
 import { WORKSPACE_SESSION_STALE } from './workspace-session.mjs';
 
 const WORKSPACE_COMMAND = /^\/(?:workspace|ws)(?:\s+([\s\S]+))?$/i;
+const NEW_WORKSPACE_COMMAND = /^\/(?:wsnew)(?:[ \t]+([\s\S]+))?$/i;
 const WORKSPACE_LIST_COMMAND = /^\/(?:workspacelist|workspaces|wsl)(?:\s+([\s\S]+))?$/i;
 const THREAD_WORKSPACE_COMMAND = /^\/(?:conv|conversation|thread)(?:\s+([\s\S]+))?$/i;
 const SESSION_LIST_COMMAND = /^\/(?:sessionlist|sessions)(?:\s+([\s\S]+))?$/i;
@@ -183,6 +186,7 @@ async function workspaceListingCommand(harness, { includeConversationDirectories
       t('对话专属：/conv 工作区序号或绝对路径（仅影响当前对话）'),
       t('查看会话：/sessionlist 工作区序号或绝对路径'),
       t('不带工作区参数时，/sessionlist 默认列出当前对话的有效工作区。'),
+      t('新建：/wsnew 名称（在 IM 默认工作区根 {base} 下创建并切换）', { base: defaultImWorkspace() }),
     ];
     const message = lines.join('\n');
     return commandResult(message, splitWorkspaceCommandMessage(message), {
@@ -531,10 +535,63 @@ export function workspaceSwitchFailureText(error) {
   return null;
 }
 
+// One directory name under the default IM workspace root: letters, digits and
+// CJK characters plus `_`, `-` and an inner dot only — no path separators,
+// Windows-reserved characters, whitespace, control characters, a leading or
+// a trailing dot.
+const WORKSPACE_NAME_PATTERN = /^[\p{L}\p{N}_.-]+$/u;
+const WORKSPACE_NAME_MAX_LENGTH = 64;
+
+function isValidWorkspaceDirectoryName(name) {
+  return typeof name === 'string'
+    && name.length > 0
+    && [...name].length <= WORKSPACE_NAME_MAX_LENGTH
+    && !name.startsWith('.')
+    && !name.endsWith('.')
+    && WORKSPACE_NAME_PATTERN.test(name);
+}
+
+async function runWorkspaceNewCommand(match, harness) {
+  if (typeof harness?.switchWorkspace !== 'function') {
+    return commandResult(t('当前机器人暂不支持新建工作区。'));
+  }
+  const base = defaultImWorkspace();
+  const usage = t('用法：/wsnew 名称（在 IM 默认工作区根 {base} 下创建并切换）', { base });
+  const name = match[1]?.trim();
+  if (!name) return commandResult(usage);
+  if (!isValidWorkspaceDirectoryName(name)) {
+    return commandResult(t('工作区名称不合法：{name}\n{usage}', { name, usage }));
+  }
+  const target = resolve(base, name);
+  let existed = false;
+  try {
+    await mkdir(base, { recursive: true });
+    try {
+      existed = (await stat(target)).isDirectory();
+    } catch {
+      existed = false;
+    }
+    // Must stay a direct child of the base directory with 0o700 and no
+    // symlink hop; an existing directory is validated and reused.
+    await prepareDirectoryPath(base, target);
+  } catch (error) {
+    return commandResult(t('创建目录失败：{message}', { message: error?.message ?? String(error) }));
+  }
+  try {
+    const current = await harness.switchWorkspace(target);
+    return commandResult(existed
+      ? t('目录已存在，已切换工作区：{workspace}', { workspace: current })
+      : t('已创建并切换工作区：{workspace}', { workspace: current }));
+  } catch (error) {
+    const failure = workspaceSwitchFailureText(error);
+    return commandResult(failure ?? t('暂时无法切换工作区，请稍后重试。'));
+  }
+}
+
 export async function runWorkspaceCommand(text, harness, conversationKey) {
   if (!isWorkspaceCommand(text)) return null;
   const config = harness.conversationDirectoryConfig?.();
-  if (config?.enabled === true && /^(?:\/(?:workspace|ws|conv|conversation|thread))(?:\s|$)/iu.test(text.trim())) {
+  if (config?.enabled === true && /^(?:\/(?:workspace|ws|wsnew|conv|conversation|thread))(?:\s|$)/iu.test(text.trim())) {
     return { message: '', messages: [] };
   }
   const command = text.trim();
@@ -550,7 +607,11 @@ export async function runWorkspaceCommand(text, harness, conversationKey) {
   const listMatch = WORKSPACE_LIST_COMMAND.exec(command);
   if (listMatch) return runWorkspaceListCommand(listMatch, harness);
   const match = WORKSPACE_COMMAND.exec(command);
-  if (!match) return null;
+  if (!match) {
+    const newMatch = NEW_WORKSPACE_COMMAND.exec(command);
+    if (newMatch) return runWorkspaceNewCommand(newMatch, harness);
+    return null;
+  }
   const workspace = match[1]?.trim();
   // Merged command: no argument opens the same listing as /wsl, so a channel
   // with an inline keyboard can make the list itself the switcher.
@@ -587,5 +648,6 @@ export function isWorkspaceCommand(text) {
     || SESSION_LIST_COMMAND.test(command)
     || WORKSPACE_LIST_COMMAND.test(command)
     || WORKSPACE_COMMAND.test(command)
+    || NEW_WORKSPACE_COMMAND.test(command)
     || THREAD_WORKSPACE_COMMAND.test(command);
 }

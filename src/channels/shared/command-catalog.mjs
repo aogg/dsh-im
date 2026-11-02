@@ -42,6 +42,9 @@ export const SHARED_COMMAND_CATALOG = Object.freeze([
     '/workspace 或 /ws  查看可切换的工作区（点按钮切换）',
     '/workspace 工作区序号或绝对路径  切换工作区',
   ], { aliases: [{ name: 'ws', menuVisible: false }] }),
+  defineCatalogCommand('wsnew', '新建并切换工作区', [
+    '/wsnew 名称  新建并切换工作区（在 IM 默认工作区根下创建）',
+  ]),
   defineCatalogCommand('conv', '设置当前对话专属工作区', [
     '/conv 或 /conversation  查看当前对话工作区',
     '/conv 工作区绝对路径或序号  设置当前对话专属工作区',

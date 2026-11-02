@@ -96,6 +96,18 @@ export default {
     '{message}\nUsage: /workspace Workspace index or absolute path',
   '机器人正在移除或已重新接入，无法切换原会话的工作区。':
     'The bot is being removed or has been reconnected; cannot switch the Workspace of the original Session.',
+  '新建并切换工作区': 'Create a new Workspace and switch to it',
+  '/wsnew 名称  新建并切换工作区（在 IM 默认工作区根下创建）':
+    '/wsnew <name>  Create a new Workspace and switch to it (created under the default IM workspace root)',
+  '当前机器人暂不支持新建工作区。': 'This bot does not support creating Workspaces yet.',
+  '用法：/wsnew 名称（在 IM 默认工作区根 {base} 下创建并切换）':
+    'Usage: /wsnew <name> (created under the default IM workspace root {base}, then switched to)',
+  '新建：/wsnew 名称（在 IM 默认工作区根 {base} 下创建并切换）':
+    'To create: /wsnew <name> (created under the default IM workspace root {base}, then switched to)',
+  '工作区名称不合法：{name}\n{usage}': 'Invalid Workspace name: {name}\n{usage}',
+  '已创建并切换工作区：{workspace}': 'Workspace created and switched to: {workspace}',
+  '目录已存在，已切换工作区：{workspace}': 'Directory already exists; Workspace switched to: {workspace}',
+  '创建目录失败：{message}': 'Failed to create the directory: {message}',
 
   // preset-command.mjs
   '用法：/presetlist（不带参数）': 'Usage: /presetlist (no arguments)',

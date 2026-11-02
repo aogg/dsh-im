@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -20,6 +20,7 @@ import {
   rememberConnectionTestTarget,
 } from '../src/channels/shared/connection-test.mjs';
 import {
+  isWorkspaceCommand,
   runWorkspaceCommand,
   splitWorkspaceCommandMessage,
   workspacePathSnapshot,
@@ -29,6 +30,7 @@ import {
   askInWorkspaceSession,
   WORKSPACE_SESSION_STALE,
 } from '../src/channels/shared/workspace-session.mjs';
+import { assertRestrictiveMode, symlinkOrSkip } from './support/filesystem.mjs';
 import { HarnessClient as WeixinHarnessClient } from '../src/channels/weixin/harness-client.mjs';
 import { HarnessClient as FeishuHarnessClient } from '../src/channels/feishu/harness-client.mjs';
 import { HarnessClient as DingtalkHarnessClient } from '../src/channels/dingtalk/harness-client.mjs';
@@ -2455,4 +2457,147 @@ test('workspace prompt preparation receives the resolved session and repeats aft
     { id: 'new-session', content: 'new-session: base content' },
   ]);
   assert.equal(result.sessionId, 'new-session');
+});
+
+// ── /wsnew：在 defaultImWorkspace() 下新建并切换工作区 ────────────────────
+
+/** Point DSH_HOME at a per-test temporary directory and restore it afterwards. */
+function useTemporaryDshHome(t, root) {
+  const previous = process.env.DSH_HOME;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+  });
+  process.env.DSH_HOME = root;
+}
+
+async function wsnewFixture(t) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-im-wsnew-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  useTemporaryDshHome(t, join(root, 'home'));
+  const base = join(root, 'home', 'im');
+  return { root, base };
+}
+
+function switchingHarness(switched) {
+  return { async switchWorkspace(path) { switched.push(path); return path; } };
+}
+
+test('/wsnew creates a 0o700 directory under the default IM workspace root and switches to it', async (t) => {
+  const { base } = await wsnewFixture(t);
+  const switched = [];
+  const harness = switchingHarness(switched);
+
+  const created = await runWorkspaceCommand('/wsnew 项目空间-1', harness);
+  assert.equal(created.handled, true);
+  assert.match(created.message, /已创建并切换工作区：/u);
+  assert.ok(created.message.includes(join(base, '项目空间-1')));
+  assert.deepEqual(switched, [join(base, '项目空间-1')]);
+  assert.equal((await stat(join(base, '项目空间-1'))).isDirectory(), true);
+  await assertRestrictiveMode(join(base, '项目空间-1'), 0o700);
+
+  // The longest accepted name still lands directly under the base directory.
+  const boundary = 'a'.repeat(64);
+  await runWorkspaceCommand(`/wsnew ${boundary}`, harness);
+  assert.equal((await stat(join(base, boundary))).isDirectory(), true);
+  assert.deepEqual(switched, [join(base, '项目空间-1'), join(base, boundary)]);
+});
+
+test('/wsnew reports usage and rejects invalid names without touching the filesystem', async (t) => {
+  const { root, base } = await wsnewFixture(t);
+  assert.equal(
+    (await runWorkspaceCommand('/wsnew demo', {})).message,
+    '当前机器人暂不支持新建工作区。',
+  );
+  const usage = `用法：/wsnew 名称（在 IM 默认工作区根 ${base} 下创建并切换）`;
+  for (const invocation of ['/wsnew', '/wsnew   ']) {
+    assert.equal((await runWorkspaceCommand(invocation, switchingHarness([]))).message, usage);
+  }
+  const switched = [];
+  for (const name of [
+    'with space', 'a/b', '..', '.hidden', 'trail.', 'a'.repeat(65), 'bad\u0000name',
+  ]) {
+    const result = await runWorkspaceCommand(`/wsnew ${name}`, switchingHarness(switched));
+    assert.match(result.message, /^工作区名称不合法：/u, name);
+    assert.match(result.message, /用法：\/wsnew 名称/u, name);
+  }
+  assert.deepEqual(switched, [], 'invalid names must never reach switchWorkspace');
+  await assert.rejects(stat(join(root, 'home')), { code: 'ENOENT' },
+    'usage and validation answers must not create the workspace root');
+});
+
+test('/wsnew reuses an existing directory and maps switch failures onto the shared texts', async (t) => {
+  const { base } = await wsnewFixture(t);
+  await mkdir(base, { recursive: true });
+  await mkdir(join(base, 'existing'));
+  const switched = [];
+  const reused = await runWorkspaceCommand('/wsnew existing', switchingHarness(switched));
+  assert.match(reused.message, /目录已存在，已切换工作区：/u);
+  assert.ok(reused.message.includes(join(base, 'existing')));
+  assert.deepEqual(switched, [join(base, 'existing')]);
+
+  const failure = (code, message, name) => runWorkspaceCommand(`/wsnew ${name}`, {
+    async switchWorkspace() { throw Object.assign(new Error(message), { code }); },
+  });
+  assert.match(
+    (await failure('workspace-not-found', '工作区路径不存在。', 'first')).message,
+    /工作区路径不存在。\n用法：\/workspace 工作区序号或绝对路径/u,
+  );
+  assert.match((await failure('workspace-bot-not-found', 'bot removed', 'second')).message,
+    /正在移除或已重新接入/u);
+  assert.match((await failure('unexpected', 'boom', 'third')).message,
+    /暂时无法切换工作区，请稍后重试。/u);
+});
+
+test('/wsnew refuses to switch into a symlinked directory', async (t) => {
+  const { root, base } = await wsnewFixture(t);
+  await mkdir(base, { recursive: true });
+  await mkdir(join(root, 'outside'));
+  if (!await symlinkOrSkip(t, join(root, 'outside'), join(base, 'linked'), 'dir')) return;
+  const result = await runWorkspaceCommand('/wsnew linked', {
+    async switchWorkspace() { throw new Error('switchWorkspace must not be called'); },
+  });
+  assert.match(result.message, /创建目录失败：/u);
+  assert.match(result.message, /符号链接/u);
+});
+
+test('conversation directory isolation silently swallows /wsnew like the switch command', async (t) => {
+  const { base } = await wsnewFixture(t);
+  const gated = {
+    conversationDirectoryConfig: () => ({ enabled: true }),
+    async switchWorkspace() { throw new Error('isolated conversations must stay silent'); },
+    async listWorkspaces() { return [base]; },
+  };
+  for (const command of ['/wsnew demo', '/ws', '/workspace']) {
+    assert.deepEqual(await runWorkspaceCommand(command, gated), { message: '', messages: [] });
+  }
+  const open = {
+    conversationDirectoryConfig: () => ({ enabled: false }),
+    async switchWorkspace(path) { return path; },
+  };
+  const result = await runWorkspaceCommand('/wsnew demo', open);
+  assert.equal(result.handled, true);
+  assert.match(result.message, /已创建并切换工作区：/u);
+  assert.equal((await stat(join(base, 'demo'))).isDirectory(), true);
+});
+
+test('/ws listing advertises /wsnew and isWorkspaceCommand recognizes the new command', async (t) => {
+  const { base } = await wsnewFixture(t);
+  await mkdir(base, { recursive: true });
+  const harness = {
+    currentWorkspace: () => base,
+    async listWorkspaces() { return [base]; },
+  };
+  const listing = await runWorkspaceCommand('/ws', harness);
+  assert.match(listing.message, /新建：\/wsnew 名称（在 IM 默认工作区根 .* 下创建并切换）/u);
+  assert.ok(listing.message.includes(base), 'the listing names the default IM workspace root');
+  assert.ok(listing.message.indexOf('新建：') > listing.message.indexOf('查看会话：'),
+    'the create hint follows the reading hints');
+
+  assert.equal(isWorkspaceCommand('/wsnew demo'), true);
+  assert.equal(isWorkspaceCommand('/WSNEW Demo'), true);
+  assert.equal(isWorkspaceCommand('/wsnew'), true);
+  assert.equal(isWorkspaceCommand('/wsnewfoo'), false);
+  assert.equal(isWorkspaceCommand('wsnew demo'), false);
+  assert.equal(isWorkspaceCommand(42), false);
 });

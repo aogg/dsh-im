@@ -39,6 +39,7 @@ export const SLASH_COMMAND_MANIFEST = Object.freeze([
   { command: 'archived', icon: 'folder_outlined', default: '设置归档会话显隐（on/off）', en_us: 'Show or hide archived sessions (on/off)' },
   { command: 'history', icon: 'chat-ai_outlined', default: '查看最近历史消息（仅私聊）', en_us: 'Show recent history (private chats only)' },
   { command: 'workspace', icon: 'folder_outlined', default: '查看并切换工作区', en_us: 'View and switch workspace' },
+  { command: 'wsnew', icon: 'folder_outlined', default: '新建并切换工作区', en_us: 'Create and switch workspace' },
   { command: 'conv', icon: 'folder_outlined', default: '设置当前对话专属工作区', en_us: 'Set the workspace for this conversation' },
   { command: 'session', icon: 'chat-ai_outlined', default: '绑定已有会话', en_us: 'Bind an existing session' },
   { command: 'models', icon: 'ai-functions_outlined', default: '列出可用模型', en_us: 'List available models' },

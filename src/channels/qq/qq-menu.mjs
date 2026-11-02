@@ -142,8 +142,11 @@ export async function qqMenuView(name, harness, state, key, { signal, busy = fal
       return { title: t('📁 工作区'), detail: t('当前机器人未绑定工作区，暂不能切换。'), entries: [back()] };
     }
     const { paths } = await workspacePathSnapshot(harness, options);
-    return qqMenuPage({ title: t('📁 工作区'), choices: paths.map((path) =>
-      command(`${path === workspace ? '✓ ' : ''}${clean(path)}`, `/workspace ${path}`)) });
+    return qqMenuPage({ title: t('📁 工作区'), choices: [
+      ...paths.map((path) =>
+        command(`${path === workspace ? '✓ ' : ''}${clean(path)}`, `/workspace ${path}`)),
+      command(t('🆕 新建工作区'), '/wsnew'),
+    ] });
   }
   if (name === 'models') {
     const catalog = await catalogFor(harness, sessionId, key, options);

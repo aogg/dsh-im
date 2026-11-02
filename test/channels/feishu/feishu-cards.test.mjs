@@ -123,7 +123,7 @@ test('menu exposes the increased command set and keeps permission completion num
     button.behaviors?.map((behavior) => behavior?.value?.action) ?? []
   ));
   assert.deepEqual(actions, [
-    'presets', 'models', 'new', 'sessions', 'workspaces',
+    'presets', 'models', 'new', 'sessions', 'workspaces', '/wsnew',
     'stop', 'compact', 'clear', 'archive_toggle', 'status', 'help',
   ]);
   // 补全权限不占位按钮：仅通过数字兜底「5🔧」触发（见 bridge）
@@ -722,4 +722,27 @@ test('step stream header carries the resolved workspace title only when provided
   assert.equal(JSON.parse(stepStreamCard(blocks)).header.title.content, '⚙️ 任务过程');
   assert.equal(JSON.parse(stepStreamCard(blocks, { workspaceTitle: '演示工作区' })).header.title.content,
     '⚙️ 演示工作区 · 任务过程');
+});
+
+test('menu keeps the create-workspace button and /wsnew help only while switching is allowed', () => {
+  const actionsOf = (card) => buttons(card).flatMap((element) => (
+    element.behaviors?.map((behavior) => behavior?.value?.action) ?? []
+  ));
+  const open = JSON.parse(menuCard({ workspaces: ['/work'], currentWorkspace: '/work', sessions: [] }));
+  const create = buttons(open).find((element) => element.behaviors?.[0]?.value?.action === '/wsnew');
+  assert.ok(create, 'the create-workspace button stays on the menu');
+  assert.equal(create.text.content, '🆕 新建工作区');
+
+  const gated = JSON.parse(menuCard({
+    workspaces: ['/work'], currentWorkspace: '/work', sessions: [], workspaceSwitchAllowed: false,
+  }));
+  assert.equal(actionsOf(gated).includes('/wsnew'), false, 'no create button while gated');
+
+  assert.match(helpCard(), /`\/wsnew 名称` — 新建并切换工作区/u);
+  setImHostLanguage('en');
+  try {
+    assert.match(helpCard(), /`\/wsnew <name>`/u);
+  } finally {
+    setImHostLanguage('zh');
+  }
 });

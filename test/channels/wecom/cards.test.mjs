@@ -487,3 +487,20 @@ test('a WeCom harness without workspaceSwitchAllowed keeps the workspace entries
     assert.ok((menu.button_list ?? []).some((button) => button.text.includes('切换工作区')));
   }
 });
+
+test('wecomMenu offers workspace creation in the workspace selector only while switching is allowed', () => {
+  const open = wecomMenu({ workspace: '/work', workspaces: [['/work', '/workspace /work']] });
+  // The button row stays at six entries; creation rides the workspace selector
+  // and picking it runs the bare /wsnew text command (its reply explains usage).
+  assert.equal(open.entries.length, 6, 'WeCom supports at most six buttons per card');
+  assert.equal(open.entries.some(([, value]) => value === '/wsnew'), false);
+  assert.deepEqual(open.selectors[0].entries.at(-1), ['🆕 新建工作区', '/wsnew']);
+  const crowded = wecomMenu({ workspace: '/work',
+    workspaces: Array.from({ length: 12 }, (_, i) => [`/w${i}`, `/workspace /w${i}`]) });
+  assert.ok(crowded.selectors[0].entries.length <= 10, 'WeCom keeps ten options per selector');
+  assert.deepEqual(crowded.selectors[0].entries.at(-1), ['🆕 新建工作区', '/wsnew']);
+  const gated = wecomMenu({ workspace: '/work', workspaces: [], workspaceSwitchAllowed: false });
+  assert.deepEqual(gated.selectors, []);
+  assert.equal(gated.entries.some(([, value]) => value === '/wsnew'), false);
+  assert.ok(gated.entries.some(([label]) => label === '🆕 新会话'), 'session creation stays available');
+});

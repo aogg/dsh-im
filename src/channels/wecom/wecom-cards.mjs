@@ -11,13 +11,18 @@ function clean(value, length = 80) {
   return [...String(value ?? '').replace(/[\p{Cc}\p{Cf}]/gu, ' ')].slice(0, length).join('');
 }
 
-function selector(key, title, entries, currentLabel, currentCommand, moreCommand) {
+function selector(key, title, entries, currentLabel, currentCommand, moreCommand, extraEntry = null) {
   const choices = entries.filter(([, command]) => command !== currentCommand);
-  const visible = choices.slice(0, choices.length > 9 ? 8 : 9);
+  // An always-visible extra entry (e.g. creating a workspace) borrows one of
+  // the ten option slots this card offers; hidden choices stay reachable
+  // through the "more" list page.
+  const room = extraEntry ? 8 : 9;
+  const visible = choices.slice(0, choices.length > room ? room - 1 : room);
   return {
     key, title,
     entries: [[currentLabel || t('保持当前'), null], ...visible,
-      ...(choices.length > 9 ? [[t('更多选项…'), moreCommand]] : [])],
+      ...(choices.length > room ? [[t('更多选项…'), moreCommand]] : []),
+      ...(extraEntry ? [extraEntry] : [])],
   };
 }
 
@@ -47,7 +52,11 @@ export function wecomMenu({ workspace, workspaces = [], workspaceSwitchAllowed =
   return {
     title: t('工作区与任务'),
     selectors: allowed ? [selector('workspace', t('工作区'), workspaces,
-      workspace, `/workspace ${workspace}`, '/menu workspaces')] : [],
+      workspace, `/workspace ${workspace}`, '/menu workspaces',
+      // Workspace creation rides the selector so the button row stays within
+      // WeCom's six-button limit; picking it runs bare /wsnew, whose reply
+      // explains the "/wsnew 名称" usage.
+      [t('🆕 新建工作区'), '/wsnew'])] : [],
     entries: [
       ...(allowed ? [[t('切换工作区'), 'select:workspace']] : []),
       [t('🆕 新会话'), '/new'],
