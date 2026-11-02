@@ -102,6 +102,18 @@ function normalizeState(value) {
       }
     }
   }
+  // Titles staged by `/new <标题>`: one entry per conversation, consumed by
+  // the next new Session that conversation creates. Survives a restart like
+  // the session mapping it complements.
+  const pendingSessionTitles = {};
+  if (value.pendingSessionTitles && typeof value.pendingSessionTitles === 'object'
+    && !Array.isArray(value.pendingSessionTitles)) {
+    for (const [key, title] of Object.entries(value.pendingSessionTitles)) {
+      if (typeof key === 'string' && key && typeof title === 'string' && title) {
+        pendingSessionTitles[key] = title;
+      }
+    }
+  }
   // An empty queue leaves no key behind, so an untouched state file keeps the
   // shape earlier versions wrote.
   const pendingMessages = normalizePendingMessages(value.pendingMessages);
@@ -111,6 +123,7 @@ function normalizeState(value) {
   const normalized = {
     version: 1,
     sessions,
+    ...(Object.keys(pendingSessionTitles).length ? { pendingSessionTitles } : {}),
     ...(Object.keys(authors).length ? { authors } : {}),
     ...(pendingMessages.length ? { pendingMessages } : {}),
     ...(value.deferred ? { deferred: normalizeDeferredState(value.deferred) } : {}),
@@ -228,6 +241,34 @@ export class ConversationStateStore {
 
   async setSession(key, sessionId) {
     this.#state.sessions[key] = sessionId;
+    await this.#persist();
+  }
+
+  /** The `/new <标题>` title waiting to name this conversation's next new Session. */
+  pendingSessionTitle(key) {
+    return this.#state.pendingSessionTitles?.[key] ?? null;
+  }
+
+  /**
+   * Stage the title `/new <标题>` promised: the next new Session this
+   * conversation creates is renamed to it. Persisted so the promise survives
+   * a restart; one entry per conversation, overwritten by a later /new.
+   */
+  async setPendingSessionTitle(key, title) {
+    if (typeof key !== 'string' || !key || typeof title !== 'string' || !title) {
+      throw new TypeError('Invalid pending session title');
+    }
+    const titles = this.#state.pendingSessionTitles ??= {};
+    titles[key] = title;
+    await this.#persist();
+  }
+
+  /** Consume the staged title once a creation applied it. */
+  async clearPendingSessionTitle(key) {
+    const titles = this.#state.pendingSessionTitles;
+    if (!titles || !Object.hasOwn(titles, key)) return;
+    delete titles[key];
+    if (!Object.keys(titles).length) delete this.#state.pendingSessionTitles;
     await this.#persist();
   }
 

@@ -24,7 +24,7 @@ function defineCatalogCommand(name, description, help, { aliases = [], ...option
 // hides a command (or alias) only from the native menu, leaving help available.
 export const SHARED_COMMAND_CATALOG = Object.freeze([
   defineCatalogCommand('new', '开启一个全新会话', [
-    '/new  开启一个全新会话',
+    '/new [标题]  开启一个全新会话；标题仅用于命名，不作为提示词',
   ]),
   defineCatalogCommand('compact', '压缩当前会话的较早上下文', [
     '/compact  压缩当前会话的较早上下文',

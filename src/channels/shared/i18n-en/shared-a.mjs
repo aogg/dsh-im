@@ -135,7 +135,8 @@ export default {
   '查看最近历史消息（仅私聊）': 'Show recent history (private chats only)',
   '按序号列出当前模型可用推理等级': 'List reasoning efforts for the current model by index',
   '查看或切换当前推理等级': 'Show or switch the current reasoning effort',
-  '/new  开启一个全新会话': '/new  Start a brand-new session',
+  '/new [标题]  开启一个全新会话；标题仅用于命名，不作为提示词':
+    '/new [title]  Start a brand-new session; the title only names it and is never a prompt',
   '/compact  压缩当前会话的较早上下文': '/compact  Compact the earlier context of the current session',
   '/workspace 工作区序号或绝对路径  切换工作区':
     '/workspace <workspace index or absolute path>  Switch workspace',

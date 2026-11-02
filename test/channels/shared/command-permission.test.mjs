@@ -6,7 +6,8 @@ import { evaluateInboundAccess } from '../../../src/channels/shared/inbound-acce
 
 test('isSharedLocalCommand matches existing local command families', () => {
   for (const command of [
-    '/help', '/status', '/new', '/version', '/stop', '/steer more',
+    '/help', '/status', '/new', '/new 修复登录页', '/NEW 修复登录页', '/new   ',
+    '/version', '/stop', '/steer more',
     '/batch', '/send', '/cancel', '/history 3', '/workspace /tmp',
     '/workspacelist', '/sessionlist', '/sessions /tmp', '/session 2',
     '/compact', '/models', '/model 2', '/reasonings', '/reasoning high',
@@ -21,7 +22,7 @@ test('isSharedLocalCommand leaves unknown and channel-specific slash text as ord
   for (const text of [
     '/foo', '/help me', 'hello', '/', '',
     '/menu', '/repair verify', '/watch session-id', '/unwatch session-id',
-    '/watchlist', '/archived off',
+    '/watchlist', '/archived off', '/newxxx', '/new-fix 标题',
   ]) {
     assert.equal(isSharedLocalCommand(text), false, text);
   }

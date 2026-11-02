@@ -76,7 +76,7 @@ import {
 } from './message-failure.mjs';
 import { logDeliveryFailure } from './delivery-failure-log.mjs';
 import { beginStatusReaction } from './status-reaction.mjs';
-import { startNewConversation } from './new-command.mjs';
+import { parseNewCommand, startNewConversation } from './new-command.mjs';
 
 /** Cap and TTL for the in-memory workspace-picker snapshots behind button presses. */
 const MAX_WORKSPACE_CARDS = 50;
@@ -1163,8 +1163,11 @@ export class TextHarnessBridge {
         }
         return;
       }
-      if (!hasImages && !hasFiles && command === '/new') {
-        const receipt = await startNewConversation({ state: this.#state, harness: this.#harness, key: conversationKey });
+      const newCommand = !hasImages && !hasFiles ? parseNewCommand(text) : { matched: false, title: null };
+      if (newCommand.matched) {
+        const receipt = await startNewConversation({
+          state: this.#state, harness: this.#harness, key: conversationKey, title: newCommand.title,
+        });
         if (this.#contextHooks?.onSessionCleared) {
           try {
             await this.#contextHooks.onSessionCleared(conversationKey);

@@ -670,7 +670,7 @@ const HELP_TEXT_COMMANDS = [
   '**⌨️ 文本命令**',
   '',
   '`/m` — 打开菜单卡片',
-  '`/new` — 开启全新会话',
+  '`/new [标题]` — 开启全新会话（标题仅用于命名，不作为提示词）',
   '`/session ID` — 绑定已有会话',
   '`/sessionlist [工作区]` 或 `/sessions [工作区]` — 列出会话',
   '`/sessionlist --limit N` 或 `/sessions --limit N` — 仅列出当前工作区前 N 个会话',

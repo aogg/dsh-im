@@ -90,6 +90,11 @@ async function createSession(harness, options) {
  * applied, carried to the Host out of band so it can materialize it as session
  * prompt context. It is never re-derived from the prompt, which also carries
  * whatever the user typed.
+ *
+ * A title staged by `/new <标题>` (state.pendingSessionTitle) names the next
+ * new Session this conversation creates. It outranks `initialTitle`, works
+ * without contextEnhanced, is consumed by exactly one committed creation, and
+ * a stale-workspace retry keeps it so the retry applies it again.
  */
 export async function askInWorkspaceSession({
   harness,
@@ -114,6 +119,8 @@ export async function askInWorkspaceSession({
         files: typeof askOptions === 'object' ? askOptions?.files : undefined,
       })
     : null;
+  const pendingSessionTitle = typeof state?.pendingSessionTitle === 'function'
+    ? state.pendingSessionTitle(key) : null;
   const renameSignal = createOptions?.signal
     ?? (typeof askOptions === 'object' ? askOptions?.signal : undefined);
   const renameOptions = renameSignal ? { signal: renameSignal } : undefined;
@@ -169,9 +176,10 @@ export async function askInWorkspaceSession({
           // against a conversation switch that only commits after the bind.
           const conversationGeneration = readConversationGeneration(harness, key);
           session = workspaceSession(harness, sessionId, key);
-          if (initialTitle && typeof session.renameTitle === 'function') {
+          const title = pendingSessionTitle ?? initialTitle;
+          if (title && typeof session.renameTitle === 'function') {
             try {
-              await session.renameTitle(initialTitle, renameOptions);
+              await session.renameTitle(title, renameOptions);
             } catch (error) {
               if (error?.code === WORKSPACE_SESSION_STALE || renameOptions?.signal?.aborted) {
                 throw error;
@@ -184,6 +192,9 @@ export async function askInWorkspaceSession({
           if (conversationGenerationMoved(harness, key, conversationGeneration)) {
             throw workspaceSessionStaleError();
           }
+          // The staged title is spent by exactly one committed creation; the
+          // stale paths above leave it staged for the retry.
+          if (pendingSessionTitle) await state.clearPendingSessionTitle?.(key);
           return { sessionId, session, recovered: replacingUnreadable };
         }
         return { sessionId, session };

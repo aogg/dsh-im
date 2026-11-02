@@ -4,10 +4,11 @@ import { isClearCommand } from './clear-command.mjs';
 import { isControlCommand } from './control-command.mjs';
 import { isHistoryCommand } from './history-command.mjs';
 import { isModelCommand } from './model-command.mjs';
+import { parseNewCommand } from './new-command.mjs';
 import { isPresetCommand } from './preset-command.mjs';
 import { isWorkspaceCommand } from './workspace-command.mjs';
 
-const SIMPLE_TEXT_COMMANDS = new Set(['/help', '/status', '/new']);
+const SIMPLE_TEXT_COMMANDS = new Set(['/help', '/status']);
 
 /**
  * Match only commands that the shared bridges already execute locally.
@@ -28,7 +29,10 @@ export function isSharedLocalCommand(text, {
     || isPresetCommand(command)
   )) return true;
   if (hasImages || hasFiles) return false;
-  return SIMPLE_TEXT_COMMANDS.has(command.toLowerCase())
+  // `/new <标题>` shares the bare command's permission through the one parser
+  // every bridge uses, so a restricted user cannot smuggle it in as a prompt.
+  return parseNewCommand(command).matched
+    || SIMPLE_TEXT_COMMANDS.has(command.toLowerCase())
     || isWorkspaceCommand(command)
     || isCompactCommand(command);
 }

@@ -1,6 +1,6 @@
 {
   "zh": [
-    "/new  开启一个全新会话",
+    "/new [标题]  开启一个全新会话；标题仅用于命名，不作为提示词",
     "/compact  压缩当前会话的较早上下文",
     "/clear  清空当前会话上下文（保留 Session 绑定和历史记录）",
     "/history [数量]  查看最近历史消息（默认 3 条，最多 5 条）",
@@ -33,7 +33,7 @@
     "/help  显示本帮助"
   ],
   "en": [
-    "/new  Start a brand-new session",
+    "/new [title]  Start a brand-new session; the title only names it and is never a prompt",
     "/compact  Compact the earlier context of the current session",
     "/clear  Clear the current session context (keep the Session binding and history)",
     "/history [count]  Preview recent messages (default 3, maximum 5)",

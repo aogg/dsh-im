@@ -28,6 +28,7 @@ import {
 } from '../shared/preset-command.mjs';
 import { runWorkspaceCommand } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
+import { parseNewCommand, resetSessionForNewCommand } from '../shared/new-command.mjs';
 import {
   captureContextEnhancement,
   captureContextEnhancementSource,
@@ -75,7 +76,7 @@ const HELP_TEXT = () => [
   t('企业微信应用已连接 DeepSeek Harness，可在微信中直接使用。'),
   '',
   t('直接发送文字或图片即可继续当前会话。'),
-  t('/new  开启一个全新会话'),
+  t('/new [标题]  开启一个全新会话；标题仅用于命名，不作为提示词'),
   t('/compact  压缩当前会话的较早上下文'),
   t('/clear  清空当前会话上下文（保留 Session 绑定和历史记录）'),
   t('/history [数量]  查看最近历史消息（默认 3 条，最多 5 条）'),
@@ -588,9 +589,12 @@ export class WecomAppBridge {
         await this.#state.markSeen(messageId);
         return;
       }
-      if (!hasImages && !hasFiles && command === '/new') {
-        await this.#state.clearSession(key);
-        await this.#send(sender, t('已开启新会话。请发送你的问题。'));
+      const newCommand = !hasImages && !hasFiles ? parseNewCommand(text) : null;
+      if (newCommand?.matched) {
+        await this.#send(sender, await resetSessionForNewCommand({
+          state: this.#state, key, title: newCommand.title,
+          receipt: t('已开启新会话。请发送你的问题。'),
+        }));
         await this.#state.markSeen(messageId);
         return;
       }

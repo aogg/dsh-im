@@ -39,6 +39,7 @@ import {
 } from '../shared/preset-command.mjs';
 import { conversationSessionWorkspace, runWorkspaceCommand, workspacePathSnapshot } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
+import { parseNewCommand, resetSessionForNewCommand } from '../shared/new-command.mjs';
 import {
   captureContextEnhancement,
   captureContextEnhancementSource,
@@ -85,7 +86,7 @@ function helpText() {
     '',
     t('直接发送文字、图片或文件即可继续当前会话。'),
     t('/menu 或 /m  打开可点击的功能菜单'),
-    t('/new  开启一个全新会话'),
+    t('/new [标题]  开启一个全新会话；标题仅用于命名，不作为提示词'),
     t('/compact  压缩当前会话的较早上下文'),
     t('/clear  清空当前会话上下文（保留 Session 绑定和历史记录）'),
     t('/permissionlist  按序号列出权限档位'),
@@ -909,9 +910,12 @@ export class WecomHarnessBridge {
       || this.#batchInputs.status(key).phase !== 'idle') {
       return { message: t('当前任务仍在运行，请先停止任务或等待任务完成后再开启新会话。') };
     }
-    if (command === '/new') {
-      await this.#state.clearSession(key);
-      return { message: t('已开启新会话。请发送你的问题。') };
+    const newCommand = parseNewCommand(text);
+    if (newCommand.matched) {
+      return { message: await resetSessionForNewCommand({
+        state: this.#state, key, title: newCommand.title,
+        receipt: t('已开启新会话。请发送你的问题。'),
+      }) };
     }
     return await runWorkspaceCommand(text, this.#harness, key)
       ?? await runClearCommand(text, this.#harness, this.#state, key, options)
@@ -996,6 +1000,7 @@ export class WecomHarnessBridge {
     }
     const menuCommand = !hasInboundImages(commandMessage) && !hasInboundFiles(commandMessage)
       && (parseWecomMenu(commandText) || ['/help', '/status', '/new'].includes(commandText.toLowerCase())
+        || parseNewCommand(commandText).matched
         || this.#cardFrames.has(frame));
     const commandRunner = isClearCommand(commandText) ? runClearCommand
       : isPermissionCommand(commandText) ? runPermissionCommand
@@ -1400,9 +1405,12 @@ export class WecomHarnessBridge {
         await this.#state.markSeen(messageId);
         return;
       }
-      if (!hasImages && !hasFiles && command === '/new') {
-        await this.#state.clearSession(key);
-        await this.#sendImmediate(frame, chatId, t('已开启新会话。请发送你的问题。'));
+      const newCommand = !hasImages && !hasFiles ? parseNewCommand(text) : null;
+      if (newCommand?.matched) {
+        await this.#sendImmediate(frame, chatId, await resetSessionForNewCommand({
+          state: this.#state, key, title: newCommand.title,
+          receipt: t('已开启新会话。请发送你的问题。'),
+        }));
         await this.#state.markSeen(messageId);
         return;
       }

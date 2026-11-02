@@ -32,6 +32,7 @@ import {
 } from '../shared/preset-command.mjs';
 import { conversationSessionWorkspace, runWorkspaceCommand } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
+import { parseNewCommand, resetSessionForNewCommand } from '../shared/new-command.mjs';
 import {
   captureContextEnhancement,
   captureContextEnhancementSource,
@@ -87,7 +88,7 @@ const HELP_TEXT_LINES = [
   '',
   '直接发送文字、图片或文件即可继续当前会话。',
   '/m 或 /menu  打开下拉操作菜单',
-  '/new  开启一个全新会话',
+  '/new [标题]  开启一个全新会话；标题仅用于命名，不作为提示词',
   '/compact  压缩当前会话的较早上下文',
   '/clear  清空当前会话上下文（保留 Session 绑定和历史记录）',
   '/history [数量]  查看最近历史消息（默认 3 条，最多 5 条）',
@@ -1334,9 +1335,12 @@ export class DingtalkHarnessBridge {
         await this.#send(sessionWebhook, t('钉钉机器人与 DeepSeek Harness 连接正常。'), this.#atUsersFor(message));
         return;
       }
-      if (isPlainText && !hasImages && !hasFiles && command === '/new') {
-        await this.#state.clearSession(key);
-        await this.#send(sessionWebhook, t('已开启新会话。请发送你的问题。'), this.#atUsersFor(message));
+      const newCommand = isPlainText && !hasImages && !hasFiles ? parseNewCommand(text) : null;
+      if (newCommand?.matched) {
+        await this.#send(sessionWebhook, await resetSessionForNewCommand({
+          state: this.#state, key, title: newCommand.title,
+          receipt: t('已开启新会话。请发送你的问题。'),
+        }), this.#atUsersFor(message));
         return;
       }
       const workspaceCommand = isPlainText && !hasImages && !hasFiles

@@ -8,6 +8,8 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ### Added / 新增
 
+- `/new` 支持附带新会话标题（如 `/new 修复登录页`）：命令词与标题之间必须有空白，大小写不敏感，仅空白按裸命令处理，`/newxxx` 不命中；标题只用于命名下一条普通消息创建的那次新会话（按会话标题规则清洗、60 字节截断），绝不作为提示词发送给模型，被一次新会话创建消费后即失效。裸 `/new` 行为完全不变；受限用户的命令权限同样认得带参形式。
+  `/new` accepts an optional new-session title (`/new fix the login page`): the command word and the title must be separated by whitespace, the command word is case-insensitive, whitespace-only content stays the bare command, and `/newxxx` never matches. The title only names the Session created by the next ordinary message (cleaned with the session-title rules, capped at 60 bytes) and is never sent to the model as a prompt; it is consumed by one session creation. The bare `/new` behaves exactly as before, and restricted users' command permission recognizes the titled form too.
 - 新增默认关闭的 `groupByAgentPreset` 选项，按明确选择的 Agent Preset 为后续新会话创建工作区分组；已有聊天、手动工作区和飞书会话隔离目录保持原路径。
   Added opt-in `groupByAgentPreset` workspace grouping for new sessions with an explicitly selected Agent Preset. Existing chats, manual workspaces and Feishu conversation directories keep their paths.
 

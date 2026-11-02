@@ -6,7 +6,7 @@ import { basename } from 'node:path';
 import { chunkMarkdownText } from '../shared/markdown-chunks.mjs';
 import QRCode from 'qrcode';
 import { waitForFeishuOperation } from './feishu-channel.mjs';
-import { startNewConversation } from '../shared/new-command.mjs';
+import { parseNewCommand, startNewConversation } from '../shared/new-command.mjs';
 import {
   conversationKey,
   conversationScope,
@@ -1846,7 +1846,8 @@ export class FeishuHarnessBridge {
       await this.#sendMenuCard(key, event.message.chat_id, { replyTo: event.message.message_id });
       return;
     }
-    if (commandText === '/new') {
+    const newCommand = commandText === null ? { matched: false, title: null } : parseNewCommand(commandText);
+    if (newCommand.matched) {
       if (this.#queues.has(key) || this.#hasPendingInteraction(key)) {
         await this.#send(
           event.message.chat_id,
@@ -1856,7 +1857,7 @@ export class FeishuHarnessBridge {
         return;
       }
       await this.#send(event.message.chat_id, await startNewConversation({
-        state: this.#state, harness: this.#harness, key,
+        state: this.#state, harness: this.#harness, key, title: newCommand.title,
       }), { replyTo: event.message.message_id });
       await this.#sendMenuCard(key, event.message.chat_id, { replyTo: event.message.message_id });
       return;

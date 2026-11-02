@@ -8,7 +8,12 @@ const DIRECTIONAL_CONTROL = /[\u200b\u200e\u200f\u202a-\u202e\u2060-\u2064\u2066
 const INJECTED_CONTEXT_PREFIX = /^(?:<dsh_im_source>[\s\S]*?<\/dsh_im_source>\s*)?(?:<dsh_im_source_guidance>[\s\S]*?<\/dsh_im_source_guidance>\s*)?(?:<dsh_im_reply_to>[\s\S]*?<\/dsh_im_reply_to>\s*)?/u;
 const SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
-function cleanTitleText(input) {
+/**
+ * Clean a title candidate for use as a Session title: strip escape sequences
+ * and control characters, fold whitespace. Shared by the initial-title
+ * derivation and the `/new <标题>` parser.
+ */
+export function cleanSessionTitleText(input) {
   return input
     .replace(OSC_SEQUENCE, '')
     .replace(CSI_SEQUENCE, '')
@@ -19,7 +24,8 @@ function cleanTitleText(input) {
     .trim();
 }
 
-function truncateTitle(input, maxBytes = DEFAULT_MAX_TITLE_BYTES) {
+/** Cap a cleaned title at `maxBytes` UTF-8 bytes with an ellipsis. */
+export function truncateSessionTitle(input, maxBytes = DEFAULT_MAX_TITLE_BYTES) {
   if (Buffer.byteLength(input, 'utf8') <= maxBytes) return input;
   const suffix = '…';
   const budget = maxBytes - Buffer.byteLength(suffix, 'utf8');
@@ -53,22 +59,22 @@ function fileDisplayName(file) {
 
 /** Build a deterministic title from the unenhanced first user message. */
 export function initialSessionTitle({ text, content, files } = {}) {
-  const original = typeof text === 'string' ? cleanTitleText(text) : '';
-  if (original) return truncateTitle(original);
+  const original = typeof text === 'string' ? cleanSessionTitleText(text) : '';
+  if (original) return truncateSessionTitle(original);
 
   // Structured image prompts may only expose their default text through content.
   // Strip only the leading blocks inserted by dsh-im; matching tags later in user
   // content remain ordinary user text.
-  const visibleContent = cleanTitleText(
+  const visibleContent = cleanSessionTitleText(
     contentText(content).replace(INJECTED_CONTEXT_PREFIX, ''),
   );
-  if (visibleContent) return truncateTitle(visibleContent);
+  if (visibleContent) return truncateSessionTitle(visibleContent);
 
   const fileName = Array.isArray(files)
     ? files.map(fileDisplayName).find(Boolean)
     : '';
-  const cleanFileName = fileName ? cleanTitleText(fileName) : '';
-  return cleanFileName ? truncateTitle(cleanFileName) : null;
+  const cleanFileName = fileName ? cleanSessionTitleText(fileName) : '';
+  return cleanFileName ? truncateSessionTitle(cleanFileName) : null;
 }
 
 export const INITIAL_SESSION_TITLE_MAX_BYTES = DEFAULT_MAX_TITLE_BYTES;
