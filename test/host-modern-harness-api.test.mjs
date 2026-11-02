@@ -856,6 +856,7 @@ forEachSessionApi('structured questions', async (sessionApi) => {
     },
   };
   fixture = fakeContext(gateway);
+  const api = modernHarnessApi(fixture.ctx);
   const client = new HarnessClient({
     ...harnessConnection(fixture.ctx),
     workspace: '/workspace',
@@ -868,6 +869,8 @@ forEachSessionApi('structured questions', async (sessionApi) => {
     timeoutMs: 5_000,
     onInteraction: async (interaction) => {
       interactions.push(interaction);
+      // The question is pending right now, so the session shows up as asking.
+      assert.deepEqual(api.askingSessionIds(), ['session']);
       await interaction.respond({
         ok: true,
         value: {
@@ -880,6 +883,7 @@ forEachSessionApi('structured questions', async (sessionApi) => {
   });
   await turnTask;
   assert.equal(answer, 'question answered');
+  assert.deepEqual(api.askingSessionIds(), [], 'settling the answer clears the asking set');
   assert.equal(interactions.length, 1);
   assert.equal(interactions[0].kind, 'question');
   assert.equal(resolutions.length, 1);
