@@ -69,6 +69,7 @@ import {
   DeliveryTargetSettingsPage,
 } from './delivery-settings.js';
 import { BotSessionsPanel, BOT_SESSIONS_RPC_CHANNEL } from './bot-sessions-panel.js';
+import { createSessionOpener } from './session-jump.js';
 import {
   GLOBAL_SETTINGS_RPC_CHANNEL,
   GLOBAL_SETTINGS_TAB_ID,
@@ -243,6 +244,7 @@ export function IMSettingsTab({
   deliveryRpcCall,
   globalSettingsRpcCall,
   botSessionsRpcCall,
+  openBotSession,
   workspaceDirectoryPicker,
   preferredSectionId,
   browserLocation = globalThis.location,
@@ -419,7 +421,7 @@ export function IMSettingsTab({
         id: 'dim-im-view-panel-sessions',
         role: 'tabpanel',
         'aria-labelledby': 'dim-im-view-sessions',
-      }, h(BotSessionsPanel, { rpcCall: rpcCalls.botSessionsRpcCall }))
+      }, h(BotSessionsPanel, { rpcCall: rpcCalls.botSessionsRpcCall, openSession: openBotSession }))
       : h('div', {
         id: 'dim-im-view-panel-bots',
         className: 'dim-layout',
@@ -611,6 +613,7 @@ export function apply(ctx) {
       callWorkspaceDirectoryApi(ctx, 'listDirectory', path, signal),
     pickDirectory: () => callWorkspaceDirectoryApi(ctx, 'pickDirectory'),
   });
+  const openBotSession = createSessionOpener(ctx);
 
   const panelDependencies = {
     dingtalkRpcCall,
@@ -630,6 +633,7 @@ export function apply(ctx) {
     updateRpcCall,
     deliveryRpcCall,
     botSessionsRpcCall,
+    openBotSession,
     globalSettingsRpcCall,
     workspaceDirectoryPicker,
   };

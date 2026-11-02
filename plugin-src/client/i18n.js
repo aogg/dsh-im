@@ -1355,6 +1355,7 @@ const EN = Object.freeze({
   '在 IM 里给机器人发一条消息，会话就会出现在这里。': 'Send a bot a message in IM and its session appears here.',
   '未命名会话': 'Untitled session',
   '运行中': 'Running',
+  '点击打开会话': 'Click to open the session',
   '未归入工作区': 'Not in a workspace',
   '{count} 个会话': '{count} sessions',
   '腾讯 Agent 邮箱需要微信扫码授权。点下面的按钮生成授权链接，在打开的页面里用微信扫码登录并确认。': 'The Tencent Agent mailbox authorizes with a WeChat QR code. Generate an authorization link, then scan it with WeChat on the page that opens and confirm.',

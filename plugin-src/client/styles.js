@@ -719,6 +719,9 @@ const CSS = String.raw`
 .dim-botSessionList { margin: 8px 14px 12px 29px; padding: 2px 0 2px 14px; border-left: 2px solid var(--dsw-alias-border-l2, #e5e6eb); display: grid; gap: 2px; list-style: none; }
 .dim-botSessionRow { display: grid; grid-template-columns: 24px minmax(0, 1fr) max-content; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 10px; }
 .dim-botSessionRow:hover { background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-botSessionRowOpen { cursor: pointer; user-select: none; }
+.dim-botSessionRowOpen:hover { background: color-mix(in srgb, var(--dim-blue) 6%, var(--dsw-alias-bg-layer-2, #f7f8fa)); }
+.dim-botSessionRowOpen:active { background: color-mix(in srgb, var(--dim-blue) 12%, var(--dsw-alias-bg-layer-2, #f7f8fa)); }
 .dim-botSessionLogo { width: 24px; height: 24px; display: grid; place-items: center; border-radius: 7px; color: var(--dim-bot-session-color, #646a73); background: color-mix(in srgb, var(--dim-bot-session-color, #646a73) 11%, transparent); }
 .dim-botSessionCopy { min-width: 0; display: grid; gap: 1px; }
 .dim-botSessionCopy strong { overflow: hidden; color: var(--dsw-alias-label-primary, #1f2329); font-size: 13px; line-height: 19px; font-weight: 560; text-overflow: ellipsis; white-space: nowrap; }

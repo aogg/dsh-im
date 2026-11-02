@@ -70,9 +70,23 @@ function channelLabel(channel) {
   return label ? localizeText(label) : (channel ?? '');
 }
 
-function SessionRow({ session }) {
+function SessionRow({ session, openSession }) {
   const time = formatTime(session.updatedAt);
-  return h('li', { className: 'dim-botSessionRow', 'data-channel': session.channel },
+  // Archived Sessions never reach this panel — the Host filters them like the
+  // DSH sidebar does — so a row is inert only when the client cannot reach the
+  // workspace service or the summary carries no id. Inert rows keep the
+  // aria-disabled marker and stay outside the click path, mirroring how the
+  // DSH context sidebar leaves cards it cannot open untouched.
+  const openable = typeof openSession === 'function'
+    && typeof session.sessionId === 'string'
+    && session.sessionId !== '';
+  return h('li', {
+    className: openable ? 'dim-botSessionRow dim-botSessionRowOpen' : 'dim-botSessionRow',
+    'data-channel': session.channel,
+    title: openable ? localizeText('点击打开会话') : undefined,
+    'aria-disabled': openable ? undefined : 'true',
+    onClick: openable ? () => openSession(session.sessionId) : undefined,
+  },
     h(SessionLogo, { channel: session.channel }),
     h('div', { className: 'dim-botSessionCopy' },
       h('strong', { title: session.title ?? undefined },
@@ -85,7 +99,7 @@ function SessionRow({ session }) {
       : null);
 }
 
-function GroupBlock({ group }) {
+function GroupBlock({ group, openSession }) {
   const title = group.path
     ? (group.title || group.path)
     : localizeText('未归入工作区');
@@ -113,10 +127,11 @@ function GroupBlock({ group }) {
       group.sessions.map((session) => h(SessionRow, {
         key: session.sessionId,
         session,
+        openSession,
       }))));
 }
 
-export function BotSessionsPanel({ rpcCall }) {
+export function BotSessionsPanel({ rpcCall, openSession }) {
   const [phase, setPhase] = React.useState('loading');
   const [groups, setGroups] = React.useState([]);
   const [error, setError] = React.useState(null);
@@ -179,5 +194,6 @@ export function BotSessionsPanel({ rpcCall }) {
               groups.map((group, index) => h(GroupBlock, {
                 key: groupKey(group, index),
                 group,
+                openSession,
               }))));
 }
