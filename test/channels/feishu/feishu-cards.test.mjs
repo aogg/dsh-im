@@ -4,6 +4,9 @@ import {
   answeredQuestionCard,
   approvalCard,
   countMarkdownTables,
+  FEISHU_SELECT_MAX_OPTIONS,
+  MENU_MORE_SENTINELS,
+  PRESET_FOLLOW_DEFAULT_SENTINEL,
   splitStepStreamCardBlocks,
   stepStreamCard,
   STEP_STREAM_CARD_MAX_TABLES,
@@ -168,15 +171,21 @@ test('workspace labels distinguish nested parents and truncation collisions with
 });
 
 test('workspace label disambiguation uses the full snapshot before the menu limit', () => {
-  const paths = Array.from({ length: 21 }, (_, i) => `/group${i}/item`);
+  const paths = Array.from({ length: 35 }, (_, i) => `/group${i}/item`);
   const titles = Object.fromEntries(paths.map((path, i) => [path, i % 20 === 0 ? '重复' : `名称${i}`]));
   const picker = selects(JSON.parse(menuCard({ workspaces: paths, workspaceTitles: titles })))
     .find((item) => item.name === 'workspace_pick');
-  assert.equal(picker.options.length, 20);
+  // 菜单下拉按 FEISHU_SELECT_MAX_OPTIONS 开窗，被隐藏的条目留在哨兵指向的完整列表里。
+  assert.equal(picker.options.length, FEISHU_SELECT_MAX_OPTIONS);
+  assert.equal(picker.options.at(-1).value, MENU_MORE_SENTINELS.workspaces);
   assert.equal(picker.options[0].text.content, '重复 · group0/item');
-  const list = buttons(JSON.parse(workspaceListCard(paths, null, titles)));
+  const list = buttons(JSON.parse(workspaceListCard(paths, null, titles)))
+    .filter((item) => item.behaviors[0].value.action.startsWith('workspace:'));
   assert.equal(list[0].text.content, `1. ${picker.options[0].text.content}`);
-  assert.equal(list[20].text.content, '21. 重复 · group20/item');
+  // 全量序号：哨兵窗口外的第 21 个工作区在完整列表第 3 页仍按全局序号渲染。
+  const page3 = buttons(JSON.parse(workspaceListCard(paths, null, titles, { page: 2 })))
+    .filter((item) => item.behaviors[0].value.action.startsWith('workspace:'));
+  assert.equal(page3[0].text.content, '21. 重复 · group20/item');
 });
 
 test('menu new-session states remain visible while only that action is disabled', () => {
@@ -306,7 +315,7 @@ test('custom steer card wraps input and submit in a form container', () => {
   assert.ok(back);
 });
 
-test('menu session dropdown highlights the currently bound session via initial_index', () => {
+test('menu session dropdown pins and highlights the currently bound session via initial_index', () => {
   const sessions = [
     { id: 'session-1', title: 'First' },
     { id: 'session-2', title: 'Second' },
@@ -318,8 +327,19 @@ test('menu session dropdown highlights the currently bound session via initial_i
   }));
   const pick = selects(card).find((s) => s.name === 'session_pick');
   assert.ok(pick, 'menu must render a session dropdown');
-  // initial_index is 1-based; the currently bound session sits at index 2.
-  assert.equal(pick.initial_index, 2);
+  // menuCard 防御性把当前会话置顶（调用方可能没置顶），initial_index 恒命中第 1 项。
+  assert.deepEqual(pick.options.map((option) => option.value), ['session-2', 'session-1', 'session-3']);
+  assert.equal(pick.options[0].text.content, '✓ Second');
+  assert.equal(pick.initial_index, 1);
+  // 调用方已置顶时保持原顺序，不重复移动。
+  const pinned = JSON.parse(menuCard({
+    currentSession: { id: 'session-1', title: 'First' },
+    sessions,
+  }));
+  const pinnedPick = selects(pinned).find((s) => s.name === 'session_pick');
+  assert.deepEqual(pinnedPick.options.map((option) => option.value), ['session-1', 'session-2', 'session-3']);
+  assert.equal(pinnedPick.options[0].text.content, '✓ First');
+  assert.equal(pinnedPick.initial_index, 1);
 });
 
 test('model cards expose reasoning levels for the selected model', () => {
@@ -745,4 +765,175 @@ test('menu keeps the create-workspace button and /wsnew help only while switchin
   } finally {
     setImHostLanguage('zh');
   }
+});
+
+// ── 助手中心下拉选项上限分页（FEISHU_SELECT_MAX_OPTIONS / MENU_MORE_SENTINELS）──
+
+test('menu dropdowns cap options at the Feishu limit and end with the matching more sentinel', () => {
+  const sessions = Array.from({ length: 35 }, (_, index) => ({ id: `session-${index + 1}`, title: `Session ${index + 1}` }));
+  const workspaces = Array.from({ length: 35 }, (_, index) => `/group-${index}/ws`);
+  const presets = Array.from({ length: 35 }, (_, index) => ({ id: `preset-${index}`, label: `Preset ${index}` }));
+  const models = Array.from({ length: 35 }, (_, index) => ({ id: `model-${index}`, name: `Model ${index}` }));
+  const card = JSON.parse(menuCard({
+    sessions,
+    currentSession: { id: 'session-1', title: 'Session 1' },
+    workspaces,
+    currentWorkspace: workspaces[0],
+    presetCatalog: { items: presets, defaultId: 'preset-0', _currentId: 'preset-0' },
+    modelCatalog: { groups: [{ id: 'provider', name: 'Provider', models }], current: { provider: 'provider', model: 'model-0' } },
+  }));
+  const sentinelOption = (name, sentinel, hidden) => {
+    const pick = selects(card).find((select) => select.name === name);
+    assert.ok(pick.options.length <= FEISHU_SELECT_MAX_OPTIONS, `${name} exceeds the Feishu option cap`);
+    assert.equal(pick.options.length, FEISHU_SELECT_MAX_OPTIONS);
+    assert.equal(pick.options.at(-1).value, sentinel);
+    assert.match(pick.options.at(-1).text.content, new RegExp(`共 ${hidden} 项`));
+    return pick;
+  };
+  sentinelOption('session_pick', MENU_MORE_SENTINELS.sessions, 6); // 35 − 29 个窗口位
+  sentinelOption('workspace_pick', MENU_MORE_SENTINELS.workspaces, 6);
+  // 预设下拉「跟随默认」固定占 1 位：窗口 28 + 跟随默认 + 哨兵 = 30。
+  const presetPick = sentinelOption('preset_pick', MENU_MORE_SENTINELS.presets, 7);
+  assert.equal(presetPick.options[0].value, PRESET_FOLLOW_DEFAULT_SENTINEL);
+  sentinelOption('model_pick', MENU_MORE_SENTINELS.models, 6);
+});
+
+test('menu dropdowns stay sentinel-free while every list fits the option cap exactly', () => {
+  const sessions = Array.from({ length: 30 }, (_, index) => ({ id: `session-${index + 1}`, title: `Session ${index + 1}` }));
+  const workspaces = Array.from({ length: 30 }, (_, index) => `/ws-${index}`);
+  const presets = Array.from({ length: 29 }, (_, index) => ({ id: `preset-${index}`, label: `Preset ${index}` }));
+  const models = Array.from({ length: 30 }, (_, index) => ({ id: `model-${index}`, name: `Model ${index}` }));
+  const card = JSON.parse(menuCard({
+    sessions,
+    currentSession: { id: 'session-1', title: 'Session 1' },
+    workspaces,
+    currentWorkspace: workspaces[0],
+    presetCatalog: { items: presets, defaultId: 'preset-0', _currentId: null },
+    modelCatalog: { groups: [{ id: 'provider', name: 'Provider', models }], current: { provider: 'provider', model: 'model-0' } },
+  }));
+  const sentinels = new Set(Object.values(MENU_MORE_SENTINELS));
+  const expect = (name, length) => {
+    const pick = selects(card).find((select) => select.name === name);
+    assert.ok(pick.options.length <= FEISHU_SELECT_MAX_OPTIONS, `${name} exceeds the Feishu option cap`);
+    assert.equal(pick.options.length, length);
+    assert.equal(pick.options.some((option) => sentinels.has(option.value)), false, `${name} must not render a sentinel`);
+  };
+  expect('session_pick', 30);
+  expect('workspace_pick', 30);
+  expect('preset_pick', 30); // 「跟随默认」1 + 预设 29，恰好贴上限
+  expect('model_pick', 30);
+});
+
+test('current session and workspace are pinned to the top while outside the option window', () => {
+  const sessions = Array.from({ length: 40 }, (_, index) => ({ id: `session-${index + 1}`, title: `Session ${index + 1}` }));
+  const workspaces = Array.from({ length: 40 }, (_, index) => `/ws-${index}`);
+  const card = JSON.parse(menuCard({
+    sessions,
+    currentSession: { id: 'session-40', title: 'Session 40' },
+    workspaces,
+    currentWorkspace: workspaces[39],
+  }));
+  const sessionPick = selects(card).find((select) => select.name === 'session_pick');
+  assert.equal(sessionPick.options[0].value, 'session-40');
+  assert.equal(sessionPick.options[0].text.content, '✓ Session 40');
+  assert.equal(sessionPick.initial_index, 1, 'initial_index must hit the pinned current session');
+  assert.equal(sessionPick.options.at(-1).value, MENU_MORE_SENTINELS.sessions);
+  const workspacePick = selects(card).find((select) => select.name === 'workspace_pick');
+  assert.equal(workspacePick.options[0].value, workspaces[39]);
+  assert.equal(workspacePick.options[0].text.content, '✓ ws-39');
+  assert.equal(workspacePick.initial_index, 1, 'initial_index must hit the pinned current workspace');
+  assert.equal(workspacePick.options.at(-1).value, MENU_MORE_SENTINELS.workspaces);
+});
+
+test('preset dropdown keeps follow-default plus window plus sentinel within the cap', () => {
+  const sentinels = new Set(Object.values(MENU_MORE_SENTINELS));
+  for (const count of [0, 1, 28, 29, 30, 31, 60, 120]) {
+    const items = Array.from({ length: count }, (_, index) => ({ id: `preset-${index}`, label: `Preset ${index}` }));
+    const card = JSON.parse(menuCard({ presetCatalog: { items, defaultId: 'preset-0', _currentId: null } }));
+    const pick = selects(card).find((select) => select.name === 'preset_pick');
+    if (count === 0) {
+      assert.equal(pick, undefined);
+      continue;
+    }
+    assert.ok(pick.options.length <= FEISHU_SELECT_MAX_OPTIONS, `count=${count} exceeds the cap`);
+    assert.equal(pick.options[0].value, PRESET_FOLLOW_DEFAULT_SENTINEL, `count=${count}`);
+    const dataOptions = pick.options.filter((option) => (
+      option.value !== PRESET_FOLLOW_DEFAULT_SENTINEL && !sentinels.has(option.value)
+    ));
+    assert.equal(dataOptions.length, count > 29 ? 28 : Math.min(count, 29), `count=${count}`);
+    if (count > 29) {
+      assert.equal(pick.options.at(-1).value, MENU_MORE_SENTINELS.presets, `count=${count}`);
+    } else {
+      assert.equal(pick.options.at(-1).value, `preset-${count - 1}`, `count=${count}`);
+    }
+  }
+});
+
+test('preset cards paginate by 20 and navigate with presets:N actions', () => {
+  const items = Array.from({ length: 45 }, (_, index) => ({ id: `preset-${String(index).padStart(2, '0')}`, label: `Preset ${index}` }));
+  const catalog = { defaultId: 'preset-00', _currentId: 'preset-00', items };
+  const page2 = JSON.parse(presetCard(catalog, { page: 1 }));
+  const pick = selects(page2).find((select) => select.name === 'preset_pick');
+  assert.deepEqual(pick.options.map((option) => option.value), items.slice(20, 40).map((item) => item.id),
+    'page 2 must list presets 21-40');
+  assert.match(JSON.stringify(page2), /第 2\/3 页 · 共 45 个预设/);
+  assert.equal(buttons(page2).find((element) => element.behaviors[0].value.action === 'presets:0')?.text.content, '◀ 上一页');
+  assert.equal(buttons(page2).find((element) => element.behaviors[0].value.action === 'presets:2')?.text.content, '下一页 ▶');
+  const lastPage = JSON.parse(presetCard(catalog, { page: 2 }));
+  assert.equal(selects(lastPage).find((select) => select.name === 'preset_pick').options.length, 5);
+  assert.match(JSON.stringify(lastPage), /第 3\/3 页 · 共 45 个预设/);
+  assert.equal(buttons(lastPage).find((element) => element.behaviors[0].value.action === 'presets:2')?.text.content, '最后一页');
+});
+
+test('preset cards surface the current preset while browsing another page', () => {
+  const items = Array.from({ length: 45 }, (_, index) => ({ id: `preset-${String(index).padStart(2, '0')}`, label: `Preset ${index}` }));
+  const catalog = { defaultId: 'preset-00', _currentId: 'preset-05', items };
+  const page2 = JSON.parse(presetCard(catalog, { page: 1 }));
+  assert.match(JSON.stringify(page2), /当前预设：Preset 5（preset-05）/);
+  const page1 = JSON.parse(presetCard(catalog, { page: 0 }));
+  assert.equal(JSON.stringify(page1).includes('当前预设：'), false, 'an on-page current preset must not add the hint');
+  assert.equal(selects(page1).find((select) => select.name === 'preset_pick').initial_index, 6);
+});
+
+test('preset cards keep the legacy single-page layout while the catalog fits one page', () => {
+  const items = Array.from({ length: 20 }, (_, index) => ({ id: `preset-${String(index).padStart(2, '0')}`, label: `Preset ${index}` }));
+  const card = JSON.parse(presetCard({ defaultId: 'preset-00', _currentId: 'preset-03', items }));
+  assert.doesNotMatch(JSON.stringify(card), /第 \d+\/\d+ 页/);
+  assert.equal(JSON.stringify(card).includes('当前预设：'), false);
+  assert.deepEqual(buttons(card).map((element) => element.behaviors[0].value.action), ['preset_default', 'back_to_menu']);
+  const pick = selects(card).find((select) => select.name === 'preset_pick');
+  assert.deepEqual(pick.options.map((option) => option.value), items.map((item) => item.id));
+  assert.equal(pick.initial_index, 4);
+});
+
+test('workspace list cards paginate by 10 with global numbering and workspaces:N actions', () => {
+  const paths = Array.from({ length: 25 }, (_, index) => `/ws-${String(index + 1).padStart(2, '0')}`);
+  const page2 = JSON.parse(workspaceListCard(paths, paths[0], {}, { page: 1 }));
+  const workspaceButtons = buttons(page2).filter((element) => element.behaviors[0].value.action.startsWith('workspace:'));
+  assert.deepEqual(workspaceButtons.map((element) => element.behaviors[0].value.action),
+    paths.slice(10, 20).map((path) => `workspace:${path}`));
+  assert.deepEqual(workspaceButtons.map((element) => element.text.content.slice(0, 3)),
+    ['11.', '12.', '13.', '14.', '15.', '16.', '17.', '18.', '19.', '20.'],
+    'numbering stays global across pages');
+  assert.match(JSON.stringify(page2), /第 2\/3 页 · 共 25 个工作区/);
+  assert.match(JSON.stringify(page2), /当前工作区：ws-01/);
+  assert.equal(buttons(page2).find((element) => element.behaviors[0].value.action === 'workspaces:0')?.text.content, '◀ 上一页');
+  assert.equal(buttons(page2).find((element) => element.behaviors[0].value.action === 'workspaces:2')?.text.content, '下一页 ▶');
+  const lastPage = JSON.parse(workspaceListCard(paths, null, {}, { page: 2 }));
+  const lastButtons = buttons(lastPage).filter((element) => element.behaviors[0].value.action.startsWith('workspace:'));
+  assert.deepEqual(lastButtons.map((element) => element.text.content), [
+    '21. ws-21', '22. ws-22', '23. ws-23', '24. ws-24', '25. ws-25',
+  ]);
+  assert.equal(buttons(lastPage).find((element) => element.behaviors[0].value.action === 'workspaces:2')?.text.content, '最后一页');
+});
+
+test('workspace list cards skip pagination while all workspaces fit one page', () => {
+  const paths = Array.from({ length: 10 }, (_, index) => `/ws-${index + 1}`);
+  const card = JSON.parse(workspaceListCard(paths, paths[2], {}));
+  assert.doesNotMatch(JSON.stringify(card), /第 \d+\/\d+ 页/);
+  assert.equal(JSON.stringify(card).includes('当前工作区：'), false);
+  assert.equal(buttons(card).some((element) => /^workspaces:\d+$/.test(element.behaviors[0].value.action)), false);
+  const workspaceButtons = buttons(card).filter((element) => element.behaviors[0].value.action.startsWith('workspace:'));
+  assert.deepEqual(workspaceButtons.map((element) => element.text.content),
+    paths.map((path, index) => `${index + 1}. ws-${index + 1}${index === 2 ? '（当前）' : ''}`));
 });

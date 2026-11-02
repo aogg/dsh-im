@@ -7,6 +7,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FeishuHarnessBridge } from '../../../src/channels/feishu/bridge.mjs';
+import { MENU_MORE_SENTINELS } from '../../../src/channels/feishu/feishu-cards.mjs';
 import { VerifiedFeishuChannel } from '../../../src/channels/feishu/feishu-channel.mjs';
 import { DEFAULT_IMAGE_PROMPT } from '../../../src/channels/shared/image-prompt.mjs';
 import { connectionTestTarget } from '../../../src/channels/shared/connection-test.mjs';
@@ -6853,6 +6854,177 @@ test('model card pagination preserves its page across model selection and refres
   assert.equal(refreshed.patched, 'om_card_1');
   assert.match(JSON.stringify(refreshed.content), /model-40/);
   assert.ok(first);
+});
+
+// ── 菜单「更多」哨兵路由 + 预设/工作区列表翻页回调 ──────────────────────────
+
+test('menu more-sentinel picks reroute to the existing list-card actions', async (t) => {
+  const root = realpathSync(await mkdtemp(join(tmpdir(), 'dsh-more-sentinels-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = Array.from({ length: 34 }, (_, index) => join(root, `ws-${String(index + 1).padStart(2, '0')}`));
+  paths.forEach((path) => mkdirSync(path));
+  const fixture = stateFixture();
+  const sent = [];
+  const patches = [];
+  const presets = Array.from({ length: 45 }, (_, index) => ({ id: `preset-${String(index).padStart(2, '0')}`, label: `Preset ${index}` }));
+  const models = Array.from({ length: 45 }, (_, index) => ({ id: `model-${String(index).padStart(2, '0')}`, name: `Model ${index}` }));
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async (outgoing) => sent.push(outgoing), async (request) => patches.push(request)),
+    channel: {},
+    harness: {
+      ...sessionsHarness(35),
+      currentWorkspace: () => paths[0],
+      listWorkspaces: async () => paths,
+      agentPresetSettings: async () => ({
+        agentPreset: 'preset-00',
+        agentPresetCatalog: { defaultId: 'preset-00', items: presets.map((item) => ({ ...item })) },
+      }),
+      listModels: async () => ({
+        groups: [{ id: 'provider', name: 'Provider', models: models.map((model) => ({ ...model })) }],
+        current: { provider: 'provider', model: 'model-00' },
+      }),
+    },
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn() {}, error() {} },
+  });
+
+  await bridge.accept(event('sentinel-menu', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  const menu = cards(sent)[0].content;
+  const sentinelOf = (name) => selectsFromCard(menu).find((select) => select.name === name).options.at(-1).value;
+  assert.equal(sentinelOf('session_pick'), MENU_MORE_SENTINELS.sessions);
+  assert.equal(sentinelOf('workspace_pick'), MENU_MORE_SENTINELS.workspaces);
+  assert.equal(sentinelOf('preset_pick'), MENU_MORE_SENTINELS.presets);
+  assert.equal(sentinelOf('model_pick'), MENU_MORE_SENTINELS.models);
+
+  const clickSentinel = async (action, option) => {
+    await bridge.onCardAction({
+      operator: { open_id: 'ou_owner' },
+      action: { value: { action }, option },
+      context: { open_message_id: 'om_card_1' },
+    });
+    await bridge.waitForIdle();
+    return JSON.parse(patches.at(-1).data.content);
+  };
+  const sessionList = await clickSentinel('session_pick', MENU_MORE_SENTINELS.sessions);
+  assert.equal(sessionList.header.title.content, '📂 会话列表');
+  assert.match(JSON.stringify(sessionList), /共 \*\*35\*\* 个会话/);
+  assert.equal(fixture.state.sessionFor('p2p:ou_owner'), null, 'the sentinel must not bind a fake session');
+  const workspaceList = await clickSentinel('workspace_pick', MENU_MORE_SENTINELS.workspaces);
+  assert.equal(workspaceList.header.title.content, '🗂 工作区');
+  assert.match(JSON.stringify(workspaceList), /第 1\/4 页 · 共 34 个工作区/);
+  const presetList = await clickSentinel('preset_pick', MENU_MORE_SENTINELS.presets);
+  assert.equal(presetList.header.title.content, '🤖 预设列表');
+  assert.match(JSON.stringify(presetList), /第 1\/3 页 · 共 45 个预设/);
+  const modelList = await clickSentinel('model_pick', MENU_MORE_SENTINELS.models);
+  assert.equal(modelList.header.title.content, '🧠 模型列表');
+  assert.match(JSON.stringify(modelList), /第 1\/3 页 · 共 45 个模型/);
+  assert.ok(patches.every((patch) => patch.path.message_id === 'om_card_1'),
+    'every sentinel rerender stays on the original menu card');
+});
+
+test('preset card pagination re-renders the requested page via presets:N callbacks', async () => {
+  const fixture = stateFixture();
+  const patches = [];
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async () => {}, async (request) => patches.push(request)),
+    channel: {},
+    harness: {
+      ...sessionsHarness(1),
+      agentPresetSettings: async () => ({
+        agentPreset: 'preset-00',
+        agentPresetCatalog: {
+          defaultId: 'preset-00',
+          items: Array.from({ length: 45 }, (_, index) => ({ id: `preset-${String(index).padStart(2, '0')}`, label: `Preset ${index}` })),
+        },
+      }),
+    },
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn() {}, error() {} },
+  });
+
+  await bridge.accept(event('preset-page-menu', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'presets', 'ou_owner'));
+  await bridge.waitForIdle();
+  assert.equal(JSON.parse(patches.at(-1).data.content).header.title.content, '🤖 预设列表');
+  assert.match(patches.at(-1).data.content, /第 1\/3 页 · 共 45 个预设/);
+
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'presets:1', 'ou_owner'));
+  await bridge.waitForIdle();
+  assert.match(patches.at(-1).data.content, /第 2\/3 页 · 共 45 个预设/);
+  assert.match(patches.at(-1).data.content, /当前预设：Preset 0（preset-00）/);
+  const page2 = JSON.parse(patches.at(-1).data.content);
+  const page2Pick = selectsFromCard(page2).find((select) => select.name === 'preset_pick');
+  assert.deepEqual(page2Pick.options.map((option) => option.value),
+    Array.from({ length: 20 }, (_, index) => `preset-${String(index + 20).padStart(2, '0')}`),
+    'page 2 must list presets 21-40');
+
+  // 翻到第 2 页后，卡片上的「下一页 ▶」按钮继续向后翻页。
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'presets:2', 'ou_owner', page2));
+  await bridge.waitForIdle();
+  assert.match(patches.at(-1).data.content, /第 3\/3 页 · 共 45 个预设/);
+  assert.equal(selectsFromCard(JSON.parse(patches.at(-1).data.content))
+    .find((select) => select.name === 'preset_pick').options.length, 5);
+  assert.ok(patches.every((patch) => patch.path.message_id === 'om_card_1'),
+    'pagination rerenders stay on the preset card');
+});
+
+test('workspace list pagination re-renders the requested page via workspaces:N callbacks', async (t) => {
+  const root = realpathSync(await mkdtemp(join(tmpdir(), 'dsh-workspace-pages-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const paths = Array.from({ length: 25 }, (_, index) => join(root, `ws-${String(index + 1).padStart(2, '0')}`));
+  paths.forEach((path) => mkdirSync(path));
+  const fixture = stateFixture();
+  const patches = [];
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async () => {}, async (request) => patches.push(request)),
+    channel: {},
+    harness: {
+      ...sessionsHarness(0),
+      currentWorkspace: () => paths[0],
+      listWorkspaces: async () => paths,
+    },
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn() {}, error() {} },
+  });
+
+  await bridge.accept(event('workspace-page-menu', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'workspaces', 'ou_owner'));
+  await bridge.waitForIdle();
+  assert.equal(JSON.parse(patches.at(-1).data.content).header.title.content, '🗂 工作区');
+  assert.match(patches.at(-1).data.content, /第 1\/3 页 · 共 25 个工作区/);
+
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'workspaces:1', 'ou_owner'));
+  await bridge.waitForIdle();
+  assert.match(patches.at(-1).data.content, /第 2\/3 页 · 共 25 个工作区/);
+  assert.match(patches.at(-1).data.content, /当前工作区：ws-01/);
+  const page2 = JSON.parse(patches.at(-1).data.content);
+  const page2Buttons = buttonsFromCard(page2)
+    .filter((button) => callbackAction(button).startsWith('workspace:'));
+  assert.deepEqual(page2Buttons.map((button) => button.behaviors[0].value.action),
+    paths.slice(10, 20).map((path) => `workspace:${path}`));
+  assert.equal(page2Buttons[0].text.content.startsWith('11. '), true,
+    'page 2 keeps the global numbering');
+
+  // 第 2 页的「下一页 ▶」按钮继续翻到第 3 页。
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'workspaces:2', 'ou_owner', page2));
+  await bridge.waitForIdle();
+  assert.match(patches.at(-1).data.content, /第 3\/3 页 · 共 25 个工作区/);
+  const page3Buttons = buttonsFromCard(JSON.parse(patches.at(-1).data.content))
+    .filter((button) => callbackAction(button).startsWith('workspace:'));
+  assert.deepEqual(page3Buttons.map((button) => button.text.content), [
+    '21. ws-21', '22. ws-22', '23. ws-23', '24. ws-24', '25. ws-25',
+  ]);
+  assert.ok(patches.every((patch) => patch.path.message_id === 'om_card_1'),
+    'pagination rerenders stay on the workspace list card');
 });
 
 test('/sessions alias uses the interactive session list and paginates across 25 sessions', async () => {
