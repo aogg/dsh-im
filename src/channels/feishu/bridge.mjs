@@ -95,6 +95,7 @@ import {
 } from '../shared/inbound-access.mjs';
 import { isSharedLocalCommand } from '../shared/command-permission.mjs';
 import {
+  MENU_MORE_SENTINELS,
   MENU_PAGE_SIZE,
   PRESET_FOLLOW_DEFAULT_SENTINEL,
   REASONING_DEFAULT_SENTINEL,
@@ -2424,7 +2425,18 @@ export class FeishuHarnessBridge {
         ? callbackMultiOptionValues(event?.action?.option)
         : []),
     ])];
-    const resolvedAction = action === 'workspace_pick' && typeof option === 'string'
+    // 菜单下拉的「更多」哨兵：转成已有的列表卡动作（sessions / workspaces /
+    // presets / models），不新增卡片动作语义。必须在 _pick 映射之前拦截，
+    // 否则哨兵会被拼成 workspace:<哨兵> 之类的无效路径。
+    const moreListAction = typeof option === 'string'
+      ? (option === MENU_MORE_SENTINELS.sessions ? 'sessions'
+        : option === MENU_MORE_SENTINELS.workspaces ? 'workspaces'
+        : option === MENU_MORE_SENTINELS.presets ? 'presets'
+        : option === MENU_MORE_SENTINELS.models ? 'models'
+        : null)
+      : null;
+    const resolvedAction = moreListAction
+      ?? (action === 'workspace_pick' && typeof option === 'string'
       ? `workspace:${option}`
       : action === 'session_pick' && typeof option === 'string'
         ? `use:${option}`
@@ -2438,12 +2450,14 @@ export class FeishuHarnessBridge {
               ? `archive:${option}`
               : action === 'steer_pick' && typeof option === 'string'
                 ? `steer:${option}`
-                : action;
+                : action);
     const messageId = nonEmptyString(event?.context?.open_message_id)
       ?? nonEmptyString(event?.open_message_id)
       ?? nonEmptyString(event?.message_id);
     const route = messageId ? this.#cardKeys.get(messageId) : null;
     const modelPage = route?.modelPage ?? 0;
+    const presetPage = route?.presetPage ?? 0;
+    const workspacePage = route?.workspacePage ?? 0;
     if (!route) {
       // A route is also the trusted direct/group scope for the unified policy.
       // Without it, fail closed instead of producing an unauthorised side effect.
@@ -2485,7 +2499,7 @@ export class FeishuHarnessBridge {
     this.#cardKeys.set(messageId, route);
     const newSessionActionId = nonEmptyString(actionValue.newSessionActionId);
     if (resolvedAction === 'new' && (!route.menuContext || !newSessionActionId)) return Promise.resolve();
-    const entry = { ...route, messageId, selections: multiValues, operatorOpenId, newSessionActionId, modelPage };
+    const entry = { ...route, messageId, selections: multiValues, operatorOpenId, newSessionActionId, modelPage, presetPage, workspacePage };
     const source = nonEmptyString(actionValue.source);
     const formText = nonEmptyString(formValue.steer_text);
     const eventId = nonEmptyString(event?.event_id)
@@ -2781,14 +2795,15 @@ export class FeishuHarnessBridge {
       );
       return;
     }
-    if (action === 'workspaces') {
+    if (action === 'workspaces' || /^workspaces:\d+$/.test(action)) {
+      const page = action === 'workspaces' ? 0 : Number(action.slice('workspaces:'.length));
       // Assistant-center gate: no notification binding, no workspace list.
       if (typeof this.#harness.workspaceSwitchAllowed === 'function'
         && this.#harness.workspaceSwitchAllowed() === false) {
         await this.#send(chatId, t('当前机器人未绑定工作区，暂不能切换。'), { replyTo: messageId });
         return;
       }
-      await this.#showWorkspaces({ chatId, key, replyTo: messageId }, { updateMessageId: messageId });
+      await this.#showWorkspaces({ chatId, key, replyTo: messageId }, { updateMessageId: messageId, page: Math.max(0, page) });
       return;
     }
     // The menu's create-workspace button carries the text command itself, so
@@ -2932,8 +2947,9 @@ export class FeishuHarnessBridge {
       await this.#sendSteer({ key, chatId, messageId, actor }, raw);
       return;
     }
-    if (action === 'presets') {
-      await this.#showPresetCard(key, chatId, { updateMessageId: messageId });
+    if (action === 'presets' || /^presets:\d+$/.test(action)) {
+      const page = action === 'presets' ? 0 : Number(action.slice('presets:'.length));
+      await this.#showPresetCard(key, chatId, { updateMessageId: messageId, page: Math.max(0, page) });
       return;
     }
     if (action === 'models' || /^models:\d+$/.test(action)) {
@@ -3223,7 +3239,7 @@ export class FeishuHarnessBridge {
     }
   }
 
-  async #showWorkspaces({ chatId, key, replyTo = null }, { updateMessageId = null, includeConversationDirectories = false } = {}) {
+  async #showWorkspaces({ chatId, key, replyTo = null }, { updateMessageId = null, includeConversationDirectories = false, page = 0 } = {}) {
     try {
       const { current, paths, titles } = await workspacePathSnapshot(
         this.#harness,
@@ -3232,8 +3248,8 @@ export class FeishuHarnessBridge {
       this.#rememberMenu(key, { kind: 'workspaces', paths });
       await this.#sendCard(
         chatId,
-        workspaceListCard(paths, current, titles),
-        { key, updateMessageId, replyTo },
+        workspaceListCard(paths, current, titles, { page }),
+        { key, updateMessageId, replyTo, workspacePage: page },
       );
     } catch (error) {
       await this.#sendFailure(chatId, error, { logLabel: 'workspace list', replyTo });
@@ -3288,6 +3304,12 @@ export class FeishuHarnessBridge {
         : 0,
       modelPage: Number.isSafeInteger(options.modelPage) && options.modelPage >= 0
         ? options.modelPage
+        : 0,
+      presetPage: Number.isSafeInteger(options.presetPage) && options.presetPage >= 0
+        ? options.presetPage
+        : 0,
+      workspacePage: Number.isSafeInteger(options.workspacePage) && options.workspacePage >= 0
+        ? options.workspacePage
         : 0,
       sessionLimit: Number.isSafeInteger(options.sessionLimit) && options.sessionLimit > 0
         ? options.sessionLimit
@@ -3488,18 +3510,18 @@ export class FeishuHarnessBridge {
         ?? directSessionTitle
         ?? currentSessionId
       : null;
+    // 会话全量传给 menuCard，由卡片内的 FEISHU_SELECT_MAX_OPTIONS 统一裁剪；
+    // 这里只负责把当前绑定会话置顶，保证 initial_index 命中。
     let sessions = listedSessions
       .map((session) => ({
         id: session.sessionId,
         title: session.title ?? session.name ?? session.sessionId,
-      }))
-      .slice(0, 20);
+      }));
     // 确保当前绑定会话始终出现在下拉最前（它可能不在最近列表里），
     // 否则 initial_index 找不到默认展示项，下拉会显示占位文本。
     if (currentSessionId) {
       sessions = sessions.filter((s) => s.id !== currentSessionId);
       sessions.unshift({ id: currentSessionId, title: currentSessionTitle ?? currentSessionId });
-      sessions = sessions.slice(0, 20);
     }
     const archiveVisible = this.#state?.includesArchivedSessions?.() ?? false;
     this.#rememberMenu(key, { kind: 'menu', chatId });
@@ -3556,14 +3578,16 @@ export class FeishuHarnessBridge {
 
   /**
    * Fetch the preset catalog and show the preset selection card.
+   * `page` is the preset-card page (0-based), kept across callbacks so the
+   * ◀/▶ pagination on the card stays where the operator left it.
    */
-  async #showPresetCard(key, chatId, { updateMessageId = null } = {}) {
+  async #showPresetCard(key, chatId, { updateMessageId = null, page = 0 } = {}) {
     try {
       const settings = await this.#harness.agentPresetSettings({ signal: this.#cardDataSignal() });
       const catalog = settings.agentPresetCatalog;
       // Inject the current preset id so the card can render the selection
       catalog._currentId = settings.agentPreset;
-      await this.#sendCard(chatId, presetCard(catalog), { key, updateMessageId });
+      await this.#sendCard(chatId, presetCard(catalog, { page }), { key, updateMessageId, presetPage: page });
     } catch (error) {
       await this.#sendFailure(chatId, error, { logLabel: 'preset card', replyTo: updateMessageId });
     }

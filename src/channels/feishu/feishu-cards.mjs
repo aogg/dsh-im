@@ -22,6 +22,27 @@ export const MENU_PAGE_SIZE = 10;
 export const MODEL_PAGE_SIZE = 20;
 const MODEL_CARD_TEXT_LIMIT = 200;
 
+/**
+ * 飞书 select_static / multi_select_static 单个下拉的选项数量上限。
+ * 官方文档页为 JS 渲染，抓不到精确数字；仓库惯例以线上实测校准（参照
+ * 卡片 Markdown 表格数上限=5 的注释写法）：30 为已验证安全值 —— 5.8.0 起
+ * 预设/模型下拉 `slice(0, 30)` 已在线上跑通。后续真机遇到 >30 选项触发
+ * 230099 时再校准此常量，不要在此静默放行更大的值。
+ */
+export const FEISHU_SELECT_MAX_OPTIONS = 30;
+
+/**
+ * 助手中心菜单下拉的「更多」哨兵值：源数据超出 FEISHU_SELECT_MAX_OPTIONS
+ * 时，下拉末尾追加一个「▼ 更多…」项，回调侧把它映射为已有的列表卡动作
+ * （sessions / workspaces / presets / models），不新增卡片动作语义。
+ */
+export const MENU_MORE_SENTINELS = {
+  sessions: '__more_sessions__',
+  workspaces: '__more_workspaces__',
+  presets: '__more_presets__',
+  models: '__more_models__',
+};
+
 /** 预设下拉中「跟随默认」(null) 的哨兵值，供 initial_index 命中与回调识别。 */
 export const PRESET_FOLLOW_DEFAULT_SENTINEL = '__preset_follow_default__';
 export const REASONING_DEFAULT_SENTINEL = '__reasoning_default__';
@@ -92,6 +113,29 @@ function initialIndex(options, currentValue) {
   return idx >= 0 ? idx + 1 : 0;
 }
 
+/**
+ * 把一批候选裁剪进飞书 select 的选项上限内。`reservedBefore` 是选项里固定
+ * 占位的非数据项数量（如预设下拉的「跟随默认」）。仍有数据被隐藏时，给
+ * 「更多」哨兵预留最后一个槽位，并返回被隐藏的数量供哨兵文案展示。
+ */
+function selectWindow(items, reservedBefore = 0) {
+  const capacity = Math.max(1, FEISHU_SELECT_MAX_OPTIONS - reservedBefore);
+  const hasMore = items.length > capacity;
+  const windowSize = hasMore ? capacity - 1 : capacity;
+  return {
+    options: items.slice(0, windowSize),
+    hidden: hasMore ? items.length - windowSize : 0,
+  };
+}
+
+/** 「更多」哨兵选项：点击后由 bridge 转成对应列表卡动作，value 见 MENU_MORE_SENTINELS。 */
+function moreOption(sentinel, hidden) {
+  return {
+    text: { tag: 'plain_text', content: t('▼ 更多…（共 {count} 项）', { count: hidden }) },
+    value: sentinel,
+  };
+}
+
 function cleanTitle(value) {
   return String(value ?? '').replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').replace(/\s+/gu, ' ').trim();
 }
@@ -155,8 +199,14 @@ export function menuCard(ctx) {
   const currentSessionId = currentSession?.id ?? null;
   const currentSessionTitle = currentSession?.title ?? ctx?.currentSessionTitle ?? null;
 
-  const sessionOptions = (Array.isArray(sessions) ? sessions : []).slice(0, 20);
-  const hasSessions = sessionOptions.length > 0;
+  // 防御性置顶：生产路径 #sendMenuCard 已把当前会话置顶；这里再兜底一次，
+  // 避免调用方未置顶时当前会话被窗口裁掉、initial_index 落空显示占位文本。
+  const rawSessions = Array.isArray(sessions) ? sessions : [];
+  const currentPinned = currentSessionId != null && rawSessions[0]?.id === currentSessionId;
+  const allSessions = !currentPinned && currentSessionId != null && rawSessions.some((s) => s.id === currentSessionId)
+    ? [rawSessions.find((s) => s.id === currentSessionId), ...rawSessions.filter((s) => s.id !== currentSessionId)]
+    : rawSessions;
+  const hasSessions = allSessions.length > 0;
   // 未绑定工作区的机器人不出现工作区下拉，也不出现工作区列表兜底按钮。
   const hasWorkspaces = workspaceSwitchAllowed !== false
     && Array.isArray(workspaces) && workspaces.length > 0;
@@ -183,10 +233,15 @@ export function menuCard(ctx) {
   // 第 1 行：会话 + 工作区
   let sessionDropdown = null;
   if (hasSessions) {
-    const sessionPickOptions = sessionOptions.map((s) => ({
+    const { options: windowSessions, hidden: hiddenSessions } = selectWindow(allSessions);
+    const sessionPickOptions = windowSessions.map((s) => ({
       text: { tag: 'plain_text', content: `${s.id === currentSessionId ? '✓ ' : ''}${safeTitle(s.title)}` },
       value: s.id,
     }));
+    // 当前会话已置顶，这里只补「更多」哨兵：点击打开完整会话列表卡。
+    if (hiddenSessions > 0) {
+      sessionPickOptions.push(moreOption(MENU_MORE_SENTINELS.sessions, hiddenSessions));
+    }
     sessionDropdown = {
       tag: 'select_static',
       name: 'session_pick',
@@ -202,11 +257,22 @@ export function menuCard(ctx) {
 
   let workspaceDropdown = null;
   if (hasWorkspaces) {
-    const labels = workspaceLabels(workspaces, workspaceTitles);
-    const wsOptions = workspaces.slice(0, 20).map((path, index) => ({
+    // 与会话下拉同理：当前工作区若不在窗口内，initial_index 命中不了，
+    // 下拉只会显示占位文本。把当前工作区置顶，其余保持 snapshot 顺序。
+    const pinnedWorkspaces = currentWorkspace
+      && workspaces.includes(currentWorkspace)
+      && workspaces[0] !== currentWorkspace
+      ? [currentWorkspace, ...workspaces.filter((path) => path !== currentWorkspace)]
+      : workspaces;
+    const labels = workspaceLabels(pinnedWorkspaces, workspaceTitles);
+    const { options: windowWorkspaces, hidden: hiddenWorkspaces } = selectWindow(pinnedWorkspaces);
+    const wsOptions = windowWorkspaces.map((path, index) => ({
       text: { tag: 'plain_text', content: `${path === currentWorkspace ? '✓ ' : ''}${labels[index].numbered ? `${index + 1}. ` : ''}${labels[index].label}` },
       value: path,
     }));
+    if (hiddenWorkspaces > 0) {
+      wsOptions.push(moreOption(MENU_MORE_SENTINELS.workspaces, hiddenWorkspaces));
+    }
     workspaceDropdown = {
       tag: 'select_static',
       name: 'workspace_pick',
@@ -223,7 +289,9 @@ export function menuCard(ctx) {
   const presetFollowDefault = curPresetId === null;
   let presetDropdown = null;
   if (presetItems.length >= 1) {
-    const setPresetOptions = presetItems.slice(0, 30).map((item) => ({
+    // 「跟随默认」固定占 1 个选项位，给 selectWindow 预留出来。
+    const { options: windowPresets, hidden: hiddenPresets } = selectWindow(presetItems, 1);
+    const setPresetOptions = windowPresets.map((item) => ({
       text: { tag: 'plain_text', content: `${item.id === curPresetId ? '✓ ' : ''}${item.label}` },
       value: item.id,
     }));
@@ -232,6 +300,9 @@ export function menuCard(ctx) {
       text: { tag: 'plain_text', content: `${presetFollowDefault ? '✓ ' : ''}${t('跟随默认')}` },
       value: PRESET_FOLLOW_DEFAULT_SENTINEL,
     });
+    if (hiddenPresets > 0) {
+      setPresetOptions.push(moreOption(MENU_MORE_SENTINELS.presets, hiddenPresets));
+    }
     presetDropdown = {
       tag: 'select_static',
       name: 'preset_pick',
@@ -258,12 +329,17 @@ export function menuCard(ctx) {
   let modelDropdown = null;
   let reasoningDropdown = null;
   if (flat.length > 1) {
-    // Keep the compact menu within Feishu select limits; the dedicated model
-    // card exposes the complete catalog.
-    const setModelOptions = flat.slice(0, 30).map((opt) => ({
+    // Keep the compact menu within Feishu select limits; hidden models stay
+    // reachable via the trailing "more" sentinel that opens the dedicated
+    // model card with the complete catalog.
+    const { options: windowModels, hidden: hiddenModels } = selectWindow(flat);
+    const setModelOptions = windowModels.map((opt) => ({
       text: { tag: 'plain_text', content: `${opt.id === curModelId ? '✓ ' : ''}${opt.name}` },
       value: opt.id,
     }));
+    if (hiddenModels > 0) {
+      setModelOptions.push(moreOption(MENU_MORE_SENTINELS.models, hiddenModels));
+    }
     modelDropdown = {
       tag: 'select_static',
       name: 'model_pick',
@@ -413,9 +489,11 @@ export function menuCard(ctx) {
 
 /**
  * Preset selection card with a dropdown of available presets.
- * The catalog comes from `harness.agentPresetSettings()`.
+ * The catalog comes from `harness.agentPresetSettings()`. Presets paginate by
+ * MODEL_PAGE_SIZE per page (like the model card) so a large catalog cannot
+ * blow past the Feishu select option limit (230099) on this card either.
  */
-export function presetCard(catalog) {
+export function presetCard(catalog, { page = 0 } = {}) {
   const { items, defaultId } = catalog;
   const current = catalog._currentId; // injected by the caller
   const currentItem = items.find((i) => i.id === current);
@@ -427,6 +505,13 @@ export function presetCard(catalog) {
       ? `${currentItem.label}（${currentItem.id}）`
       : t('{id}（已不可用）', { id: current });
 
+  const pages = Math.max(1, Math.ceil(items.length / MODEL_PAGE_SIZE));
+  const selectedPage = Number.isSafeInteger(page) && page >= 0 ? Math.min(page, pages - 1) : 0;
+  const pageStart = selectedPage * MODEL_PAGE_SIZE;
+  const visibleItems = items.slice(pageStart, pageStart + MODEL_PAGE_SIZE);
+  // 当前选中项不在本页时补一行提示，翻页后当前预设依旧可见。
+  const currentOffPage = current !== null && !visibleItems.some((item) => item.id === current);
+
   const elements = [
     { tag: 'div', text: markdown(t('**当前**：{value}', { value: currentText })) },
     { tag: 'div', text: markdown(t('**Host 默认**：{value}', {
@@ -436,7 +521,17 @@ export function presetCard(catalog) {
   ];
 
   if (items.length >= 1) {
-    const presetCardOptions = items.map((item) => ({
+    if (pages > 1) {
+      elements.push({ tag: 'div', text: markdown(t('第 {page}/{pages} 页 · 共 {total} 个预设', {
+        page: selectedPage + 1, pages, total: items.length,
+      })) });
+    }
+    if (currentOffPage) {
+      elements.push({ tag: 'div', text: markdown(t('当前预设：{preset}', {
+        preset: currentItem ? `${currentItem.label}（${currentItem.id}）` : current,
+      })) });
+    }
+    const presetCardOptions = visibleItems.map((item) => ({
       text: { tag: 'plain_text', content: `${item.label}（${item.id}）${item.id === current ? ' ✓' : ''}` },
       value: item.id,
     }));
@@ -452,6 +547,14 @@ export function presetCard(catalog) {
       { tag: 'hr' },
       buttonPair(t('🔄 跟随默认'), 'preset_default', t('🔙 返回菜单'), 'back_to_menu'),
     );
+    if (pages > 1) {
+      elements.push(buttonPair(
+        selectedPage > 0 ? t('◀ 上一页') : t('第一页'),
+        selectedPage > 0 ? `presets:${selectedPage - 1}` : 'presets:0',
+        selectedPage + 1 < pages ? t('下一页 ▶') : t('最后一页'),
+        selectedPage + 1 < pages ? `presets:${selectedPage + 1}` : `presets:${pages - 1}`,
+      ));
+    }
   } else {
     elements.push(
       { tag: 'div', text: markdown(t('当前没有可选择的预设。')) },
@@ -818,9 +921,21 @@ export function sessionListCard(workspace, sessions, page, total, watchedSession
 
 // ── Workspace list card (preserved, with back button) ─────────────────────
 
-/** The workspace list card (switch-workspace buttons + reply fallback). */
-export function workspaceListCard(paths, current, titles = {}) {
+/**
+ * The workspace list card (switch-workspace buttons + reply fallback).
+ * Buttons paginate by MENU_PAGE_SIZE per page; numbering stays global
+ * (page 2 starts at "11."), so the number-reply fallback and the
+ * `/workspace 序号` text command keep resolving against the full list.
+ */
+export function workspaceListCard(paths, current, titles = {}, { page = 0 } = {}) {
   const labels = workspaceLabels(paths, titles);
+  const pages = Math.max(1, Math.ceil(paths.length / MENU_PAGE_SIZE));
+  const selectedPage = Number.isSafeInteger(page) && page >= 0 ? Math.min(page, pages - 1) : 0;
+  const pageStart = selectedPage * MENU_PAGE_SIZE;
+  const visiblePaths = paths.slice(pageStart, pageStart + MENU_PAGE_SIZE);
+  const currentLabel = current != null
+    ? (labels[paths.indexOf(current)]?.label ?? current)
+    : null;
   const elements = paths.length === 0
     ? [
         { tag: 'div', text: markdown(t('当前 Host 上没有已登记的工作区。')) },
@@ -828,10 +943,30 @@ export function workspaceListCard(paths, current, titles = {}) {
       ]
     : [
         { tag: 'div', text: markdown(t('回复数字切换工作区，或点击按钮：')) },
-        ...paths.map((path, index) => button(
-          `${index + 1}. ${labels[index].label}${path === current ? t('（当前）') : ''}`,
-          `workspace:${path}`,
-        )),
+        ...(pages > 1
+          ? [{ tag: 'div', text: markdown(t('第 {page}/{pages} 页 · 共 {total} 个工作区', {
+              page: selectedPage + 1, pages, total: paths.length,
+            })) }]
+          : []),
+        // 当前工作区不在本页时补一行提示，翻页后当前项依旧可见。
+        ...(current != null && !visiblePaths.includes(current)
+          ? [{ tag: 'div', text: markdown(t('当前工作区：{workspace}', { workspace: currentLabel })) }]
+          : []),
+        ...visiblePaths.map((path, offset) => {
+          const index = pageStart + offset;
+          return button(
+            `${index + 1}. ${labels[index].label}${path === current ? t('（当前）') : ''}`,
+            `workspace:${path}`,
+          );
+        }),
+        ...(pages > 1
+          ? [buttonPair(
+              selectedPage > 0 ? t('◀ 上一页') : t('第一页'),
+              selectedPage > 0 ? `workspaces:${selectedPage - 1}` : 'workspaces:0',
+              selectedPage + 1 < pages ? t('下一页 ▶') : t('最后一页'),
+              selectedPage + 1 < pages ? `workspaces:${selectedPage + 1}` : `workspaces:${pages - 1}`,
+            )]
+          : []),
         { tag: 'hr' },
         backButton(),
       ];
@@ -845,7 +980,7 @@ function watchAddSelect(entries, availableSessions) {
   const watched = new Set(entries.map((e) => e.sessionId));
   const options = (Array.isArray(availableSessions) ? availableSessions : [])
     .filter((s) => s?.sessionId && !watched.has(s.sessionId))
-    .slice(0, 30)
+    .slice(0, FEISHU_SELECT_MAX_OPTIONS)
     .map((s) => ({
       text: { tag: 'plain_text', content: safeTitle(s.title ?? s.sessionId) },
       value: s.sessionId,
@@ -862,7 +997,7 @@ function watchAddSelect(entries, availableSessions) {
 
 /** Dropdown (multi-select) of currently watched sessions, to remove in bulk. */
 function watchRemoveSelect(entries) {
-  const options = entries.slice(0, 30).map((entry) => ({
+  const options = entries.slice(0, FEISHU_SELECT_MAX_OPTIONS).map((entry) => ({
     text: { tag: 'plain_text', content: safeTitle(entry.title) },
     value: entry.sessionId,
   }));
