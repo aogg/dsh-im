@@ -31,9 +31,11 @@ function channelOfLegacyId(sessionId) {
 /**
  * A bot Session is one the IM Host created: its accepted title carries the
  * channel prefix dsh-im writes (session-title-prefix), and Sessions created
- * before titles existed still carry the channel in their legacy id.
+ * before titles existed still carry the channel in their legacy id. `askingIds`
+ * marks the Sessions whose agent is suspended on an unanswered
+ * `ask_user_question`; entries for those carry `asking: true`.
  */
-export function botSessionOf(summary) {
+export function botSessionOf(summary, askingIds = []) {
   const sessionId = summary?.sessionId ?? summary?.id;
   if (typeof sessionId !== 'string' || !sessionId) return null;
   const rawTitle = summary?.projections?.values?.title;
@@ -48,11 +50,18 @@ export function botSessionOf(summary) {
     title,
     updatedAt: Number.isFinite(summary?.updatedAt) ? summary.updatedAt : null,
     running: summary?.running === true,
+    asking: typeof askingIds?.has === 'function'
+      ? askingIds.has(sessionId)
+      : Array.isArray(askingIds) && askingIds.includes(sessionId),
   };
 }
 
 function newestFirst(left, right) {
   return (right.updatedAt ?? 0) - (left.updatedAt ?? 0);
+}
+
+function askingIdSet(askingIds) {
+  return askingIds instanceof Set ? askingIds : new Set(Array.isArray(askingIds) ? askingIds : []);
 }
 
 /**
@@ -61,11 +70,12 @@ function newestFirst(left, right) {
  * Session is left out instead of rendering an empty block. Sessions whose
  * directory was never registered keep their own last block.
  */
-export function groupBotSessions(baseline, summaries) {
+export function groupBotSessions(baseline, summaries, askingIds = []) {
+  const asking = askingIdSet(askingIds);
   const archived = new Set(Array.isArray(baseline?.archivedSessionIds) ? baseline.archivedSessionIds : []);
   const bySession = new Map();
   for (const summary of Array.isArray(summaries) ? summaries : []) {
-    const entry = botSessionOf(summary);
+    const entry = botSessionOf(summary, asking);
     if (entry) bySession.set(entry.sessionId, entry);
   }
   const claimed = new Set();
@@ -110,7 +120,10 @@ export function createBotSessionsHandler(ctx, { api } = {}) {
         rpc.workspace.list({ rpcId: 'dsh-im-bot-sessions-workspaces', payload: {} }, signal).then(unwrap),
         rpc.sessions.list({ rpcId: 'dsh-im-bot-sessions', payload: {} }, signal).then(unwrap),
       ]);
-      const groups = groupBotSessions(baseline, sessionList?.items);
+      // Test doubles may not carry the asking projection; a missing method is an
+      // empty set, never a crash.
+      const askingIds = typeof rpc.askingSessionIds === 'function' ? rpc.askingSessionIds() : [];
+      const groups = groupBotSessions(baseline, sessionList?.items, askingIds);
       return {
         ok: true,
         value: {

@@ -729,6 +729,13 @@ const CSS = String.raw`
 .dim-botSessionTime { padding-left: 8px; border-left: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
 .dim-botSessionRunning { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; color: var(--dsw-alias-state-success-primary, #20a162); background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 12%, transparent); font-size: 11px; line-height: 17px; font-weight: 560; white-space: nowrap; }
 .dim-botSessionRunning::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.dim-botSessionAsking { color: var(--dsw-alias-state-warn-primary, #d97706); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 12%, transparent); }
+.dim-botSessionWorkspace { min-width: 0; overflow: hidden; padding-left: 8px; border-left: 1px solid var(--dsw-alias-border-l1, #eef0f3); text-overflow: ellipsis; white-space: nowrap; }
+.dim-botSessionRunningEmpty { margin: 4px 16px 14px 29px; padding: 2px 0 2px 14px; border-left: 2px solid var(--dsw-alias-border-l2, #e5e6eb); color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 12px; line-height: 18px; }
+.dim-botSessionGroupRunning.dim-botSessionGroup { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 30%, var(--dsw-alias-border-l2, #e5e6eb)); }
+.dim-botSessionGroupRunning .dim-botSessionGroupHead { background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 5%, var(--dsw-alias-bg-layer-2, #f7f8fa)); box-shadow: inset 3px 0 0 var(--dsw-alias-state-success-primary, #20a162); }
+.dim-botSessionGroupRunning .dim-botSessionGroupIcon { color: var(--dsw-alias-state-success-primary, #20a162); background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 11%, transparent); }
+.dim-botSessionGroupRunning .dim-botSessionGroupCount { color: var(--dsw-alias-state-success-primary, #20a162); background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 12%, transparent); }
 .dim-groupHistoryControl { width: 104px; }
 .dim-groupHistoryInput { box-sizing: border-box; width: 100%; appearance: textfield; }
 .dim-groupHistoryInput::-webkit-inner-spin-button, .dim-groupHistoryInput::-webkit-outer-spin-button { margin: 0; appearance: none; }

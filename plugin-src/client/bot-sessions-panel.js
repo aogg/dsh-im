@@ -19,6 +19,9 @@ import { h, imLocale, localizeTemplate, localizeText } from './i18n.js';
 export const BOT_SESSIONS_RPC_CHANNEL = '/dsh-im-bot-sessions';
 export const BOT_SESSIONS_ENDPOINTS = Object.freeze({ list: 'session.list' });
 
+/** How often the mounted panel silently re-reads the session list. */
+export const RUNNING_REFRESH_MS = 5000;
+
 const CHANNEL_META = Object.freeze({
   weixin: [WeixinLogoGlyph, '#07c160', '微信'],
   feishu: [FeishuLogoGlyph, '#3370ff', '飞书'],
@@ -55,6 +58,25 @@ function groupKey(group, index) {
   return group?.workspaceId ?? group?.path ?? `ungrouped:${index}`;
 }
 
+/**
+ * The sessions that are running right now, across every Workspace block, each
+ * carrying the Workspace name it lives in (`workspaceTitle` / `workspacePath`)
+ * so the running block can show it next to the channel. Newest activity first;
+ * a missing `updatedAt` counts as the oldest.
+ */
+export function collectRunningSessions(groups) {
+  const running = [];
+  for (const group of Array.isArray(groups) ? groups : []) {
+    const workspaceTitle = typeof group?.title === 'string' ? group.title : null;
+    const workspacePath = typeof group?.path === 'string' ? group.path : null;
+    for (const session of Array.isArray(group?.sessions) ? group.sessions : []) {
+      if (session?.running !== true) continue;
+      running.push({ ...session, workspaceTitle, workspacePath });
+    }
+  }
+  return running.sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
+}
+
 function SessionLogo({ channel }) {
   const [Glyph, color] = CHANNEL_META[channel] ?? [];
   if (!Glyph) return null;
@@ -72,6 +94,9 @@ function channelLabel(channel) {
 
 function SessionRow({ session, openSession }) {
   const time = formatTime(session.updatedAt);
+  // Only the running block passes a Workspace name in; grouped rows show it in
+  // their block header instead, so their meta stays channel + time.
+  const workspace = session.workspaceTitle || session.workspacePath;
   // Archived Sessions never reach this panel — the Host filters them like the
   // DSH sidebar does — so a row is inert only when the client cannot reach the
   // workspace service or the summary carries no id. Inert rows keep the
@@ -93,9 +118,16 @@ function SessionRow({ session, openSession }) {
         session.title || localizeText('未命名会话')),
       h('span', { className: 'dim-botSessionMeta' },
         channelLabel(session.channel),
+        workspace
+          ? h('span', { className: 'dim-botSessionWorkspace', title: workspace }, workspace)
+          : null,
         time ? h('span', { className: 'dim-botSessionTime' }, time) : null)),
     session.running
-      ? h('span', { className: 'dim-botSessionRunning' }, localizeText('运行中'))
+      ? h('span', {
+          className: session.asking
+            ? 'dim-botSessionRunning dim-botSessionAsking'
+            : 'dim-botSessionRunning',
+        }, localizeText(session.asking ? '提问中' : '运行中'))
       : null);
 }
 
@@ -131,6 +163,42 @@ function GroupBlock({ group, openSession }) {
       }))));
 }
 
+/**
+ * The block above every Workspace group listing the sessions that are running
+ * right now — including the ones suspended on an unanswered question, which
+ * carry the orange `提问中` badge. Same skeleton as a Workspace block, but the
+ * count is the whole list and an empty list still renders, with a quiet line
+ * instead of rows.
+ */
+function RunningBlock({ sessions, openSession }) {
+  return h('section', {
+    className: 'dim-botSessionGroup dim-botSessionGroupRunning',
+    'aria-label': '运行中',
+  },
+    h('header', { className: 'dim-botSessionGroupHead' },
+      h('span', { className: 'dim-botSessionGroupIcon', 'aria-hidden': 'true' },
+        h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none' },
+          h('path', {
+            d: 'M1.75 8h2.9l1.6-4.1 2.6 8.2 1.6-4.1h3.8',
+            stroke: 'currentColor',
+            'stroke-width': 1.2,
+            'stroke-linecap': 'round',
+            'stroke-linejoin': 'round',
+          }))),
+      h('div', { className: 'dim-botSessionGroupCopy' },
+        h('strong', null, '运行中')),
+      h('span', { className: 'dim-botSessionGroupCount' },
+        localizeTemplate('{count} 个会话', { count: sessions.length }))),
+    sessions.length === 0
+      ? h('div', { className: 'dim-botSessionRunningEmpty' }, '暂无运行中的会话')
+      : h('ul', { className: 'dim-botSessionList' },
+          sessions.map((session) => h(SessionRow, {
+            key: session.sessionId,
+            session,
+            openSession,
+          }))));
+}
+
 export function BotSessionsPanel({ rpcCall, openSession }) {
   const [phase, setPhase] = React.useState('loading');
   const [groups, setGroups] = React.useState([]);
@@ -157,6 +225,24 @@ export function BotSessionsPanel({ rpcCall, openSession }) {
     }
   }, [rpcCall]);
 
+  // The background poll must stay invisible: it never rewinds the phase to
+  // `loading` and a failure keeps the previous groups on screen. The catch is
+  // deliberate — an unhandled rejection every tick would be worse than a quiet
+  // retry, and the failure is still logged for anyone watching the console.
+  const poll = React.useCallback(async ({ signal } = {}) => {
+    try {
+      if (typeof rpcCall !== 'function') return;
+      const result = await rpcCall(BOT_SESSIONS_ENDPOINTS.list, {}, signal);
+      if (signal?.aborted || !mounted.current) return;
+      if (result?.ok === false) return;
+      const value = result?.ok === true ? result.value : result;
+      setGroups(Array.isArray(value?.groups) ? value.groups : []);
+    } catch (caught) {
+      if (signal?.aborted || caught?.name === 'AbortError' || !mounted.current) return;
+      console.warn('[dsh-im] bot session list poll failed:', caught?.message ?? caught);
+    }
+  }, [rpcCall]);
+
   React.useEffect(() => {
     mounted.current = true;
     const controller = new AbortController();
@@ -167,9 +253,27 @@ export function BotSessionsPanel({ rpcCall, openSession }) {
     };
   }, [load]);
 
+  React.useEffect(() => {
+    if (phase !== 'ready') return undefined;
+    const controller = new AbortController();
+    const timerHost = globalThis.window ?? globalThis;
+    const timer = timerHost.setInterval(() => {
+      // A hidden tab needs no fresh data; the next visible tick catches up.
+      if (typeof globalThis.document !== 'undefined'
+        && globalThis.document.visibilityState !== 'visible') return;
+      void poll({ signal: controller.signal });
+    }, RUNNING_REFRESH_MS);
+    return () => {
+      controller.abort();
+      timerHost.clearInterval(timer);
+    };
+  }, [phase, poll]);
+
+  const runningSessions = React.useMemo(() => collectRunningSessions(groups), [groups]);
+
   return h('section', { className: 'dim-botSessionsPage', 'aria-label': '会话列表' },
     h('div', { className: 'dim-botSessionsHeading' },
-      h('p', null, '机器人创建的会话按工作区分组，最近活动的排在前面。'),
+      h('p', null, '机器人创建的会话按工作区分组，最近活动的排在前面。上方的「运行中」区块单独列出正在进行的会话，等你回答的会话标注为「提问中」。'),
       h('button', {
         type: 'button',
         className: 'dim-deliveryButton',
@@ -186,14 +290,16 @@ export function BotSessionsPanel({ rpcCall, openSession }) {
           }, '重新读取'))
       : phase === 'loading'
         ? h('div', { className: 'dim-botSessionsState', 'aria-busy': 'true' }, '正在读取会话…')
-        : groups.length === 0
-          ? h('div', { className: 'dim-botSessionsState dim-botSessionsEmpty' },
-              h('strong', null, '还没有机器人创建的会话'),
-              h('p', null, '在 IM 里给机器人发一条消息，会话就会出现在这里。'))
-          : h('div', { className: 'dim-botSessionGroups' },
-              groups.map((group, index) => h(GroupBlock, {
-                key: groupKey(group, index),
-                group,
-                openSession,
-              }))));
+        : h(React.Fragment, null,
+            h(RunningBlock, { sessions: runningSessions, openSession }),
+            groups.length === 0
+              ? h('div', { className: 'dim-botSessionsState dim-botSessionsEmpty' },
+                  h('strong', null, '还没有机器人创建的会话'),
+                  h('p', null, '在 IM 里给机器人发一条消息，会话就会出现在这里。'))
+              : h('div', { className: 'dim-botSessionGroups' },
+                  groups.map((group, index) => h(GroupBlock, {
+                    key: groupKey(group, index),
+                    group,
+                    openSession,
+                  })))));
 }

@@ -921,6 +921,16 @@ class ModernHarnessApi {
     });
   }
 
+  /**
+   * Session ids with at least one IM question still pending (the agent called
+   * `ask_user_question` and the answer has not settled yet). A read-only
+   * projection of `#pendingQuestions` for status surfaces: cheap, side-effect
+   * free, and safe to call from any response handler.
+   */
+  askingSessionIds() {
+    return [...new Set([...this.#pendingQuestions.values()].map((pending) => pending.sessionId))];
+  }
+
   #respond(message) {
     const approval = this.#pendingApprovals.get(message?.rpcId);
     if (approval) {
