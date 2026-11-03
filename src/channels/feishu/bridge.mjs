@@ -8,8 +8,10 @@ import QRCode from 'qrcode';
 import { waitForFeishuOperation } from './feishu-channel.mjs';
 import { parseNewCommand, startNewConversation } from '../shared/new-command.mjs';
 import {
+  botNamesFor,
   conversationKey,
   conversationScope,
+  conversationScopeOfKey,
   extractInboundMessage,
   extractText,
   isAllowedSender,
@@ -190,7 +192,7 @@ const REPAIR_URL_HOSTS = new Set([
 
 const ARCHIVED_COMMAND = /^\/archived(?:\s+(on|off))?$/i;
 /** Matches fast card commands that should not be queued behind a running task. */
-const CARD_COMMAND = /^\/(?:m(?:enu)?|new|help|status|compact|clear|(?:sessionlist|sessions)(?:\s|$)|workspacelist|workspaces|wsl|watchlist|archived(?:\s+(on|off))?)$/i;
+const CARD_COMMAND = /^\/(?:m(?:enu)?|new(?:\s+[\s\S]+)?|help|status|compact|clear|(?:sessionlist|sessions)(?:\s|$)|workspacelist|workspaces|wsl|watchlist|archived(?:\s+(on|off))?)$/i;
 
 // ── Step push (分步直推) limits ──────────────────────────────────────────────
 /** Feishu allows 5 msg/s per chat; step push stays well below that. */
@@ -1038,6 +1040,27 @@ export class FeishuHarnessBridge {
   }
 
   /**
+   * Also reset the chat's own conversation when `/new` arrives on a main-feed
+   * mention.
+   *
+   * Such a message is keyed to a managed topic rooted at itself (see
+   * #resolveKey), a conversation that cannot own a Session yet, so clearing
+   * only that key would leave the chat-level conversation untouched. The next
+   * message may land in either one — the topic the bot opens, or the chat
+   * itself when a message does not start a new topic — and `/new` means "my
+   * next message starts a new Session" in both. Per-topic Sessions are never
+   * touched, so 群话题回复 keeps one Session per topic.
+   */
+  async #clearChatScopeForNewCommand(event, key) {
+    if (nonEmptyString(event?.message?.thread_id)) return;
+    const messageId = nonEmptyString(event?.message?.message_id);
+    if (!messageId || managedTopicRoot(key) !== messageId) return;
+    const scopeKey = conversationScopeOfKey(key);
+    if (!scopeKey || scopeKey === key) return;
+    await this.#state.clearSession(scopeKey);
+  }
+
+  /**
    * Record whether replies anchored on `messageId` should stay in a topic.
    * `asRoot` marks a main-feed question this bot will auto-open as a topic.
    * The flag is keyed on the conversation shape alone: once a conversation is
@@ -1218,7 +1241,12 @@ export class FeishuHarnessBridge {
     }
     this.#rememberTopicReply(messageId, key);
 
-    const commandMessage = extractInboundMessage(event, this.#client);
+    // One extraction for this message's text: a plain-text copy of this bot's
+    // name in front of the body is removed here, so command recognition, the
+    // permission gate and the prompt all see the same text.
+    const commandMessage = extractInboundMessage(event, this.#client, {
+      botNames: botNamesFor(event, this.#botOpenId),
+    });
     const commandText = nonEmptyString(commandMessage.content) ?? '';
     const hasImages = hasInboundImages(commandMessage);
     const hasFiles = hasInboundFiles(commandMessage);
@@ -1757,7 +1785,9 @@ export class FeishuHarnessBridge {
       this.#status.messagesReceived += 1;
     }
 
-    const message = extractInboundMessage(event, this.#client);
+    const message = extractInboundMessage(event, this.#client, {
+      botNames: botNamesFor(event, this.#botOpenId),
+    });
     let text = message.content;
     let voiceTurnReplyTo = null;
     // 语音输入(渠道能力):音频消息先转写成文字并写回 message.content——
@@ -1859,6 +1889,7 @@ export class FeishuHarnessBridge {
         );
         return;
       }
+      await this.#clearChatScopeForNewCommand(event, key);
       await this.#send(event.message.chat_id, await startNewConversation({
         state: this.#state, harness: this.#harness, key, title: newCommand.title,
       }), { replyTo: event.message.message_id });

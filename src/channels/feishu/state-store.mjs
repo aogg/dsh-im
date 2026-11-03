@@ -1,4 +1,5 @@
 import { deferredStateAccess, normalizeDeferredState } from '../shared/deferred-state.mjs';
+import { conversationScopeOfKey } from './message-utils.mjs';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
@@ -11,10 +12,28 @@ const EMPTY_STATE = Object.freeze({
   includeArchivedSessions: false,
   topics: {},
   mirrors: {},
+  pendingSessionTitles: {},
 });
 
 /** One conversation key may watch at most this many sessions. */
 export const MAX_WATCHES_PER_KEY = 20;
+
+/**
+ * Titles staged by `/new <标题>`, one per chat: the next new Session this
+ * conversation creates is renamed to it. Kept at the chat level (see
+ * `conversationScopeOfKey`) so the title follows the reader wherever the next
+ * message lands, and normalized defensively so a hand-edited or older file
+ * cannot inject a non-string.
+ */
+function normalizePendingSessionTitles(value) {
+  const titles = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return titles;
+  for (const [key, title] of Object.entries(value)) {
+    if (typeof key !== 'string' || !key || typeof title !== 'string' || !title) continue;
+    titles[key] = title;
+  }
+  return titles;
+}
 
 /** A persisted watch entry: the watched session plus its delivery target. */
 function validWatchEntry(value) {
@@ -48,6 +67,7 @@ export class StateStore {
           : false,
         topics: parsed.topics && typeof parsed.topics === 'object' ? parsed.topics : {},
         mirrors: parsed.mirrors && typeof parsed.mirrors === 'object' ? parsed.mirrors : {},
+        pendingSessionTitles: normalizePendingSessionTitles(parsed.pendingSessionTitles),
       };
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
@@ -78,6 +98,53 @@ export class StateStore {
 
   sessionFor(key) {
     return this.#state.sessions[key] ?? null;
+  }
+
+  // ── Pending `/new <标题>` titles (persisted: consumed by one creation) ──
+
+  /**
+   * The `/new <标题>` title waiting to name this conversation's next new
+   * Session, or null. Read at the chat level, with the exact key first so a
+   * title staged under a full conversation key still wins.
+   */
+  pendingSessionTitle(key) {
+    const titles = this.#state.pendingSessionTitles;
+    if (!titles) return null;
+    const exact = titles[key];
+    if (typeof exact === 'string' && exact) return exact;
+    const scope = conversationScopeOfKey(key);
+    const scoped = scope ? titles[scope] : null;
+    return typeof scoped === 'string' && scoped ? scoped : null;
+  }
+
+  /**
+   * Stage the title `/new <标题>` promised. Persisted so the promise survives a
+   * restart, and stored at the chat level because the next message may resolve
+   * to a brand-new managed topic, an existing thread or the chat itself. A
+   * later `/new` overwrites it; one committed creation consumes it.
+   */
+  async setPendingSessionTitle(key, title) {
+    const scope = conversationScopeOfKey(key);
+    if (!scope || typeof title !== 'string' || !title) {
+      throw new TypeError('Invalid pending session title');
+    }
+    this.#state.pendingSessionTitles[scope] = title;
+    await this.#persist();
+  }
+
+  /** Consume the staged title once a creation applied it. */
+  async clearPendingSessionTitle(key) {
+    const titles = this.#state.pendingSessionTitles;
+    if (!titles) return;
+    const scope = conversationScopeOfKey(key);
+    let changed = false;
+    for (const candidate of [key, scope]) {
+      if (!candidate || !Object.hasOwn(titles, candidate)) continue;
+      delete titles[candidate];
+      changed = true;
+    }
+    if (!changed) return;
+    await this.#persist();
   }
 
   async setSession(key, sessionId) {

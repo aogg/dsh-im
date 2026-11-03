@@ -1,4 +1,5 @@
 import { addAbortSignal, Readable } from 'node:stream';
+import { stripBotAddressPrefix } from '../shared/bot-address.mjs';
 import { downloadFeishuResourceRanges } from './resource-download.mjs';
 import { imageDownloadLimitMessage } from '../shared/image-prompt.mjs';
 import { ImagePromptError } from '../shared/image-prompt.mjs';
@@ -83,6 +84,23 @@ export function conversationKey(event) {
   return scope;
 }
 
+/**
+ * The chat-level conversation any Feishu conversation key belongs to: the topic
+ * dimensions (a thread the platform opened, a managed topic rooted at a
+ * message) are dropped, leaving `group:<chat_id>` / `p2p:<open_id>`.
+ *
+ * A `/new <标题>` title is a promise about the chat's next new Session, so it is
+ * staged at this level: the next message may land in a fresh managed topic, in
+ * an existing thread or in the chat itself, and only the chat level names all
+ * three.
+ */
+export function conversationScopeOfKey(key) {
+  if (typeof key !== 'string' || !key) return null;
+  const markers = [key.lastIndexOf(':thread:'), key.lastIndexOf(':managed:')]
+    .filter((index) => index > 0);
+  return markers.length ? key.slice(0, Math.min(...markers)) : key;
+}
+
 function parsedMessageContent(event) {
   const value = event?.message?.content;
   if (value && typeof value === 'object') return value;
@@ -95,20 +113,43 @@ function parsedMessageContent(event) {
   }
 }
 
-function withoutMentions(text, event) {
+/**
+ * Strip the platform's mention placeholders and a plain-text copy of the bot's
+ * own name that a client left in front of the body (`@ AI 助手，杂项  /new`).
+ * `botNames` are this bot's display names for the event (see
+ * `botNamesFor(event, botOpenId)`): without them the helper has nothing to
+ * identify and only the placeholders are removed.
+ */
+function withoutMentions(text, event, botNames) {
   let result = typeof text === 'string' ? text : '';
   for (const mention of event?.message?.mentions ?? []) {
     if (typeof mention?.key === 'string' && mention.key) {
       result = result.replaceAll(mention.key, '');
     }
   }
-  return result.trim();
+  return stripBotAddressPrefix(result, botNames).trim();
 }
 
-export function extractText(event) {
+/**
+ * Display names the platform reports for this bot in one event. A mention entry
+ * carries the mentioned account's name, so a mention that resolves to the bot
+ * names it; a plain-text copy of that name in the body is then removable.
+ */
+export function botNamesFor(event, botOpenId) {
+  if (!botOpenId) return [];
+  const names = [];
+  for (const mention of event?.message?.mentions ?? []) {
+    const openId = mention?.id?.open_id ?? mention?.open_id;
+    if (openId !== botOpenId) continue;
+    if (typeof mention?.name === 'string' && mention.name.trim()) names.push(mention.name.trim());
+  }
+  return names;
+}
+
+export function extractText(event, { botNames } = {}) {
   if (event?.message?.message_type !== 'text') return null;
   const parsed = parsedMessageContent(event);
-  return parsed ? withoutMentions(parsed.text, event) : null;
+  return parsed ? withoutMentions(parsed.text, event, botNames) : null;
 }
 
 function nonEmptyString(value) {
@@ -233,12 +274,12 @@ function interactiveCardText(parsed) {
   return [title, content].filter(Boolean).join('\n');
 }
 
-function postContent(event, parsed = parsedMessageContent(event)) {
+function postContent(event, parsed = parsedMessageContent(event), botNames) {
   if (event?.message?.message_type !== 'post') return null;
   if (!parsed) return null;
 
   const lines = [];
-  const title = nonEmptyString(withoutMentions(parsed.title, event));
+  const title = nonEmptyString(withoutMentions(parsed.title, event, botNames));
   if (title) lines.push(title);
   const imageKeys = [];
   for (const paragraph of Array.isArray(parsed.content) ? parsed.content : []) {
@@ -253,7 +294,7 @@ function postContent(event, parsed = parsedMessageContent(event)) {
         if (typeof element?.text === 'string') visibleText += element.text;
       }
     }
-    const line = nonEmptyString(withoutMentions(visibleText, event));
+    const line = nonEmptyString(withoutMentions(visibleText, event, botNames));
     if (line) lines.push(line);
   }
 
@@ -558,10 +599,10 @@ function feishuReplyReference(event, client) {
   };
 }
 
-export function extractInboundMessage(event, client) {
+export function extractInboundMessage(event, client, { botNames } = {}) {
   const messageType = event?.message?.message_type;
   const parsed = parsedMessageContent(event);
-  const post = postContent(event, parsed);
+  const post = postContent(event, parsed, botNames);
   const standaloneImageKey = messageType === 'image'
     ? nonEmptyString(parsed?.image_key)
     : null;
@@ -575,7 +616,7 @@ export function extractInboundMessage(event, client) {
   const cardText = messageType === 'interactive' ? interactiveCardText(parsed) : '';
   return {
     content: messageType === 'text'
-      ? extractText(event) ?? ''
+      ? extractText(event, { botNames }) ?? ''
       : messageType === 'interactive'
         ? cardText
         : post?.text ?? '',
