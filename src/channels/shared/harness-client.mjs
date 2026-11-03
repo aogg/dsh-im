@@ -1574,6 +1574,36 @@ export class HarnessClient {
     return null;
   }
 
+  /**
+   * 方案E 的窗口滑出兜底：宿主 session.history 只有向前翻页游标（beforeSeq），
+   * 没有按序号的正向增量参数，50 条轮询窗口被后续事件挤出时本 turn 的
+   * turn/end 会从窗口里消失。按已知 turn 号向前翻页，收集该 turn 在 afterSeq
+   * 之后到 turn/end 的全部账本事件。只有在能证明收集范围完整（向下覆盖到
+   * afterSeq 之前或账本到底）且确实存在 turn/end 时才返回事件；turn 仍在
+   * 进行、翻页预算耗尽或查不到该 turn 时返回空数组，调用方维持原轮询节奏。
+   */
+  async #turnTailEvents(sessionId, turn, { signal, afterSeq } = {}) {
+    if (typeof sessionId !== 'string' || !sessionId) throw new TypeError('sessionId is required');
+    if (!Number.isSafeInteger(turn)) return [];
+    for await (const { events, hasMore } of this.#durableHistoryPages(sessionId, { signal })) {
+      let end = null;
+      let opened = false;
+      for (const event of events) {
+        if (event.type === 'turn/start' && event.data?.turn === turn) opened = true;
+        else if (event.type === 'turn/end' && event.data?.turn === turn) end = event;
+      }
+      if (end) {
+        const oldest = events[0]?.seq;
+        // 覆盖到 afterSeq 之前（或账本到底）才证明本 turn 的事件没有缺口。
+        if (!hasMore || (Number.isSafeInteger(oldest) && oldest <= afterSeq)) return events;
+        continue;
+      }
+      // 没有 turn/end：turn 仍在进行，窗口外没有可回收的收尾证据。
+      if (opened || !hasMore) return [];
+    }
+    return [];
+  }
+
   async sessionExists(sessionId, options = {}) {
     // Archived Sessions still exist. Returning false here would silently bind
     // the conversation to a new Session; reading their active log can also fail.
@@ -2287,6 +2317,27 @@ export class HarnessClient {
               return t('本轮处理已结束，没有文本回复。');
             }
             throw harnessTurnError(tracker.reason);
+          }
+
+          // 方案E：本 turn 的事件被后续事件挤出 50 条窗口时，turn/end 会从
+          // 窗口里消失，已完成的回复会被误判成静默。窗口里已看不到本 turn
+          // 且账本还有更早事件（hasMore）时，按 beforeSeq 向前翻页把收尾
+          // 事件补回来；补回后 seq 推进会刷新静默计时，由上方同一段完成
+          // 分支正常收尾。
+          if (!tracker.finished && tracker.turn !== null
+            && history.hasMore === true
+            && !(history.events ?? []).some((entry) => (entry?.event ?? entry)?.data?.turn === tracker.turn)) {
+            try {
+              const recovered = await this.#turnTailEvents(sessionId, tracker.turn, {
+                signal, afterSeq: tracker.lastSeq,
+              });
+              if (recovered.length > 0) await consumeProgress(recovered);
+            } catch (error) {
+              if (signal?.aborted) throw signal.reason ?? error;
+              // 兜底翻页失败只影响本次回收，轮询与超时语义照旧。
+              console.warn('[dsh-im] unable to recover slid-out turn events:',
+                this.#logPrefix, error?.message ?? String(error));
+            }
           }
 
           if (tracker.turn === null && !ownership?.stopRequested) {
