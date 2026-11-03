@@ -38,6 +38,11 @@ const MODEL_CATALOG_TTL_MS = 30_000;
 const MAX_ERROR_CLASSIFICATION_BYTES = 64;
 const IM_INPUT_ORIGIN_TTL_MS = 30 * 60 * 1000;
 const MAX_IM_INPUT_ORIGINS = 4096;
+// 方案D：静默窗到期后的活性探测采用 fail-open——宿主明确返回 false 才认定
+// 会话已停；探测异常视为未知，按 5s/15s/30s 退避后按序重试，连续失败达到
+// 上限才按已停处理进入超时流程。任一次探测成功即清零计数并刷新静默计时。
+const HARNESS_PROBE_RETRY_DELAYS_MS = [5_000, 15_000, 30_000];
+const HARNESS_PROBE_FAILURE_LIMIT = 3;
 
 function invalidateModelCatalog(entry) {
   if (!entry) return;
@@ -1987,6 +1992,9 @@ export class HarnessClient {
     });
     let checkedBlockedSeq = baselineSeq;
     let lastProgressAt = Date.now();
+    // 方案D：连续探测失败的次数；探测成功清零，达到 HARNESS_PROBE_FAILURE_LIMIT
+    // 才把会话当已停处理，details 里带出去方便排查。
+    let probeFailures = 0;
     let lastPollSeq = tracker.lastSeq;
     let progressTail = Promise.resolve();
     const consumeProgress = (entries, { fromMux = false } = {}) => {
@@ -2306,15 +2314,29 @@ export class HarnessClient {
           }
 
           let running = false;
+          let probeFailed = false;
           try {
             running = await this.isSessionRunning(sessionId, { signal });
           } catch (error) {
             if (signal?.aborted) throw signal.reason ?? error;
-            // A failed liveness probe is not evidence of progress.
+            // 方案D（fail-open）：探测异常 ≠ 会话已停，只有宿主明确返回
+            // false 才算停；异常视为未知，退避后按序重试。
+            probeFailed = true;
           }
           if (running) {
+            probeFailures = 0;
             lastProgressAt = Date.now();
             continue;
+          }
+          if (probeFailed) {
+            probeFailures += 1;
+            // 连续失败未达上限：退避后再探，避免静默窗到期后每 300ms 疯狂探测。
+            if (probeFailures < HARNESS_PROBE_FAILURE_LIMIT) {
+              await sleep(HARNESS_PROBE_RETRY_DELAYS_MS[Math.min(probeFailures, HARNESS_PROBE_RETRY_DELAYS_MS.length) - 1], signal);
+              continue;
+            }
+          } else {
+            probeFailures = 0;
           }
           // 方案②：抛超时前先按 promptRpcId 终局核对持久账本——任务其实已
           // completed 就把补齐的事件喂回本轮询路径，按正常完成补发结果而不
@@ -2337,7 +2359,10 @@ export class HarnessClient {
           timeoutError.durationMs = Date.now() - lastProgressAt;
           timeoutError.timeoutMs = timeoutMs;
           // Data-only context for deferred delivery; timeout semantics unchanged.
-          timeoutError.details = { sessionId, promptRpcId, baselineSeq, turn: tracker.turn, lastSeq: tracker.lastSeq };
+          timeoutError.details = {
+            sessionId, promptRpcId, baselineSeq, turn: tracker.turn, lastSeq: tracker.lastSeq,
+            consecutiveProbeFailures: probeFailures,
+          };
           throw timeoutError;
         }
       } catch (error) {
