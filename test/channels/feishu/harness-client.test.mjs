@@ -1660,7 +1660,7 @@ test('a production-owned turn that starts and then stalls still times out', asyn
     (error) => error?.code === 'harness-reply-timeout',
     'stale control ownership must not keep a stalled turn alive',
   );
-  assert.equal(historyPolls, 2);
+  assert.equal(historyPolls, 3); // 2 次窗口轮询 + 超时定性前按 promptRpcId 回查持久账本 1 次
   assert.equal(sessionListPolls, 1);
 });
 
@@ -1714,7 +1714,13 @@ test('a silent turn renews only after Harness confirms the Session is running', 
   assert.equal(sessionListPolls, 1);
 });
 
-test('a failed liveness probe does not renew a stalled turn', async () => {
+test('a failed liveness probe does not renew a stalled turn', async (t) => {
+  // 方案D fail-open：探测异常按 5s/15s 退避重试而非立即判停。仅把 ≥1s 的
+  // 退避定时器按 1/250 缩放（5s→20ms、15s→60ms），300ms 轮询节奏保持真实。
+  const realSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...rest) => (
+    realSetTimeout(fn, typeof ms === 'number' && ms >= 1_000 ? Math.ceil(ms / 250) : ms, ...rest)
+  ));
   const client = new HarnessClient({
     baseUrl: 'http://127.0.0.1:3080',
     workspace: '/tmp/dsh-feishu-workspace',
@@ -1760,8 +1766,8 @@ test('a failed liveness probe does not renew a stalled turn', async () => {
       && error?.details?.turn === 1
       && error?.details?.lastSeq === 2,
   );
-  assert.equal(historyPolls, 2);
-  assert.equal(sessionListPolls, 1);
+  assert.equal(historyPolls, 5); // 4 次窗口轮询（含两档退避重试）+ 超时定性前账本回查 1 次
+  assert.equal(sessionListPolls, 3); // 连续异常 3 次达到 HARNESS_PROBE_FAILURE_LIMIT 才判停
 });
 
 test('ask() publishes the guidance a channel captured and never reads the prompt', async () => {
