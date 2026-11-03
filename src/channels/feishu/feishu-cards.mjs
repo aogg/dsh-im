@@ -15,11 +15,17 @@
  */
 
 import { t } from '../shared/i18n.mjs';
+import { SESSION_CHANNEL_LABELS } from '../shared/session-channel-labels.mjs';
 import { workspaceLabels } from '../shared/workspace-labels.mjs';
 import { normalizeFeishuStepCardPanels } from './step-push-mode.mjs';
 
 export const MENU_PAGE_SIZE = 10;
 export const MODEL_PAGE_SIZE = 20;
+/**
+ * 助手中心「运行中会话」区块的行数上限：菜单卡最多 10 行，完整列表卡同样每页
+ * 10 条。实时区块每 5 秒可能整卡重写一次，短区块也避免把菜单卡的元素总量推高。
+ */
+export const RUNNING_SESSION_ROWS = 10;
 const MODEL_CARD_TEXT_LIMIT = 200;
 
 /**
@@ -158,6 +164,103 @@ function backButton() {
   return button(t('🔙 返回菜单'), 'back_to_menu');
 }
 
+// ── Running-session block (cross-bot) ─────────────────────────────────────
+
+/**
+ * 机器人标识：优先机器人别名，取不到时回退到渠道名（「飞书」等）。渠道名经
+ * t() 处理，和菜单其它文案同一语言；未知渠道直接显示原始 id，不编造名称。
+ */
+function runningBotLabel(session) {
+  const name = cleanTitle(session?.botName);
+  if (name) return name;
+  const channel = cleanTitle(session?.channel);
+  if (!channel) return t('未知机器人');
+  return t(SESSION_CHANNEL_LABELS[channel]?.[0] ?? channel);
+}
+
+/** 工作区名：优先名称，其次路径最后一段（Windows/Unix 分隔符都认）。 */
+function runningWorkspaceLabel(session) {
+  const title = cleanTitle(session?.workspaceTitle);
+  if (title) return title;
+  const path = cleanTitle(session?.workspacePath);
+  const segments = path ? path.split(/[\\/]+/u).filter(Boolean) : [];
+  return segments.length > 0 ? segments[segments.length - 1] : t('未归入工作区');
+}
+
+function runningStateLabel(session) {
+  return session?.asking === true ? t('提问中') : t('运行中');
+}
+
+/**
+ * 一行运行中会话：机器人 · 工作区 · 标题 · 状态。本机器人创建的会话用
+ * 🟢/❓ 提示可切换；其他机器人的会话加 🔒 只读标记，点击只解释归属、不执行绑定。
+ */
+function runningRowLabel(session) {
+  const icon = session?.mine === true
+    ? (session?.asking === true ? '❓' : '🟢')
+    : '🔒';
+  return `${icon} ${[
+    runningBotLabel(session),
+    runningWorkspaceLabel(session),
+    safeTitle(session?.title),
+    runningStateLabel(session),
+  ].join('｜')}`;
+}
+
+/**
+ * 本机器人的会话复用 `use:<id>`（等同于会话列表里点会话，最终走 #bindSession）；
+ * 其他机器人的会话发只读动作，由 bridge 回复明确的归属提示。
+ */
+function runningRowAction(session) {
+  return session?.mine === true
+    ? `use:${session.sessionId}`
+    : `running_foreign:${runningBotLabel(session)}`;
+}
+
+function runningRowButtons(sessions) {
+  return sessions.map((session) => button(runningRowLabel(session), runningRowAction(session)));
+}
+
+function runningSessionRows(overview) {
+  const sessions = Array.isArray(overview?.sessions) ? overview.sessions : [];
+  return sessions.filter((session) => typeof session?.sessionId === 'string' && session.sessionId !== '');
+}
+
+/**
+ * 菜单卡里的实时区块。`overview` 为 undefined 表示调用方没有接数据源
+ * （旧调用 / 未注入 provider），整块不渲染；`unavailable` 表示本次取数失败，
+ * 显示一行降级提示而不影响菜单卡其它部分。
+ */
+function runningSessionsSection(overview) {
+  if (overview === undefined) return [];
+  const sessions = runningSessionRows(overview);
+  const unavailable = overview === null || overview?.unavailable === true;
+  const elements = [];
+  if (unavailable) {
+    elements.push({ tag: 'div', text: markdown(t('**⏱ 运行中会话**')) });
+    elements.push({ tag: 'div', text: markdown(t('暂时读不到运行中会话')) });
+    elements.push(button(t('🔄 刷新'), 'running_refresh'));
+    return elements;
+  }
+  elements.push({
+    tag: 'div',
+    text: markdown(t('**⏱ 运行中会话**（{count}）', { count: sessions.length })),
+  });
+  if (sessions.length === 0) {
+    elements.push({ tag: 'div', text: markdown(t('暂无运行中的会话')) });
+  } else {
+    elements.push(...runningRowButtons(sessions.slice(0, RUNNING_SESSION_ROWS)));
+    if (sessions.length > RUNNING_SESSION_ROWS) {
+      elements.push(button(
+        t('查看全部（共 {count} 个）', { count: sessions.length }),
+        'running',
+      ));
+    }
+  }
+  elements.push(button(t('🔄 刷新'), 'running_refresh'));
+  return elements;
+}
+
 // ── Main menu card ────────────────────────────────────────────────────────
 
 /**
@@ -178,6 +281,9 @@ function backButton() {
  *   - presetCatalog: object|null    (预设目录, {items,defaultId,_currentId})
  *   - modelCatalog: object|null     (模型目录, {groups,current})
  *   - newSessionAction: {id,status,message?}|null (新会话按钮的执行状态)
+ *   - runningSessions: {sessions:Array, unavailable?:boolean}|undefined
+ *                                   (跨机器人运行中会话；undefined 表示未接数据源，
+ *                                    整块不渲染，取数失败用 unavailable 降级)
  * Number fallback: 1=续写 2=新会话 3=会话列表 4=状态
  * 5=补全权限 6=帮助.
  */
@@ -193,6 +299,7 @@ export function menuCard(ctx) {
     presetCatalog = null,
     modelCatalog = null,
     newSessionAction = null,
+    runningSessions = undefined,
   } = ctx || {};
 
   // currentSession 提供 id/title；为兼容旧调用，也接受 currentSessionTitle
@@ -431,6 +538,13 @@ export function menuCard(ctx) {
     elements.push(button(t('🆕 新建工作区'), '/wsnew'));
   }
   elements.push({ tag: 'hr' });
+
+  // ── 运行中会话（跨机器人的实时区块）──────────────────────
+  const runningElements = runningSessionsSection(runningSessions);
+  if (runningElements.length > 0) {
+    elements.push(...runningElements);
+    elements.push({ tag: 'hr' });
+  }
 
   // ── 任务控制（对运行中任务的操作）────────────────────────
   elements.push({ tag: 'div', text: markdown(t('**任务控制**')) });
@@ -1017,6 +1131,50 @@ export function workspaceListCard(paths, current, titles = {}, { page = 0 } = {}
         backButton(),
       ];
   return cardWith(t('🗂 工作区'), elements);
+}
+
+// ── Running-session list card (the menu block's "查看全部") ────────────────
+
+/**
+ * The complete cross-bot running-session list, MENU-style paginated:
+ * RUNNING_SESSION_ROWS rows per page, `running:N` for ◀/▶, and a page line
+ * 「第 x/y 页 · 共 n 个」. No dropdown on purpose — the running list can be
+ * longer than the Feishu select option limit, so it must not live in a select.
+ */
+export function runningSessionsCard(overview, { page = 0 } = {}) {
+  const sessions = runningSessionRows(overview);
+  const unavailable = overview === null || overview?.unavailable === true;
+  const pages = Math.max(1, Math.ceil(sessions.length / RUNNING_SESSION_ROWS));
+  const selectedPage = Number.isSafeInteger(page) && page >= 0 ? Math.min(page, pages - 1) : 0;
+  const pageStart = selectedPage * RUNNING_SESSION_ROWS;
+  const visible = sessions.slice(pageStart, pageStart + RUNNING_SESSION_ROWS);
+  const elements = [];
+  if (unavailable) {
+    elements.push({ tag: 'div', text: markdown(t('暂时读不到运行中会话')) });
+  } else if (sessions.length === 0) {
+    elements.push({ tag: 'div', text: markdown(t('暂无运行中的会话')) });
+  } else {
+    elements.push({
+      tag: 'div',
+      text: markdown(t('第 {page}/{pages} 页 · 共 {total} 个', {
+        page: selectedPage + 1, pages, total: sessions.length,
+      })),
+    });
+    elements.push(...runningRowButtons(visible));
+    if (pages > 1) {
+      elements.push(buttonPair(
+        selectedPage > 0 ? t('◀ 上一页') : t('第一页'),
+        selectedPage > 0 ? `running:${selectedPage - 1}` : 'running:0',
+        selectedPage + 1 < pages ? t('下一页 ▶') : t('最后一页'),
+        selectedPage + 1 < pages ? `running:${selectedPage + 1}` : `running:${pages - 1}`,
+      ));
+    }
+  }
+  elements.push(
+    { tag: 'hr' },
+    buttonPair(t('🔄 刷新'), 'running_refresh', t('🔙 返回菜单'), 'back_to_menu'),
+  );
+  return cardWith(t('⏱ 运行中会话'), elements);
 }
 
 // ── Watch list card (multi-select add/remove + back button) ──────────────

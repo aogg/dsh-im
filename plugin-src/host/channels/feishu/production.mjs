@@ -33,6 +33,7 @@ import { prepareBotWorkspace } from '../../../../src/channels/shared/default-wor
 import { listAgentPresetCatalog } from '../../../../src/channels/shared/agent-preset.mjs';
 import { listModelCatalog } from '../../../../src/channels/shared/model-setting.mjs';
 import { createDeliveryAdapter, configuredSessionSyncTargets, sessionSyncTarget } from '../../delivery-adapter.mjs';
+import { BOT_SESSIONS_ENDPOINTS, createBotSessionsHandler } from '../../bot-sessions-rpc.mjs';
 import {
   accessPolicyProvider,
   initialAccessPolicyFor,
@@ -167,6 +168,15 @@ export async function createProductionController(ctx, config = {}, internals = {
     if (!botConfig) throw new Error('Unknown Feishu bot');
     return stateFor(botConfig);
   };
+  /**
+   * 同一份状态的同步读取（只返回已加载的）。给 deliveryService 的同步会话反查
+   * 用：未加载的机器人返回 null，而不是在同步路径里启动磁盘读取。
+   */
+  const loadedStateForBotId = (botId) => {
+    const botConfig = listConfiguredBots().find((bot) => bot.id === botId);
+    if (!botConfig) return null;
+    return stateStores.get(botConfig.id ?? '__legacy__') ?? null;
+  };
   // Session-sync mirror targets: which synced DMs (openId) belong to a
   // Session. Resolved lazily per turn start so rebinding a delivery target
   // takes effect without a restart.
@@ -194,6 +204,82 @@ export async function createProductionController(ctx, config = {}, internals = {
       if (openId) matches.push({ openId, botId: entry.botId, targetId: entry.targetId });
     }
     return matches;
+  };
+  // 助手中心「运行中会话」数据源：复用管理面板同一个 bot-session 聚合（标题
+  // 前缀 / 旧式 id 识别渠道，running + 未回答提问的 asking），再用
+  // deliveryService.describeConversationSync 反查归属——同步版只读已加载状态，
+  // 不触发机器人账号的联网校验，才扛得住卡片每 5 秒一次的静默刷新。机器人别名
+  // 取本地配置；单条归属查不到就保留渠道名，不因此丢掉整行。
+  const listBotSessions = createBotSessionsHandler(ctx);
+  const runningSessionsFor = async ({ signal } = {}) => {
+    const listed = await listBotSessions(BOT_SESSIONS_ENDPOINTS.list, {}, signal);
+    if (listed?.ok !== true) {
+      throw new Error(listed?.error?.message ?? 'Session list is unavailable');
+    }
+    const groups = Array.isArray(listed.value?.groups) ? listed.value.groups : [];
+    const bots = listConfiguredBots();
+    const botNames = new Map(bots.map((bot) => [bot.id, bot.botName ?? null]));
+    // 先把各机器人状态读进内存：describeConversationSync 是纯内存查询，
+    // 从未加载过的机器人状态会让归属落空。读失败只影响该机器人的会话归属。
+    for (const bot of bots) {
+      try {
+        await stateForBotId(bot.id);
+      } catch {
+        // 状态不可读的机器人跳过，不能因此让整块运行中会话变成 unavailable。
+      }
+    }
+    // 兜底归属：deliveryService 未注册/未就绪时，直接按各机器人状态里的
+    // conversationKey → sessionId 反查。DS Bot 绑定的会话没有聊天绑定，不在此列，
+    // 卡片上按渠道名只读展示，不提供跨机器人切换。
+    const ownerBySession = new Map();
+    for (const bot of bots) {
+      let snapshot;
+      try {
+        snapshot = (await stateForBotId(bot.id))?.snapshot?.();
+      } catch {
+        continue;
+      }
+      const sessions = snapshot?.sessions;
+      if (!sessions || typeof sessions !== 'object' || Array.isArray(sessions)) continue;
+      for (const sessionId of Object.values(sessions)) {
+        if (typeof sessionId === 'string' && sessionId && !ownerBySession.has(sessionId)) {
+          ownerBySession.set(sessionId, bot);
+        }
+      }
+    }
+    const running = [];
+    for (const group of groups) {
+      for (const session of Array.isArray(group?.sessions) ? group.sessions : []) {
+        if (session?.running !== true) continue;
+        const owner = ownerBySession.get(session.sessionId) ?? null;
+        // 归属优先用宿主统一的会话→聊天反查（同步版只读内存），它同时能认出
+        // 其它渠道机器人创建的会话；它答不上来时退回本地扫描。
+        let described = null;
+        try {
+          described = config.deliveryService?.describeConversationSync?.(session.sessionId) ?? null;
+        } catch {
+          described = null;
+        }
+        const botId = typeof described?.botId === 'string' && described.botId
+          ? described.botId
+          : (owner?.id ?? null);
+        running.push({
+          sessionId: session.sessionId,
+          title: session.title ?? null,
+          channel: described?.channel ?? session.channel ?? 'feishu',
+          botId,
+          botName: botId ? (botNames.get(botId) ?? owner?.botName ?? null) : null,
+          workspaceTitle: typeof group.title === 'string' ? group.title : null,
+          workspacePath: typeof group.path === 'string' ? group.path : null,
+          updatedAt: Number.isFinite(session.updatedAt) ? session.updatedAt : null,
+          running: true,
+          asking: session.asking === true,
+        });
+      }
+    }
+    // 最近活动优先；没有 updatedAt 的排最后。
+    running.sort((left, right) => (right.updatedAt ?? 0) - (left.updatedAt ?? 0));
+    return { sessions: running };
   };
   const commandExecutor = createHarnessCommandExecutor(ctx, internals.commandExecutor);
   const inboundTtl = internals.inboundTtl ?? getInboundTtlRuntime(ctx, config);
@@ -272,6 +358,7 @@ export async function createProductionController(ctx, config = {}, internals = {
         stepCardPanels: botConfig.stepCardPanels,
         voice: voiceSource,
         sessionSyncTargetsFor: sessionSyncTargetsFor,
+        runningSessionsFor: runningSessionsFor,
         ownerOpenIds: botConfig.ownerOpenIds ?? [botConfig.ownerOpenId],
         harness: workspaceScope.harness,
         state: workspaceScope.state,
@@ -330,6 +417,7 @@ export async function createProductionController(ctx, config = {}, internals = {
     controller,
     deliveryAdapter: createDeliveryAdapter({ dsBot: config.deliveryService?.dsBot,
       channel: 'feishu', workspaces, coreController, stateFor: stateForBotId,
+      stateForSync: loadedStateForBotId,
     }),
     ready: supervisor.ready,
     async close() {

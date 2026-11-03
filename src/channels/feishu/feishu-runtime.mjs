@@ -122,6 +122,7 @@ export class FeishuRuntime {
   #stepCardPanels;
   #voice = null;
   #sessionSyncTargetsFor;
+  #runningSessionsFor = null;
   #ownerOpenIds;
   #harness;
   #state;
@@ -176,6 +177,7 @@ export class FeishuRuntime {
     stepCardPanels,
     voice = null,
     sessionSyncTargetsFor = null,
+    runningSessionsFor = null,
     ownerOpenId,
     ownerOpenIds,
     harness,
@@ -226,6 +228,9 @@ export class FeishuRuntime {
       : createVoice({ settings: voice.config, secret: voice.secret, logger });
     this.#sessionSyncTargetsFor = typeof sessionSyncTargetsFor === 'function'
       ? sessionSyncTargetsFor
+      : null;
+    this.#runningSessionsFor = typeof runningSessionsFor === 'function'
+      ? runningSessionsFor
       : null;
     this.#ownerOpenIds = normalizedOwners;
     this.#harness = harness;
@@ -387,6 +392,7 @@ export class FeishuRuntime {
         stepCardPanels: this.#stepCardPanels,
         voice: this.#voice,
         sessionSyncTargetsFor: this.#sessionSyncTargetsFor,
+        runningSessionsFor: this.#runningSessionsFor,
         repair: this.#repair,
         requestTimeoutMs: this.#requestTimeoutMs,
         replyTimeoutMs: this.#replyTimeoutMs,

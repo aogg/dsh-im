@@ -101,6 +101,7 @@ import {
   MENU_PAGE_SIZE,
   PRESET_FOLLOW_DEFAULT_SENTINEL,
   REASONING_DEFAULT_SENTINEL,
+  RUNNING_SESSION_ROWS,
   STEER_CUSTOM_SENTINEL,
   approvalCard,
   completionCard,
@@ -113,6 +114,7 @@ import {
   resolveModelWindowOffset,
   answeredQuestionCard,
   questionCard,
+  runningSessionsCard,
   sessionListCard,
   splitStepStreamCardBlocks,
   statusCard,
@@ -174,6 +176,14 @@ const MAX_OBSERVED_COMPLETIONS = 500;
 const CARD_OVERLOAD_NOTICE_COOLDOWN_MS = 5_000;
 /** Cards should degrade promptly when one optional Host data source is slow. */
 const CARD_DATA_TIMEOUT_MS = 5_000;
+/**
+ * 助手中心「运行中会话」区块的静默刷新：每 5 秒重新取数，内容签名不变就不
+ * patch；卡片所在聊天 10 分钟没有新的菜单卡刷新/交互、bridge 关停（signal
+ * abort）、或连续 3 次 patch 失败时停止并清理定时器，避免长期占着飞书接口。
+ */
+const RUNNING_REFRESH_MS = 5_000;
+const RUNNING_REFRESH_IDLE_MS = 10 * 60_000;
+const RUNNING_REFRESH_MAX_FAILURES = 3;
 const REPAIR_LINK_WAIT_MS = 15_000;
 const REPAIR_POLL_INTERVAL_MS = 1_000;
 const REPAIR_AUTHORIZATION_STATES = new Set([
@@ -752,6 +762,16 @@ export class FeishuHarnessBridge {
   #sessionSyncIdleTimers = new Map();
   /** Conversation keys with an IM ask in flight (set BEFORE the turn starts). */
   #imTurnKeys = new Set();
+  /**
+   * Host resolver: bot-created running sessions across every bot
+   * (`{ sessions, unavailable? }`), injected by the channel production layer.
+   */
+  #runningSessionsFor = null;
+  /**
+   * chatId → running-block refresh state
+   * ({ messageId, interval, lastActivityAt, failures, inFlight, signature }).
+   */
+  #runningRefresh = new Map();
   #cardDataTimeoutMs;
   #requestTimeoutMs;
   /** When true, approval/question interactions render as Feishu cards (buttons). */
@@ -785,6 +805,7 @@ export class FeishuHarnessBridge {
     replyTimeoutMs = 600_000,
     interactionCards = true,
     sessionSyncTargetsFor = null,
+    runningSessionsFor = null,
     logger = console,
     voice = null,
     signal,
@@ -851,6 +872,9 @@ export class FeishuHarnessBridge {
     this.#sessionSyncTargetsFor = typeof sessionSyncTargetsFor === 'function'
       ? sessionSyncTargetsFor
       : null;
+    this.#runningSessionsFor = typeof runningSessionsFor === 'function'
+      ? runningSessionsFor
+      : null;
     this.#logger = logger;
     this.#approvals = new HarnessApprovalQueue({ label: 'Feishu', logger });
     this.#signal = signal;
@@ -859,6 +883,10 @@ export class FeishuHarnessBridge {
       harness, state, signal, logger, watch: false,
       deliver: (entry, outcome) => this.#deliverDeferredOutcome(entry, outcome),
     });
+    // 运行中区块的定时器必须在 bridge 关停时一起清掉，否则刷新会继续打飞书接口。
+    if (this.#runningSessionsFor) {
+      this.#signal?.addEventListener('abort', () => this.#clearRunningRefresh(), { once: true });
+    }
     if (this.#sessionSyncTargetsFor && this.#botId && !this.#signal?.aborted) {
       const unregister = registerSessionSyncMirror({ channel: 'feishu', botId: this.#botId },
         (request) => this.#deliverSessionSyncMirror(request));
@@ -1726,6 +1754,174 @@ export class FeishuHarnessBridge {
     return this.#signal ? AbortSignal.any([this.#signal, timeout]) : timeout;
   }
 
+  // ── 运行中会话区块（跨机器人 + 5 秒静默刷新）───────────────────────────
+
+  /**
+   * 取一次运行中会话列表。provider 未注入（旧调用 / 测试）返回 null，菜单卡
+   * 整块不渲染；取数失败降级为 unavailable，由卡片显示一行提示，不影响菜单卡
+   * 其它部分。单条机器人归属失败只影响该条（provider 侧已按条兜底）。
+   */
+  async #fetchRunningSessions(signal) {
+    if (typeof this.#runningSessionsFor !== 'function') return null;
+    let value;
+    try {
+      value = await this.#runningSessionsFor({ signal, botId: this.#botId });
+    } catch (error) {
+      this.#logger.warn?.('[dsh-feishu] running sessions unavailable:', error?.message ?? error);
+      return { sessions: [], unavailable: true };
+    }
+    const sessions = Array.isArray(value?.sessions) ? value.sessions : [];
+    return {
+      // 只保留带 sessionId 的行：没有 id 的行既不能绑定也不能安全展示归属。
+      sessions: sessions.filter((session) => (
+        session && typeof session === 'object'
+          && typeof session.sessionId === 'string' && session.sessionId !== ''
+      )).map((session) => ({
+        ...session,
+        mine: typeof this.#botId === 'string' && this.#botId !== ''
+          && session.botId === this.#botId,
+      })),
+      unavailable: value?.unavailable === true,
+    };
+  }
+
+  /**
+   * 内容签名：只签卡片上真正看得见的字段（顺序也签在里面），`updatedAt` 只在
+   * 排序上起作用——顺序没变时它变化不会产生可见差异，不该触发 patch。
+   */
+  #runningSignature(overview) {
+    const sessions = Array.isArray(overview?.sessions) ? overview.sessions : [];
+    return JSON.stringify([
+      overview?.unavailable === true,
+      sessions.map((session) => [
+        session.sessionId,
+        session.title ?? null,
+        session.asking === true,
+        session.botId ?? null,
+        session.botName ?? null,
+        session.channel ?? null,
+        session.workspaceTitle ?? null,
+        session.workspacePath ?? null,
+        session.mine === true,
+      ]),
+    ]);
+  }
+
+  #stopRunningRefresh(chatId) {
+    const entry = this.#runningRefresh.get(chatId);
+    if (!entry) return;
+    if (entry.interval) clearInterval(entry.interval);
+    this.#runningRefresh.delete(chatId);
+  }
+
+  #clearRunningRefresh() {
+    for (const chatId of [...this.#runningRefresh.keys()]) this.#stopRunningRefresh(chatId);
+  }
+
+  /** 卡片交互也算活动：连续 10 分钟没人碰的卡片不再静默刷新。 */
+  #touchRunningRefresh(chatId) {
+    const entry = this.#runningRefresh.get(chatId);
+    if (entry) entry.lastActivityAt = Date.now();
+  }
+
+  /**
+   * 菜单卡发出后登记静默刷新。同一聊天只保留一个定时器，新菜单卡接管
+   * messageId（旧卡片的按钮已过期），不额外堆积 interval。
+   */
+  #startRunningRefresh(chatId, { messageId, signature }) {
+    if (typeof this.#runningSessionsFor !== 'function' || !messageId) return;
+    if (this.#signal?.aborted) return;
+    const now = Date.now();
+    const existing = this.#runningRefresh.get(chatId);
+    if (existing) {
+      existing.messageId = messageId;
+      existing.signature = signature;
+      existing.lastActivityAt = now;
+      existing.failures = 0;
+      return;
+    }
+    const entry = {
+      messageId,
+      signature,
+      lastActivityAt: now,
+      failures: 0,
+      inFlight: false,
+      interval: null,
+    };
+    entry.interval = setInterval(() => {
+      void this.#refreshRunningBlock(chatId).catch((error) => {
+        this.#logger.warn?.('[dsh-feishu] running session refresh failed:', error?.message ?? error);
+      });
+    }, RUNNING_REFRESH_MS);
+    // unref：进程退出/测试结束时不应被这个定时器吊住。
+    entry.interval.unref?.();
+    this.#runningRefresh.set(chatId, entry);
+    while (this.#runningRefresh.size > 200) {
+      const oldest = this.#runningRefresh.keys().next().value;
+      if (oldest === undefined) break;
+      this.#stopRunningRefresh(oldest);
+    }
+  }
+
+  /**
+   * 一次静默刷新：重新取数 → 内容签名不变则不 patch；变化才原地重写同一张
+   * 菜单卡（不新发消息）。任何一步判定卡片已不是菜单卡、聊天已空闲 10 分钟、
+   * bridge 已关停或连续 3 次 patch 失败，都停止并清理定时器。
+   */
+  async #refreshRunningBlock(chatId) {
+    const entry = this.#runningRefresh.get(chatId);
+    if (!entry) return;
+    if (this.#signal?.aborted) {
+      this.#stopRunningRefresh(chatId);
+      return;
+    }
+    if (Date.now() - entry.lastActivityAt > RUNNING_REFRESH_IDLE_MS) {
+      this.#stopRunningRefresh(chatId);
+      return;
+    }
+    if (entry.inFlight) return;
+    entry.inFlight = true;
+    try {
+      const overview = await this.#fetchRunningSessions(this.#cardDataSignal());
+      // 等待期间卡片可能已被替换、定时器已停、bridge 已关停。
+      if (this.#runningRefresh.get(chatId) !== entry || this.#signal?.aborted) return;
+      if (!overview) {
+        this.#stopRunningRefresh(chatId);
+        return;
+      }
+      const signature = this.#runningSignature(overview);
+      if (signature === entry.signature) {
+        entry.failures = 0;
+        return;
+      }
+      const menuContext = this.#cardKeys.get(entry.messageId)?.menuContext;
+      if (!menuContext) {
+        // 这张消息已经不是菜单卡（被会话列表/状态卡等原地替换）或路由已过期。
+        this.#stopRunningRefresh(chatId);
+        return;
+      }
+      // 就地改上一个渲染用的上下文：新会话按钮用引用相等判断卡片归属，
+      // 换成新对象会让它判成过期卡片。
+      menuContext.runningSessions = overview;
+      const patched = await this.#patchCardMessage(
+        chatId, entry.messageId, menuCard(menuContext),
+      );
+      if (this.#runningRefresh.get(chatId) !== entry) return;
+      if (!patched) {
+        entry.failures += 1;
+        if (entry.failures >= RUNNING_REFRESH_MAX_FAILURES) {
+          this.#logger.warn?.('[dsh-feishu] running session refresh stopped after repeated card update failures');
+          this.#stopRunningRefresh(chatId);
+        }
+        return;
+      }
+      entry.failures = 0;
+      entry.signature = signature;
+    } finally {
+      if (this.#runningRefresh.get(chatId) === entry) entry.inFlight = false;
+    }
+  }
+
   #hasPendingInteraction(key) {
     return this.#pendingInteractions.has(key) || this.#approvals.hasPending(key);
   }
@@ -2488,6 +2684,8 @@ export class FeishuHarnessBridge {
       ?? nonEmptyString(event?.open_message_id)
       ?? nonEmptyString(event?.message_id);
     const route = messageId ? this.#cardKeys.get(messageId) : null;
+    // 卡片交互算一次活动：运行中区块的静默刷新按「10 分钟无刷新/交互」停止。
+    if (route?.chatId) this.#touchRunningRefresh(route.chatId);
     // 模型卡窗口起点：null 表示「未定位」（打开时让当前模型居中），
     // 数字表示沿用该窗口（model:select:/reasoning:select: 刷新不跳窗）。
     const modelOffset = route?.modelOffset ?? null;
@@ -2745,6 +2943,7 @@ export class FeishuHarnessBridge {
     sessionPage = 0,
     sessionLimit = null,
     modelOffset = null,
+    runningPage = null,
     selections = [],
     actor = null,
     menuContext = null,
@@ -2819,6 +3018,33 @@ export class FeishuHarnessBridge {
           await reply(INTERACTION_RESOLVED_TEXT()).catch(() => undefined);
         }
       }
+      return;
+    }
+    // 跨机器人运行中会话：菜单区块的「查看全部」与独立列表卡翻页。
+    if (action === 'running' || /^running:\d+$/.test(action)) {
+      const page = action === 'running' ? 0 : Number(action.slice('running:'.length));
+      await this.#showRunningSessions(
+        { chatId, key, replyTo: messageId },
+        { updateMessageId: messageId, page: Math.max(0, page) },
+      );
+      return;
+    }
+    // 手动刷新：菜单卡重开一次（重新取全部区块），运行中列表卡重渲染当前页。
+    if (action === 'running_refresh') {
+      if (Number.isSafeInteger(runningPage)) {
+        await this.#showRunningSessions(
+          { chatId, key, replyTo: messageId },
+          { updateMessageId: messageId, page: runningPage },
+        );
+      } else {
+        await this.#sendMenuCard(key, chatId, { updateMessageId: messageId, replyTo: messageId });
+      }
+      return;
+    }
+    // 其他机器人创建的会话：只读，明确解释归属，绝不跨机器人绑定。
+    if (action.startsWith('running_foreign:')) {
+      const bot = action.slice('running_foreign:'.length) || t('其他机器人');
+      await reply(t('该会话属于 {bot}，无法在此切换', { bot }));
       return;
     }
     if (action === 'sessions' || /^sessions:\d+$/.test(action)) {
@@ -3300,6 +3526,27 @@ export class FeishuHarnessBridge {
     }
   }
 
+  /**
+   * 完整的跨机器人运行中会话列表卡（菜单区块的「查看全部」）。每页
+   * RUNNING_SESSION_ROWS 条，`running:N` 翻页；本机器人的行仍走 `use:<id>`
+   * 绑定，其他机器人的行只解释归属。
+   */
+  async #showRunningSessions({ chatId, key, replyTo = null }, { updateMessageId = null, page = 0 } = {}) {
+    try {
+      const overview = await this.#fetchRunningSessions(this.#cardDataSignal());
+      const sessions = Array.isArray(overview?.sessions) ? overview.sessions : [];
+      const pageCount = Math.max(1, Math.ceil(sessions.length / RUNNING_SESSION_ROWS));
+      const safePage = Number.isSafeInteger(page) && page > 0 ? Math.min(page, pageCount - 1) : 0;
+      await this.#sendCard(
+        chatId,
+        runningSessionsCard(overview ?? { sessions: [], unavailable: true }, { page: safePage }),
+        { key, updateMessageId, replyTo, runningPage: safePage },
+      );
+    } catch (error) {
+      await this.#sendFailure(chatId, error, { logLabel: 'running sessions card', replyTo });
+    }
+  }
+
   async #bindSession(key, chatId, sessionId, { updateMessageId = null, replyTo = null } = {}) {
     try {
       const bound = await this.#harness.bindWorkspaceSession(key, sessionId);
@@ -3355,6 +3602,11 @@ export class FeishuHarnessBridge {
       workspacePage: Number.isSafeInteger(options.workspacePage) && options.workspacePage >= 0
         ? options.workspacePage
         : 0,
+      // 运行中列表卡的页码：null 表示这张卡不是运行中列表（菜单卡），
+      // `running_refresh` 据此决定重开菜单还是重渲染列表页。
+      runningPage: Number.isSafeInteger(options.runningPage) && options.runningPage >= 0
+        ? options.runningPage
+        : null,
       sessionLimit: Number.isSafeInteger(options.sessionLimit) && options.sessionLimit > 0
         ? options.sessionLimit
         : null,
@@ -3534,12 +3786,15 @@ export class FeishuHarnessBridge {
         return null;
       }
     })();
+    // 运行中区块独立取数：失败只降级成一行提示，不拖垮整张菜单卡。
+    const runningTask = this.#fetchRunningSessions(dataSignal);
 
-    const [snapshot, listedSessions, presetCatalog, modelCatalog] = await Promise.all([
+    const [snapshot, listedSessions, presetCatalog, modelCatalog, runningSessions] = await Promise.all([
       workspaceTask,
       sessionTask,
       presetTask,
       modelTask,
+      runningTask,
     ]);
     if (conversationWorkspace !== undefined && conversationWorkspace !== this.#conversationWorkspace(key)) {
       await this.#send(chatId, t('这个菜单已过期，请回复 /m 重新打开。'), { replyTo });
@@ -3577,12 +3832,19 @@ export class FeishuHarnessBridge {
       currentSession: currentSessionId ? { id: currentSessionId, title: currentSessionTitle } : null,
       sessions, archiveVisible, presetCatalog, modelCatalog,
       newSessionAction: { id: randomUUID(), status: 'idle' },
+      // provider 未注入时为 undefined：卡片整块不渲染（渲染期即知道有没有数据源）。
+      ...(runningSessions === null ? {} : { runningSessions }),
     };
-    await this.#sendCard(
+    const messageId = await this.#sendCard(
       chatId,
       menuCard(menuContext),
       { key, updateMessageId, replyTo, conversationWorkspace, menuContext },
     );
+    // 菜单卡发出后才登记静默刷新；同一聊天的新菜单卡接管旧定时器。
+    this.#startRunningRefresh(chatId, {
+      messageId,
+      signature: this.#runningSignature(runningSessions),
+    });
   }
 
   /**
