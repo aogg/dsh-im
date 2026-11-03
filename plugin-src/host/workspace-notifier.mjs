@@ -133,64 +133,149 @@ function workspaceLabel(workspace, entries) {
   return `${title}（${workspace}）`;
 }
 
-function completedText({ label, title, sessionId, firstPrompt, prompt, startedAt, body }) {
-  return [
-    COMPLETED_HEADER,
-    `工作区：${label}`,
-    `会话：${title ?? '—'}`,
-    `Session ID：${sessionId ?? '—'}`,
-    `首条提示词：${firstPrompt ?? '—'}`,
-    `本条提示词：${prompt ?? '—'}`,
-    `时间：${formatLocalTime(Date.now())}`,
-    `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
-    '',
-    `最终回复：${body ?? '—'}`,
-  ].join('\n');
+/** 异常组 severity：warning=任务异常、fatal=宿主异常退出；其余都算非异常组。 */
+const NOTICE_EXCEPTION_SEVERITIES = new Set(['warning', 'fatal']);
+/** 异常横幅里「错误详情首行」的字符上限；超出截断并补省略号，避免横幅吃掉整屏。 */
+const MAX_BANNER_DETAIL_CHARS = 160;
+
+/**
+ * 异常组横幅文案：粗体标题 + `原因：<kind>` + 错误详情首行（无详情则省略该行）。
+ * 过长的详情按字符截断，横幅永远只有三行以内，保证「大片红」但不撑爆卡片。
+ */
+function exceptionBanner({ title, kind, detail }) {
+  const reason = typeof kind === 'string' && kind ? kind : 'unknown';
+  const firstLine = typeof detail === 'string' ? detail.trim().split('\n', 1)[0].trim() : '';
+  const clipped = firstLine.length <= MAX_BANNER_DETAIL_CHARS
+    ? firstLine
+    : `${firstLine.slice(0, MAX_BANNER_DETAIL_CHARS)}…`;
+  return [`**${title}**`, `原因：${reason}`, ...(clipped ? [clipped] : [])].join('\n');
 }
 
-function failureText({ label, title, sessionId, firstPrompt, prompt, startedAt, reason, severity = 'warning' }) {
+/**
+ * 组装一条结构化通知与其扁平全文：
+ * - notice：{ title, severity, header, body, banner? }（全字符串；severity ∈
+ *   success|warning|info|stop|fatal，异常组额外带 banner，交给渠道渲染原生卡片）
+ * - text：标题 + 字段块 + 空行 + 正文，逐字与历史纯文本通知一致
+ * `kind`/`detail` 只用于拼异常横幅，不写进 notice 字段本身。
+ */
+function composeNotice({ title, severity, header = '', body = '', kind = null, detail = null }) {
+  const notice = { title, severity, header, body };
+  if (NOTICE_EXCEPTION_SEVERITIES.has(severity)) {
+    notice.banner = exceptionBanner({ title, kind, detail });
+  }
+  // 历史通知的扁平全文：标题与字段块之间、字段块与正文之间各一个换行
+  const text = body ? `${title}\n${header}\n\n${body}` : `${title}\n${header}`;
+  return { notice, text };
+}
+
+/** 完成通知（success，✅[完成]）：七行字段块 + `最终回复：…`。 */
+function completedNotice({ label, title, sessionId, firstPrompt, prompt, startedAt, body }) {
+  return composeNotice({
+    title: COMPLETED_HEADER,
+    severity: 'success',
+    header: [
+      `工作区：${label}`,
+      `会话：${title ?? '—'}`,
+      `Session ID：${sessionId ?? '—'}`,
+      `首条提示词：${firstPrompt ?? '—'}`,
+      `本条提示词：${prompt ?? '—'}`,
+      `时间：${formatLocalTime(Date.now())}`,
+      `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
+    ].join('\n'),
+    body: `最终回复：${body ?? '—'}`,
+  });
+}
+
+/**
+ * 失败通知：severity 决定标题（⚠️[异常] / ℹ️[信息]），正文为 `原因：<kind>`
+ * 加错误详情；异常组额外产出横幅（同一个 kind 与详情首行）。
+ */
+function failureNotice({ label, title, sessionId, firstPrompt, prompt, startedAt, reason, severity = 'warning' }) {
   const kind = failureLabel(reason);
   const detail = clip(reason?.error?.message, MAX_SUMMARY_LENGTH);
-  return [
-    FAILURE_HEADERS[severity] ?? FAILURE_HEADERS.warning,
-    `工作区：${label}`,
-    `会话：${title ?? '—'}`,
-    `Session ID：${sessionId ?? '—'}`,
-    `首条提示词：${firstPrompt ?? '—'}`,
-    `本条提示词：${prompt ?? '—'}`,
-    `时间：${formatLocalTime(Date.now())}`,
-    `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
-    '',
-    `原因：${kind}`,
-    ...(detail === '—' ? [] : [detail]),
-  ].join('\n');
+  return composeNotice({
+    title: FAILURE_HEADERS[severity] ?? FAILURE_HEADERS.warning,
+    severity,
+    header: [
+      `工作区：${label}`,
+      `会话：${title ?? '—'}`,
+      `Session ID：${sessionId ?? '—'}`,
+      `首条提示词：${firstPrompt ?? '—'}`,
+      `本条提示词：${prompt ?? '—'}`,
+      `时间：${formatLocalTime(Date.now())}`,
+      `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
+    ].join('\n'),
+    body: [`原因：${kind}`, ...(detail === '—' ? [] : [detail])].join('\n'),
+    kind,
+    detail: detail === '—' ? null : detail,
+  });
 }
 
-/** The startup notice body; same text style as the workspace notices. */
+/** 启动通知（info，🚀）：字段块只有时间。 */
+export function startupNotice(now = Date.now()) {
+  return composeNotice({
+    title: '🚀 DSH 已启动',
+    severity: 'info',
+    header: `时间：${formatLocalTime(now)}`,
+  });
+}
+
+/** 干净停止通知（stop，🛑[停止]）：SIGTERM/SIGINT 处理中尽力发送。 */
+export function shutdownNotice(now = Date.now()) {
+  return composeNotice({
+    title: '🛑[停止] DSH 宿主已停止',
+    severity: 'stop',
+    header: `时间：${formatLocalTime(now)}`,
+  });
+}
+
+/** 崩溃通知（fatal，❌[致命]）：上次启动留下的心跳无人认领。 */
+export function crashNotice(now = Date.now()) {
+  return composeNotice({
+    title: '❌[致命] 上次宿主异常退出（疑似 kill/崩溃）',
+    severity: 'fatal',
+    header: `时间：${formatLocalTime(now)}`,
+    kind: 'crash',
+  });
+}
+
+/** 启动通知的扁平文本（历史导出；纯文本渠道与既有测试沿用）。 */
 export function startupNoticeText(now = Date.now()) {
-  return ['🚀 DSH 已启动', `时间：${formatLocalTime(now)}`].join('\n');
+  return startupNotice(now).text;
 }
 
-/** The clean-stop notice body, sent best-effort while handling SIGTERM/SIGINT. */
+/** 停止通知的扁平文本（历史导出）。 */
 export function shutdownNoticeText(now = Date.now()) {
-  return ['🛑[停止] DSH 宿主已停止', `时间：${formatLocalTime(now)}`].join('\n');
+  return shutdownNotice(now).text;
 }
 
-/** The crash notice body, sent when the previous boot left a stale heartbeat. */
+/** 崩溃通知的扁平文本（历史导出）。 */
 export function crashNoticeText(now = Date.now()) {
-  return ['❌[致命] 上次宿主异常退出（疑似 kill/崩溃）', `时间：${formatLocalTime(now)}`].join('\n');
+  return crashNotice(now).text;
+}
+
+/**
+ * 通知投递选项：只有拿到结构化 notice 时才随 markdown 一起下发；没有 notice
+ * 时保持历史的 `{ format: 'markdown' }`，非飞书渠道收到的 text 逐字不变。
+ */
+function noticeDeliveryOptions(notice) {
+  return notice ? { format: 'markdown', notice } : { format: 'markdown' };
 }
 
 /**
  * Send one host-level notice (startup/shutdown/crash) to every bot that
  * checked `event`. Host events are workspace-independent, so the recipient
- * lookup is the same listing the startup notice uses. Best-effort: lookup and
- * send failures are warned about, never thrown; with a guard, targets the
- * bucket blocks are skipped with a debug line. Returns the delivered count.
+ * lookup is the same listing the startup notice uses. `text` is always the
+ * historical flat text (non-Feishu channels receive it byte for byte); the
+ * optional structured `notice` only rides along for channels that can render
+ * severity styling. Best-effort: lookup and send failures are warned about,
+ * never thrown; with a guard, targets the bucket blocks are skipped with a
+ * debug line. Returns the delivered count.
  */
 export async function sendHostEventNotice(deliveryService, event, text, {
   logger = console,
   guard = null,
+  notice = null,
 } = {}) {
   let targets;
   try {
@@ -206,8 +291,9 @@ export async function sendHostEventNotice(deliveryService, event, text, {
     logger.debug?.(`[dsh-im] ${event} notification suppressed for ${targets.length - admitted.length} target(s) by rate guards`);
   }
   if (admitted.length === 0) return 0;
+  const options = noticeDeliveryOptions(notice);
   const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
-    match.botId, match.target, text, { format: 'markdown' },
+    match.botId, match.target, text, options,
   )));
   const failed = results.filter((result) => result.status === 'rejected');
   if (failed.length > 0) {
@@ -266,7 +352,8 @@ export async function scheduleStartupNotice(deliveryService, {
     }
     if (targets.length === 0) return null;
   }
-  const text = startupNoticeText();
+  const startup = startupNotice();
+  const text = startup.text;
   if (!waited) await waitOnce();
   const admitted = guard
     ? targets.filter((match) => guard.admit(match.botId, match.targetId))
@@ -275,8 +362,9 @@ export async function scheduleStartupNotice(deliveryService, {
     logger.debug?.(`[dsh-im] startup notification suppressed for ${targets.length - admitted.length} target(s) by rate guards`);
   }
   if (admitted.length === 0) return 0;
+  const options = noticeDeliveryOptions(startup.notice);
   const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
-    match.botId, match.target, text, { format: 'markdown' },
+    match.botId, match.target, text, options,
   )));
   const failed = results.filter((result) => result.status === 'rejected');
   if (failed.length > 0) {
@@ -328,7 +416,9 @@ export function createWorkspaceNotifier({
     )));
   };
 
-  const notify = async (session, state, event, text, { severity = 'success', error = null } = {}) => {
+  const notify = async (session, state, event, text, {
+    severity = 'success', error = null, notice = null,
+  } = {}) => {
     const workspace = state.workspace;
     if (!workspace) return;
     const key = `${state.sessionId}:${state.turn}:${event}`;
@@ -357,8 +447,9 @@ export function createWorkspaceNotifier({
       );
       return;
     }
+    const options = noticeDeliveryOptions(notice);
     const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
-      match.botId, match.target, text, { format: 'markdown' },
+      match.botId, match.target, text, options,
     )));
     const failed = results.filter((result) => result.status === 'rejected');
     if (failed.length > 0) {
@@ -429,16 +520,20 @@ export function createWorkspaceNotifier({
     const outcome = turnOutcome(reason);
     if (!outcome) return;
     if (outcome.family === 'completed') {
-      await notify(state.session, state, 'completed', completedText({
+      const completed = completedNotice({
         ...context,
         body: clip(state.assistant.text, MAX_SUMMARY_LENGTH),
-      }), { severity: outcome.severity });
+      });
+      await notify(state.session, state, 'completed', completed.text, {
+        severity: outcome.severity,
+        notice: completed.notice,
+      });
       return;
     }
-    await notify(state.session, state, 'failed', failureText({
-      ...context, reason, severity: outcome.severity,
-    }), {
+    const failed = failureNotice({ ...context, reason, severity: outcome.severity });
+    await notify(state.session, state, 'failed', failed.text, {
       severity: outcome.severity,
+      notice: failed.notice,
       // Warning and info notices merge on kind + message head; the guard
       // decides whether this exact failure was already reported recently.
       error: {

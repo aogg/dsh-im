@@ -548,6 +548,13 @@ export function createDeliveryAdapter({
       normalizeDeliveryTarget(channel, replacement, { targetIdRequired: false }),
     ),
     deleteTarget: (botId, targetId) => workspaces.deleteDeliveryTarget(botId, targetId),
+    /**
+     * Forward a proactive text to the channel controller. `options` is passed
+     * through untranslated: `format` selects Markdown and an optional
+     * structured `notice` ({ title, severity, header, body, banner? }) lets a
+     * capable channel (Feishu) render severity styling; channels that do not
+     * know it receive the same flat `text` as before.
+     */
     async sendText(botId, target, text, options = {}) {
       const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
       if (typeof coreController.sendProactiveText !== 'function') {

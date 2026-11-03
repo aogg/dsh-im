@@ -2,7 +2,7 @@ import { createConnectionDiagnostics, atConnectionStage } from '../shared/connec
 import { readExternalHistory } from './history-reader.mjs';
 import { randomUUID } from 'node:crypto';
 import { FeishuHarnessBridge } from './bridge.mjs';
-import { cardActionProbeCard } from './feishu-cards.mjs';
+import { cardActionProbeCard, noticeCard } from './feishu-cards.mjs';
 import { VerifiedFeishuChannel, waitForFeishuOperation } from './feishu-channel.mjs';
 import { normalizeFeishuGroupResponseMode } from './group-response-mode.mjs';
 import { normalizeFeishuStepPushMode, normalizeFeishuStepCardPanels } from './step-push-mode.mjs';
@@ -27,6 +27,22 @@ const REUSABLE_WS_STATES = new Set(['connected', 'connecting', 'reconnecting']);
 
 function nonEmptyString(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+/** 结构化通知允许的 severity；与 feishu-cards 的模板色映射一致。 */
+const NOTICE_SEVERITIES = new Set(['success', 'warning', 'info', 'stop', 'fatal']);
+
+/**
+ * 判断投递选项带来的结构化通知是否可用于渲染样式卡：必须是对象，title 为
+ * 非空字符串、severity 命中枚举、header/body 为字符串、banner 缺省或字符串。
+ * 任何一项不满足都当「没有 notice」处理，继续走历史裸 markdown 卡。
+ */
+function validNotice(notice) {
+  if (!notice || typeof notice !== 'object' || Array.isArray(notice)) return false;
+  if (typeof notice.title !== 'string' || !notice.title.trim()) return false;
+  if (!NOTICE_SEVERITIES.has(notice.severity)) return false;
+  if (typeof notice.header !== 'string' || typeof notice.body !== 'string') return false;
+  return notice.banner === undefined || notice.banner === null || typeof notice.banner === 'string';
 }
 
 function strictCardOperatorOpenId(event) {
@@ -729,7 +745,9 @@ export class FeishuRuntime {
     }, options);
   }
 
-  async sendProactiveText(target, text, { signal, format = 'plain', receipt = false } = {}) {
+  async sendProactiveText(target, text, {
+    signal, format = 'plain', receipt = false, notice = null,
+  } = {}) {
     if (!this.#status.ready || !this.#client) {
       const error = new Error('飞书机器人尚未连接');
       error.code = 'bot-not-connected';
@@ -757,28 +775,45 @@ export class FeishuRuntime {
     signal?.throwIfAborted();
     // Use the same native Markdown element as chat, without opening a stream
     // or retrying as plain text after a possibly accepted delivery.
-    const content = format === 'markdown'
+    // 历史裸卡：单个 markdown 元素，正文与历史字节完全一致（无 notice 时唯一路径）
+    const conservative = format === 'markdown'
       ? { schema: '2.0', body: { elements: [{ tag: 'markdown', content: text }] } }
       : { text };
+    // 结构化通知（飞书专属）：按 severity 上色，异常组带整宽红色横幅
+    const styled = format === 'markdown' && validNotice(notice) ? noticeCard(notice) : null;
     const activeSignal = signal
       ? AbortSignal.any([signal, this.#abortController.signal])
       : this.#abortController.signal;
-    const response = await waitForFeishuOperation(() => this.#client.im.v1.message.create({
-      params: { receive_id_type: receiveIdType },
-      data: {
-        receive_id: receiveId,
-        msg_type: format === 'markdown' ? 'interactive' : 'text',
-        content: JSON.stringify(content),
-      },
-    }), {
-      signal: activeSignal,
-      timeoutMs: this.#requestTimeoutMs,
-      stage: `proactive text send (${this.#requestTimeoutMs}ms)`,
-    });
-    if (response?.code && response.code !== 0) {
-      const error = new Error(`Feishu proactive delivery failed: ${response.msg || response.code}`);
-      error.code = 'target-rejected';
-      throw error;
+    const msgType = format === 'markdown' ? 'interactive' : 'text';
+    // 发一次：样式卡与裸卡共用同一请求、超时与错误约定
+    const dispatch = async (contentJson) => {
+      const response = await waitForFeishuOperation(() => this.#client.im.v1.message.create({
+        params: { receive_id_type: receiveIdType },
+        data: { receive_id: receiveId, msg_type: msgType, content: contentJson },
+      }), {
+        signal: activeSignal,
+        timeoutMs: this.#requestTimeoutMs,
+        stage: `proactive text send (${this.#requestTimeoutMs}ms)`,
+      });
+      if (response?.code && response.code !== 0) {
+        const error = new Error(`Feishu proactive delivery failed: ${response.msg || response.code}`);
+        error.code = 'target-rejected';
+        throw error;
+      }
+      return response;
+    };
+    const conservativeJson = JSON.stringify(conservative);
+    let response;
+    try {
+      response = await dispatch(styled ?? conservativeJson);
+    } catch (error) {
+      // 样式卡被飞书拒绝/发送报错时降级重试一次裸 markdown 卡，保证通知不丢；
+      // 裸卡再失败或信号已中止，才把错误交回调用方（不静默吞掉投递失败）。
+      if (!styled || activeSignal.aborted) throw error;
+      this.#logger.warn?.(
+        `[dsh-feishu] styled notice card rejected, retrying a plain markdown card [${error?.code ?? error?.name}]`,
+      );
+      response = await dispatch(conservativeJson);
     }
     if (!receipt) return { sent: true };
     const messageId = response?.data?.message_id;

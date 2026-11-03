@@ -113,6 +113,27 @@ function cancellation(signal) {
   if (signal?.aborted) throw deliveryError('cancelled', 'Request cancelled');
 }
 
+/** 结构化通知允许的 severity；与卡片模板色一一对应。 */
+const NOTICE_SEVERITIES = new Set(['success', 'warning', 'info', 'stop', 'fatal']);
+
+/**
+ * 校验并规范化一条结构化通知（形状见 workspace-notifier 的 composeNotice）：
+ * `{ title, severity, header, body, banner? }` 全字符串，severity 必须命中枚举。
+ * 形状不合法返回 null——调用方据此按「没有 notice」投递纯文本，绝不让样式
+ * 问题把原本能成功的通知打失败（fail-closed 到历史行为）。
+ */
+function sanitizeNotice(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const { title, severity, header = '', body = '', banner } = value;
+  if (typeof title !== 'string' || !title.trim()) return null;
+  if (!NOTICE_SEVERITIES.has(severity)) return null;
+  if (typeof header !== 'string' || typeof body !== 'string') return null;
+  if (banner !== undefined && banner !== null && typeof banner !== 'string') return null;
+  const notice = { title, severity, header, body };
+  if (typeof banner === 'string' && banner) notice.banner = banner;
+  return notice;
+}
+
 function publicOperationError(error, fallback = 'delivery-failed') {
   if (error?.code === 'workspace-bot-not-found') {
     return deliveryError('unknown-bot', 'Unknown bot', { cause: error });
@@ -629,7 +650,14 @@ export class DeliveryService {
     return matches;
   }
 
-  async sendWorkspaceNotice(botId, target, text, { signal, format = 'plain' } = {}) {
+  /**
+   * Send one workspace notice as a proactive message. `text` is always the flat
+   * notification (every channel receives it verbatim), while the optional
+   * structured `notice` rides along in the adapter options so a channel that
+   * can render severity styling (Feishu) uses it; an invalid shape is ignored
+   * rather than failing the delivery.
+   */
+  async sendWorkspaceNotice(botId, target, text, { signal, format = 'plain', notice = null } = {}) {
     const id = botIdOf(botId);
     if (typeof text !== 'string' || !text.trim()) throw deliveryError('bad-request', 'Invalid notice text');
     cancellation(signal);
@@ -642,10 +670,12 @@ export class DeliveryService {
       route: structuredClone(target?.route),
     });
     this.#assertRegistered(registration);
+    const styledNotice = sanitizeNotice(notice);
     try {
       const result = await adapter.sendText(id, normalized, text, {
         signal,
         ...(format === 'markdown' ? { format } : {}),
+        ...(styledNotice ? { notice: styledNotice } : {}),
       });
       if (result === false || result?.sent === false) throw deliveryError('delivery-failed');
       return { sent: true };

@@ -1752,3 +1752,96 @@ export function answeredQuestionCard({ interactionId, header, question, detail, 
   elements.push({ tag: 'div', text: markdown(t('回答已提交，对话将继续。')) });
   return cardWith(t('✅ 已回答{progress}', { progress }), elements);
 }
+
+// ── Event-notice card (severity visual split) ─────────────────────────────
+
+/**
+ * severity → 卡片 header 的模板色。取值来自官方「卡片 JSON 2.0 结构」文档：
+ * blue|wathet|turquoise|green|yellow|orange|red|carmine|violet|purple|indigo|grey|default。
+ * 完成绿、异常红、致命 carmine（更重的红）、信息蓝、停止灰；未知 severity 回落 blue。
+ */
+const NOTICE_HEADER_TEMPLATES = Object.freeze({
+  success: 'green', // 任务完成
+  warning: 'red', // 任务异常结束
+  fatal: 'carmine', // 宿主异常退出
+  info: 'blue', // 信息 / 非用户中断
+  stop: 'grey', // 宿主停止
+});
+
+/** 异常组 severity：warning=任务异常、fatal=宿主异常退出；其余都算非异常组。 */
+const NOTICE_EXCEPTION_SEVERITIES = new Set(['warning', 'fatal']);
+
+/** severity 对应的 header 模板色；未知/缺失回落 blue。 */
+export function noticeHeaderTemplate(severity) {
+  return NOTICE_HEADER_TEMPLATES[severity] ?? 'blue';
+}
+
+/** 该 severity 是否属于异常组（决定是否渲染整宽红色横幅）。 */
+export function isExceptionSeverity(severity) {
+  return NOTICE_EXCEPTION_SEVERITIES.has(severity);
+}
+
+/**
+ * 异常组横幅：整宽单列 column_set + `background_style: red`（官方 JSON 2.0
+ * 分栏属性，颜色枚举含 red），列内只放一条 markdown，内容就是宿主侧拼好的
+ * banner（粗体标题 + 原因 + 错误详情首行）。这是异常通知「大片红」的主体。
+ */
+function exceptionBanner(banner) {
+  return {
+    tag: 'column_set',
+    flex_mode: 'none',
+    // 官方颜色枚举值：红底，随客户端浅/深色主题自适应
+    background_style: 'red',
+    horizontal_spacing: 'default',
+    columns: [{
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      elements: [{ tag: 'markdown', content: banner }],
+    }],
+  };
+}
+
+/**
+ * 一条事件通知的卡片 JSON（schema 2.0），纯函数、不做分页。`notice` 全字段为
+ * 字符串：
+ * - title：卡片 header 标题，即 severity 首行（如 `⚠️[异常] 任务异常结束`）
+ * - severity：success|warning|info|stop|fatal，决定 header 模板色与是否异常组
+ * - header：字段块 markdown（工作区/会话/Session ID/首条提示词/…）
+ * - body：正文 markdown（`最终回复：…` 或 `原因：…`）
+ * - banner：异常组横幅文案（可选，仅 warning/fatal 会带；含 `**标题**` 与 `原因：…`）
+ *
+ * 异常组正文第一块是整宽红色横幅，横幅之后补 hr 再跟字段块与正文；非异常组
+ * 不出现任何红色元素，以 hr 起分隔，字段与正文顺序不变。
+ */
+export function noticeCard(notice) {
+  // ////////////////  校验参数  start  ////////////////////////////////////////////////
+  // 防御性兜底：宿主侧已做形状校验，这里只保证不会把 undefined 渲染进卡片
+  const title = typeof notice?.title === 'string' && notice.title.trim()
+    ? notice.title.trim()
+    : '任务通知';
+  const header = typeof notice?.header === 'string' ? notice.header : '';
+  const body = typeof notice?.body === 'string' ? notice.body : '';
+  const banner = typeof notice?.banner === 'string' ? notice.banner : '';
+  // ////////////////  校验参数  end  //////////////////////////////////////////////////
+  // ////////////////  核心逻辑  start  ////////////////////////////////////////////////
+  const elements = [];
+  // 异常组：整宽红色横幅紧贴 header 下方，先红后字段，视觉上一片红
+  if (isExceptionSeverity(notice?.severity) && banner) elements.push(exceptionBanner(banner));
+  if (header || body) {
+    elements.push({ tag: 'hr' });
+    if (header) elements.push({ tag: 'markdown', content: header });
+    if (body) elements.push({ tag: 'markdown', content: body });
+  }
+  // ////////////////  核心逻辑  end  //////////////////////////////////////////////////
+  // ////////////////  返回  start  ////////////////////////////////////////////////////
+  return JSON.stringify({
+    schema: '2.0',
+    header: {
+      title: plainText(title),
+      template: noticeHeaderTemplate(notice?.severity),
+    },
+    body: { elements },
+  });
+  // ////////////////  返回  end  //////////////////////////////////////////////////////
+}

@@ -5,9 +5,9 @@ import { dirname, join, resolve } from 'node:path';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 
 import {
-  crashNoticeText,
+  crashNotice,
   sendHostEventNotice,
-  shutdownNoticeText,
+  shutdownNotice,
 } from './workspace-notifier.mjs';
 
 export const HEARTBEAT_INTERVAL_MS = 30_000;
@@ -183,7 +183,12 @@ export async function reconcileHostCrashNotice(deliveryService, {
       logger.warn?.(`[dsh-im] stale heartbeat removal failed [${error?.code ?? error?.name}]`);
     }
   }
-  await sendHostEventNotice(deliveryService, 'crash', crashNoticeText(now()), { logger, guard });
+  // 崩溃通知：纯文本按历史文案发送，同时带上结构化 notice（fatal，飞书渲染
+  // ❌[致命] 红色卡片；其它渠道只读 text，内容逐字不变）。
+  const crash = crashNotice(now());
+  await sendHostEventNotice(deliveryService, 'crash', crash.text, {
+    logger, guard, notice: crash.notice,
+  });
   return true;
 }
 
@@ -234,7 +239,11 @@ export function installHostExitNotice(ctx, deliveryService, {
         logger.warn?.(`[dsh-im] clean-exit marker write failed [${error?.code ?? error?.name}]`);
       }
       try {
-        await sendHostEventNotice(deliveryService, 'shutdown', shutdownNoticeText(), { logger, guard });
+        // 停止通知：text 保持历史文案，notice（stop）让飞书渲染灰色停止卡
+        const shutdown = shutdownNotice();
+        await sendHostEventNotice(deliveryService, 'shutdown', shutdown.text, {
+          logger, guard, notice: shutdown.notice,
+        });
       } catch (error) {
         logger.warn?.(`[dsh-im] shutdown notification failed [${error?.code ?? error?.name}]`);
       }
