@@ -3,7 +3,9 @@ import { SESSION_CHANNEL_LABELS as CHANNEL_LABELS } from '../../src/channels/sha
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 // HarnessClient uses these ids for prompts and steering, independently of
 // context enhancement. Read the durable source, never the message's text.
-const IM_RPC_ID = new RegExp(`^(${Object.keys(CHANNEL_LABELS).join('|')})-(?:steer-)?${UUID}$`, 'u');
+// Shared verbatim with the bot-session registry: a match is the authoritative
+// proof that this user message arrived through an IM channel.
+export const IM_RPC_ID = new RegExp(`^(${Object.keys(CHANNEL_LABELS).join('|')})-(?:steer-)?${UUID}$`, 'u');
 const LEGACY_SESSION_ID = new RegExp(`^(${Object.keys(CHANNEL_LABELS).join('|')})-.+`, 'u');
 
 function eventsOf(session) {

@@ -56,6 +56,65 @@ export function botSessionOf(summary, askingIds = []) {
   };
 }
 
+/** Summary fields the bot-channel fallback walks: parent link, work kind. */
+function fallbackProfile(summary) {
+  const sessionId = summary?.sessionId ?? summary?.id;
+  const parentSessionId = summary?.parentSessionId;
+  return {
+    sessionId: typeof sessionId === 'string' && sessionId ? sessionId : null,
+    parentSessionId: typeof parentSessionId === 'string' && parentSessionId
+      ? parentSessionId
+      : null,
+    // Subagents are internal work; a blank Session has no provenance yet.
+    internal: summary?.origin === 'subagent' || summary?.blank === true,
+  };
+}
+
+function sessionTitle(summary) {
+  const rawTitle = summary?.projections?.values?.title;
+  if (typeof rawTitle !== 'string' || !rawTitle.trim()) return null;
+  // Same display rule as botSessionOf: the prefix identifies the channel, the
+  // readable name is the title without it.
+  return parseSessionChannelTitle(rawTitle)?.title ?? rawTitle.trim();
+}
+
+function entryOf(summary, channel, asking) {
+  const sessionId = summary?.sessionId ?? summary?.id;
+  return {
+    sessionId,
+    channel,
+    title: sessionTitle(summary),
+    updatedAt: Number.isFinite(summary?.updatedAt) ? summary.updatedAt : null,
+    running: summary?.running === true,
+    asking: typeof asking?.has === 'function' ? asking.has(sessionId) : false,
+  };
+}
+
+/**
+ * Memoized parentSessionId walk with a cycle guard. A Session inherits the
+ * channel of its nearest recognized ancestor, so a fork of a fork still
+ * resolves; the per-node cache keeps long chains from rescanning.
+ */
+function parentChannelResolver(profiles, known) {
+  const memo = new Map();
+  const resolve = (sessionId, seen = new Set()) => {
+    if (memo.has(sessionId)) return memo.get(sessionId);
+    if (seen.has(sessionId)) return null;
+    seen.add(sessionId);
+    let channel = null;
+    const profile = profiles.get(sessionId);
+    if (profile && !profile.internal) {
+      if (known.has(sessionId)) channel = known.get(sessionId);
+      else if (profile.parentSessionId) {
+        channel = resolve(profile.parentSessionId, seen);
+      }
+    }
+    memo.set(sessionId, channel);
+    return channel;
+  };
+  return resolve;
+}
+
 function newestFirst(left, right) {
   return (right.updatedAt ?? 0) - (left.updatedAt ?? 0);
 }
@@ -69,14 +128,41 @@ function askingIdSet(askingIds) {
  * hidden the way the DSH sidebar hides them, and a Workspace with no bot
  * Session is left out instead of rendering an empty block. Sessions whose
  * directory was never registered keep their own last block.
+ *
+ * `registry` (optional) is the durable bot-session archive with a synchronous
+ * `channelOf(sessionId)`. First pass keeps the exact title/id recognition;
+ * summaries it cannot classify get one fallback: an archived IM RPC hit, or a
+ * parentSessionId chain that reaches a recognized bot Session. Subagents and
+ * blank Sessions never fall through — internal work stays out of the panel.
+ * Every other grouping, archive, and ordering rule is unchanged.
  */
-export function groupBotSessions(baseline, summaries, askingIds = []) {
+export function groupBotSessions(baseline, summaries, askingIds = [], registry = null) {
   const asking = askingIdSet(askingIds);
   const archived = new Set(Array.isArray(baseline?.archivedSessionIds) ? baseline.archivedSessionIds : []);
+  const list = Array.isArray(summaries) ? summaries : [];
   const bySession = new Map();
-  for (const summary of Array.isArray(summaries) ? summaries : []) {
+  const known = new Map();
+  const profiles = new Map();
+  for (const summary of list) {
     const entry = botSessionOf(summary, asking);
-    if (entry) bySession.set(entry.sessionId, entry);
+    if (entry) {
+      bySession.set(entry.sessionId, entry);
+      known.set(entry.sessionId, entry.channel);
+    }
+    const profile = fallbackProfile(summary);
+    if (profile.sessionId) profiles.set(profile.sessionId, profile);
+  }
+  const resolveParentChannel = registry ? parentChannelResolver(profiles, known) : null;
+  for (const summary of list) {
+    const profile = fallbackProfile(summary);
+    if (!profile.sessionId || bySession.has(profile.sessionId) || profile.internal) continue;
+    const channel = registry?.channelOf?.(profile.sessionId)
+      ?? resolveParentChannel?.(profile.parentSessionId)
+      ?? null;
+    if (!channel) continue;
+    const entry = entryOf(summary, channel, asking);
+    bySession.set(entry.sessionId, entry);
+    known.set(entry.sessionId, entry.channel);
   }
   const claimed = new Set();
   const groups = [];
@@ -106,7 +192,7 @@ export function groupBotSessions(baseline, summaries, askingIds = []) {
   return groups;
 }
 
-export function createBotSessionsHandler(ctx, { api } = {}) {
+export function createBotSessionsHandler(ctx, { api, registry } = {}) {
   return async (endpoint, payload, signal) => {
     if (endpoint !== BOT_SESSIONS_ENDPOINTS.list || !isRecord(payload) || Object.keys(payload).length > 0) {
       return {
@@ -123,7 +209,7 @@ export function createBotSessionsHandler(ctx, { api } = {}) {
       // Test doubles may not carry the asking projection; a missing method is an
       // empty set, never a crash.
       const askingIds = typeof rpc.askingSessionIds === 'function' ? rpc.askingSessionIds() : [];
-      const groups = groupBotSessions(baseline, sessionList?.items, askingIds);
+      const groups = groupBotSessions(baseline, sessionList?.items, askingIds, registry ?? null);
       return {
         ok: true,
         value: {
@@ -144,11 +230,11 @@ export function createBotSessionsHandler(ctx, { api } = {}) {
   };
 }
 
-export function installBotSessionsRpc(ctx, { authority, api } = {}) {
+export function installBotSessionsRpc(ctx, { authority, api, registry } = {}) {
   return registerManagementRpc(
     ctx,
     BOT_SESSIONS_RPC_CHANNEL,
-    createBotSessionsHandler(ctx, { api }),
+    createBotSessionsHandler(ctx, { api, registry }),
     { authority: resolveRpcAuthority(authority) },
   );
 }

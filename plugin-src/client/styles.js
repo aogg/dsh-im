@@ -727,9 +727,23 @@ const CSS = String.raw`
 .dim-botSessionCopy strong { overflow: hidden; color: var(--dsw-alias-label-primary, #1f2329); font-size: 13px; line-height: 19px; font-weight: 560; text-overflow: ellipsis; white-space: nowrap; }
 .dim-botSessionMeta { display: flex; align-items: center; gap: 8px; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 11px; line-height: 16px; }
 .dim-botSessionTime { padding-left: 8px; border-left: 1px solid var(--dsw-alias-border-l1, #eef0f3); }
-.dim-botSessionRunning { display: inline-flex; align-items: center; gap: 5px; padding: 2px 8px; border-radius: 999px; color: var(--dsw-alias-state-success-primary, #20a162); background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 12%, transparent); font-size: 11px; line-height: 17px; font-weight: 560; white-space: nowrap; }
-.dim-botSessionRunning::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
-.dim-botSessionAsking { color: var(--dsw-alias-state-warn-primary, #d97706); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 12%, transparent); }
+.dim-botSessionState { display: inline-flex; align-items: center; gap: 5px; flex: none; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 11px; line-height: 17px; font-weight: 560; white-space: nowrap; }
+.dim-botSessionState[data-asking="true"] { color: var(--dsw-alias-state-warn-primary, #d97706); }
+/* Official DSH StateDot "ongoing": a 14px two-circle spinner — a 25% track
+   plus a dash-animated arc — inside one rotating group (transform-origin
+   center), colored by the tertiary label alias. */
+.dim-stateSpinner { display: block; flex: none; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-stateSpinnerMotion { transform-origin: center; animation: dim-stateSpinner-rotate 1.5s linear infinite; }
+.dim-stateSpinnerTrack { opacity: .25; }
+.dim-stateSpinnerArc { stroke-dasharray: 12 150; animation: dim-stateSpinner-dash 1.5s ease-in-out infinite; }
+@keyframes dim-stateSpinner-rotate { to { transform: rotate(360deg); } }
+@keyframes dim-stateSpinner-dash { 0% { stroke-dasharray: 12 150; stroke-dashoffset: 0; } 50% { stroke-dasharray: 24 150; stroke-dashoffset: -6; } 100% { stroke-dasharray: 12 150; stroke-dashoffset: 0; } }
+@media (prefers-reduced-motion: reduce) { .dim-stateSpinnerMotion, .dim-stateSpinnerArc { animation: none; } }
+/* Official DSH StateDot "warning" shape: a 10px container whose ::after core
+   fills all but a 20% inset, colored by the warn state alias. Named apart from
+   .dim-panel .dim-stateDot so the two indicators never restyle each other. */
+.dim-botSessionStateDot { position: relative; display: inline-block; flex: none; width: 10px; height: 10px; color: var(--dsw-alias-state-warn-primary, #d97706); }
+.dim-botSessionStateDot::after { content: ''; position: absolute; inset: 20%; border-radius: 50%; background: currentColor; }
 .dim-botSessionWorkspace { min-width: 0; overflow: hidden; padding-left: 8px; border-left: 1px solid var(--dsw-alias-border-l1, #eef0f3); text-overflow: ellipsis; white-space: nowrap; }
 .dim-botSessionRunningEmpty { margin: 4px 16px 14px 29px; padding: 2px 0 2px 14px; border-left: 2px solid var(--dsw-alias-border-l2, #e5e6eb); color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 12px; line-height: 18px; }
 .dim-botSessionGroupRunning.dim-botSessionGroup { border-color: color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 30%, var(--dsw-alias-border-l2, #e5e6eb)); }

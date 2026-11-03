@@ -1,0 +1,185 @@
+import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname } from 'node:path';
+
+import { IM_RPC_ID } from './session-title-prefix.mjs';
+
+/** Entries kept before the oldest `lastSeen` is evicted on write. */
+export const BOT_SESSION_REGISTRY_LIMIT = 5000;
+const FLUSH_DEBOUNCE_MS = 500;
+
+function isRecord(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * A durable "this Session once spoke through an IM channel" archive. Title
+ * prefixes only survive while the title survives: a Web fork (重新运行/编辑
+ * 重发) inherits neither the prefixed title nor the channel-shaped id, so its
+ * bot origin is otherwise invisible to the Session list. The registry mirrors
+ * the one authoritative signal — an accepted `user/message` whose
+ * `source.rpcId` matches the IM RPC id — into `$DSH_HOME/integrations/dsh-im/
+ * bot-sessions.json`, so grouping can still attribute the Session later.
+ *
+ * Lookups are synchronous by design: grouping runs inside a synchronous pure
+ * function and the archive is small (≤5000 entries), so the lazy load is one
+ * blocking read on first access. Writes stay asynchronous and collapse into a
+ * single atomic tmp+rename per debounce window.
+ */
+export function createBotSessionRegistry({ file, logger = console } = {}) {
+  if (typeof file !== 'string' || !file) {
+    throw new TypeError('The bot session registry needs a storage file path');
+  }
+  const sessions = new Map();
+  let loaded = false;
+  let dirty = false;
+  let closed = false;
+  let flushTimer;
+  // Serialized so two flushes can never interleave their tmp files; a failed
+  // write is logged once and the next schedule retries the whole snapshot.
+  let writing = Promise.resolve();
+
+  const warn = (error) => {
+    logger?.warn?.('[dsh-im] bot session registry:', error?.message ?? error);
+  };
+
+  const ensureLoaded = () => {
+    if (loaded) return;
+    loaded = true;
+    let raw;
+    try { raw = readFileSync(file, 'utf8'); }
+    catch (error) {
+      // A missing file is the empty registry; other read damage degrades to
+      // empty too — losing a channel attribution must never break listing.
+      if (error.code !== 'ENOENT') warn(error);
+      return;
+    }
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch (error) { warn(error); return; }
+    if (parsed?.version !== 1 || !isRecord(parsed.sessions)) {
+      warn(new Error(`Ignoring unrecognized bot session registry at ${file}`));
+      return;
+    }
+    for (const [sessionId, entry] of Object.entries(parsed.sessions)) {
+      if (!isRecord(entry) || typeof entry.channel !== 'string' || !entry.channel) continue;
+      const lastSeen = Number(entry.lastSeen);
+      sessions.set(sessionId, {
+        channel: entry.channel,
+        lastSeen: Number.isFinite(lastSeen) ? lastSeen : 0,
+      });
+    }
+  };
+
+  const evict = () => {
+    while (sessions.size > BOT_SESSION_REGISTRY_LIMIT) {
+      let oldest;
+      for (const [sessionId, entry] of sessions) {
+        if (!oldest || entry.lastSeen < oldest[1].lastSeen) oldest = [sessionId, entry];
+      }
+      sessions.delete(oldest[0]);
+    }
+  };
+
+  const persist = async () => {
+    if (!dirty) return;
+    const snapshot = { version: 1, sessions: Object.fromEntries(sessions) };
+    dirty = false;
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    const temporary = `${file}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, `${JSON.stringify(snapshot, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+      await rename(temporary, file);
+    } finally {
+      await rm(temporary, { force: true }).catch(warn);
+    }
+  };
+
+  const write = () => {
+    writing = writing.then(persist, () => {}).then(() => {}, warn);
+    return writing;
+  };
+
+  const scheduleFlush = () => {
+    if (flushTimer !== undefined || closed) return;
+    // Every record inside one debounce window merges into a single write.
+    flushTimer = setTimeout(() => {
+      flushTimer = undefined;
+      write();
+    }, FLUSH_DEBOUNCE_MS);
+  };
+
+  return {
+    record(sessionId, channel) {
+      if (typeof sessionId !== 'string' || !sessionId
+        || typeof channel !== 'string' || !channel) return false;
+      ensureLoaded();
+      const previous = sessions.get(sessionId);
+      if (previous) {
+        previous.lastSeen = Date.now();
+        if (previous.channel !== channel) previous.channel = channel;
+      } else {
+        sessions.set(sessionId, { channel, lastSeen: Date.now() });
+        evict();
+      }
+      dirty = true;
+      scheduleFlush();
+      return true;
+    },
+    channelOf(sessionId) {
+      ensureLoaded();
+      return sessions.get(sessionId)?.channel ?? null;
+    },
+    /** A `sessionId → channel` copy for callers that snapshot the archive. */
+    channelMap() {
+      ensureLoaded();
+      return new Map([...sessions].map(([sessionId, entry]) => [sessionId, entry.channel]));
+    },
+    flush() {
+      if (flushTimer !== undefined) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
+      return write();
+    },
+    close() {
+      if (closed) return writing;
+      closed = true;
+      if (flushTimer !== undefined) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
+      return write();
+    },
+    whenIdle() {
+      return writing;
+    },
+  };
+}
+
+/**
+ * Watch every Session event for the IM RPC ids the title decorator also keys
+ * on, and archive the match. Same global listener shape as
+ * installSessionTitlePrefix; the returned registry cleans up through
+ * ctx.effect() where the Host supports it.
+ */
+export function installBotSessionRegistry(ctx, options = {}) {
+  if (typeof ctx?.on !== 'function') {
+    throw new TypeError('The bot session registry requires Host events');
+  }
+  const registry = createBotSessionRegistry(options);
+  const disposeEvent = ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'user/message' || event.data?.source?.kind !== 'user') return;
+    const channel = IM_RPC_ID.exec(event.data.source.rpcId)?.[1];
+    if (channel) registry.record(session?.id ?? session?.sessionId, channel);
+  }, { global: true });
+  const close = () => {
+    disposeEvent?.();
+    registry.close();
+  };
+  if (typeof ctx.effect === 'function') {
+    ctx.effect(() => close, 'dsh-im: bot session channel registry');
+  }
+  return registry;
+}

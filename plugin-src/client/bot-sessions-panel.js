@@ -87,6 +87,36 @@ function SessionLogo({ channel }) {
   }, h(Glyph, { size: 13 }));
 }
 
+/**
+ * The running indicator the official DSH sidebar shows: a 14px two-circle
+ * SVG spinner (a 25%-opacity track plus a dash-animated arc inside one
+ * rotating group), colored by the tertiary label alias. Same geometry and
+ * keyframes as the DSH client StateDot `ongoing` state.
+ */
+function StateSpinnerIcon({ size = 14 } = {}) {
+  const circle = { cx: 12, cy: 12, r: 9.5, fill: 'none', stroke: 'currentColor', 'stroke-width': 2, 'stroke-linecap': 'round' };
+  return h('svg', {
+    className: 'dim-stateSpinner',
+    width: size,
+    height: size,
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    'aria-hidden': 'true',
+  },
+    h('g', { className: 'dim-stateSpinnerMotion' },
+      h('circle', { className: 'dim-stateSpinnerTrack', ...circle }),
+      h('circle', { className: 'dim-stateSpinnerArc', ...circle })));
+}
+
+/** The official `warning` StateDot: a 10px container with a 60% core. */
+function StateWarningDot() {
+  return h('span', {
+    className: 'dim-botSessionStateDot',
+    'data-state': 'warning',
+    'aria-hidden': 'true',
+  });
+}
+
 function channelLabel(channel) {
   const label = CHANNEL_META[channel]?.[2];
   return label ? localizeText(label) : (channel ?? '');
@@ -124,10 +154,11 @@ function SessionRow({ session, openSession }) {
         time ? h('span', { className: 'dim-botSessionTime' }, time) : null)),
     session.running
       ? h('span', {
-          className: session.asking
-            ? 'dim-botSessionRunning dim-botSessionAsking'
-            : 'dim-botSessionRunning',
-        }, localizeText(session.asking ? '提问中' : '运行中'))
+          className: 'dim-botSessionState',
+          ...(session.asking ? { 'data-asking': 'true' } : {}),
+        },
+          session.asking ? h(StateWarningDot) : h(StateSpinnerIcon),
+          h('span', null, localizeText(session.asking ? '提问中' : '运行中')))
       : null);
 }
 
@@ -166,9 +197,9 @@ function GroupBlock({ group, openSession }) {
 /**
  * The block above every Workspace group listing the sessions that are running
  * right now — including the ones suspended on an unanswered question, which
- * carry the orange `提问中` badge. Same skeleton as a Workspace block, but the
- * count is the whole list and an empty list still renders, with a quiet line
- * instead of rows.
+ * carry the warning dot and the `提问中` label. Same skeleton as a Workspace
+ * block, but the count is the whole list and an empty list still renders, with
+ * a quiet line instead of rows.
  */
 function RunningBlock({ sessions, openSession }) {
   return h('section', {
@@ -177,14 +208,7 @@ function RunningBlock({ sessions, openSession }) {
   },
     h('header', { className: 'dim-botSessionGroupHead' },
       h('span', { className: 'dim-botSessionGroupIcon', 'aria-hidden': 'true' },
-        h('svg', { width: 16, height: 16, viewBox: '0 0 16 16', fill: 'none' },
-          h('path', {
-            d: 'M1.75 8h2.9l1.6-4.1 2.6 8.2 1.6-4.1h3.8',
-            stroke: 'currentColor',
-            'stroke-width': 1.2,
-            'stroke-linecap': 'round',
-            'stroke-linejoin': 'round',
-          }))),
+        h(StateSpinnerIcon, { size: 16 })),
       h('div', { className: 'dim-botSessionGroupCopy' },
         h('strong', null, '运行中')),
       h('span', { className: 'dim-botSessionGroupCount' },

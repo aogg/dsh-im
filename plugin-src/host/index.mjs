@@ -1,4 +1,6 @@
 import { installGroupHistoryTools } from '../../src/channels/shared/group-history-access.mjs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { apply as applyDingtalk } from './channels/dingtalk/index.mjs';
 import { apply as applyDiscord } from './channels/discord/index.mjs';
 import { apply as applyOffice } from './channels/office/index.mjs';
@@ -27,6 +29,7 @@ import { installInjectedContext } from './injected-context.mjs';
 import { installSessionSyncCoordinator } from './session-sync-coordinator.mjs';
 import { installWorkspaceNotifier, scheduleStartupNotice } from './workspace-notifier.mjs';
 import { installSessionTitlePrefix } from './session-title-prefix.mjs';
+import { installBotSessionRegistry } from './bot-session-registry.mjs';
 import { installBotSessionsRpc } from './bot-sessions-rpc.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
 
@@ -169,6 +172,9 @@ export function createImHostPlugin(internals = {}) {
     // command menu a platform stores is already in the interface language.
     const hostLanguage = startHostLanguage(ctx, config);
     await hostLanguage?.ready;
+    const logger = typeof ctx?.logger === 'function'
+      ? ctx.logger(name)
+      : (ctx?.logger ?? console);
     const startTitlePrefix = (titleCtx) => {
       // The installer owns its cleanup through ctx.effect(). Cordis startup
       // callbacks must not return its controller object as an effect.
@@ -177,6 +183,24 @@ export function createImHostPlugin(internals = {}) {
           ? titleCtx.logger('dsh-im:session-title') : (titleCtx?.logger ?? console),
       });
     };
+    // The archive that lets the Session list still recognize a channel-created
+    // Session after a Web re-run fork stripped the prefixed title. It mirrors
+    // the title decorator's event judgment and its dshHome JSON conventions;
+    // like the Session sync coordinator it listens on the activation context.
+    let botSessionRegistry = null;
+    if (typeof ctx?.on === 'function') {
+      try {
+        botSessionRegistry = installBotSessionRegistry(ctx, {
+          file: join(
+            resolve(config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')),
+            'integrations', 'dsh-im', 'bot-sessions.json',
+          ),
+          logger,
+        });
+      } catch (error) {
+        logger.error?.('[dsh-im] failed to activate the bot session registry; channel origins fall back to titles only', error);
+      }
+    }
     if (typeof ctx?.inject === 'function') {
       ctx.inject(['sessions'], startTitlePrefix);
     } else if (ctx?.sessions && typeof ctx.on === 'function') {
@@ -191,9 +215,6 @@ export function createImHostPlugin(internals = {}) {
       installOutboundArtifactTool(ctx);
       installGroupHistoryTools(ctx);
     }
-    const logger = typeof ctx?.logger === 'function'
-      ? ctx.logger(name)
-      : (ctx?.logger ?? console);
     try {
       startInjectedContext(ctx, { logger });
     } catch (error) {
@@ -242,7 +263,8 @@ export function createImHostPlugin(internals = {}) {
       try {
         // The settings page groups bot Sessions by Workspace, so the list comes
         // from the same Workspace and Session projections the DSH sidebar reads.
-        startBotSessions(ctx, { authority: config.rpcAuthority });
+        // The registry adds the archived channel origins for forked Sessions.
+        startBotSessions(ctx, { authority: config.rpcAuthority, registry: botSessionRegistry });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate bot session listing; continuing with channels', error);
       }
