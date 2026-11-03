@@ -74,7 +74,13 @@ test('a never-settling channel cannot block the notification lifecycle', async (
       if (kind === 'session/event') sessionEventHandlers.push(handler);
       return () => {};
     },
-    effect(dispose, label) { effects.push({ dispose, label }); },
+    // 对齐真实 cordis：setup 立即执行、返回值才是 fiber dispose 时的 teardown。
+    // 旧桩把 setup 本身当 teardown 存着（收尾时调用它只会再次返回函数），
+    // 心跳定时器因此没被停掉，会在 t.after 删目录时继续往 integrations/ 写文件
+    // → 偶发 ENOTEMPTY。改成正确语义后收尾能真正停心跳。
+    effect(setup, label) {
+      effects.push({ dispose: typeof setup === 'function' ? setup() : setup, label });
+    },
   };
   const processLike = fakeProcess();
 
