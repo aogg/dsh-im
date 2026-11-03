@@ -131,6 +131,9 @@ test('bot Sessions render as one block per Workspace below the running block', a
   const runningBlock = runningBlockOf(renderer);
   assert.match(textOf(runningBlock), /运行中/);
   assert.match(textOf(runningBlock), /1 个会话/);
+  // The running block header carries the same official spinner as its rows.
+  assert.equal(runningBlock.findAll((node) => node.type === 'svg'
+    && node.props.className === 'dim-stateSpinner').length >= 1, true);
   // The running row shows the workspace it belongs to next to the channel.
   assert.equal(
     runningBlock.findAll((node) => node.type === 'span'
@@ -181,13 +184,46 @@ test('a session waiting for an answer carries the asking badge in the running bl
   t.after(() => renderer.unmount());
 
   const runningBlock = runningBlockOf(renderer);
-  const badges = runningBlock.findAll((node) => node.type === 'span'
-    && typeof node.props.className === 'string'
-    && node.props.className.includes('dim-botSessionRunning'));
-  assert.deepEqual(badges.map((node) => [node.props.className, textOf(node)]), [
-    ['dim-botSessionRunning dim-botSessionAsking', '提问中'],
-    ['dim-botSessionRunning', '运行中'],
+  const states = runningBlock.findAll((node) => node.type === 'span'
+    && node.props.className === 'dim-botSessionState');
+  assert.deepEqual(states.map((node) => [node.props.className, node.props['data-asking'] ?? null]), [
+    ['dim-botSessionState', 'true'],
+    ['dim-botSessionState', null],
   ]);
+
+  const runningState = states.find((node) => node.props['data-asking'] !== 'true');
+  const askingState = states.find((node) => node.props['data-asking'] === 'true');
+  // The running row shows the official DSH spinner: one rotating group with a
+  // 25%-opacity track circle and a dash-animated arc circle.
+  const spinner = runningState.find((node) => node.type === 'svg'
+    && node.props.className === 'dim-stateSpinner');
+  assert.equal(spinner.props.width, 14);
+  assert.equal(spinner.props.viewBox, '0 0 24 24');
+  const group = spinner.find((node) => node.type === 'g'
+    && node.props.className === 'dim-stateSpinnerMotion');
+  const circles = group.findAll((node) => node.type === 'circle');
+  assert.deepEqual(circles.map((node) => node.props.className), [
+    'dim-stateSpinnerTrack',
+    'dim-stateSpinnerArc',
+  ]);
+  for (const circle of circles) {
+    assert.equal(circle.props.r, 9.5);
+    assert.equal(circle.props.stroke, 'currentColor');
+    assert.equal(circle.props['stroke-width'], 2);
+  }
+  assert.match(textOf(runningState), /运行中/);
+
+  // The asking row shows the official warning StateDot: a 10px container whose
+  // ::after core carries the warn color.
+  const askingDot = askingState.find((node) => node.type === 'span'
+    && node.props.className === 'dim-botSessionStateDot');
+  assert.equal(askingDot.props['data-state'], 'warning');
+  assert.match(textOf(askingState), /提问中/);
+  assert.equal(
+    askingState.findAll((node) => node.type === 'svg').length,
+    0,
+    'an asking session shows the warning dot, never the spinner',
+  );
 });
 
 test('zero running sessions keeps the block with a quiet line', async (t) => {

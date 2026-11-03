@@ -112,6 +112,124 @@ test('Sessions outside every Workspace keep a last, newest-first block', () => {
   );
 });
 
+test('a fork without the title prefix is recovered through the registry archive', () => {
+  // A Web re-run fork keeps neither the prefixed title nor the channel id.
+  const forked = summary('session-1', '重新运行的任务', { parentSessionId: 'gone' });
+  const registry = { channelOf: (id) => (id === 'session-1' ? 'feishu' : null) };
+  const groups = groupBotSessions({ items: [] }, [forked], [], registry);
+  assert.deepEqual(groups[0].sessions.map((session) => session.sessionId), ['session-1']);
+  assert.deepEqual(
+    groups[0].sessions[0],
+    {
+      sessionId: 'session-1',
+      channel: 'feishu',
+      title: '重新运行的任务',
+      updatedAt: 1_700_000_000_000,
+      running: false,
+      asking: false,
+    },
+  );
+
+  // A prefixed title is still stripped for display, and running/asking survive.
+  const running = summary('session-2', '飞书 · 续跑', { running: true });
+  const groupsWithPrefix = groupBotSessions({ items: [] }, [running], ['session-2'], {
+    channelOf: (id) => (id === 'session-2' ? 'feishu' : null),
+  });
+  assert.deepEqual(
+    groupsWithPrefix[0].sessions[0],
+    {
+      sessionId: 'session-2',
+      channel: 'feishu',
+      title: '续跑',
+      updatedAt: 1_700_000_000_000,
+      running: true,
+      asking: true,
+    },
+  );
+});
+
+test('the parentSessionId chain attributes a fork through two levels', () => {
+  const registry = { channelOf: () => null };
+  const origin = summary('origin', '微信 · 原始会话');
+  const midFork = summary('mid', '一次编辑重发', { parentSessionId: 'origin' });
+  const deepFork = summary('deep', '再跑一次', { parentSessionId: 'mid' });
+  const groups = groupBotSessions({ items: [] }, [deepFork, midFork, origin], [], registry);
+  assert.deepEqual(
+    groups[0].sessions
+      .map((session) => [session.sessionId, session.channel])
+      .sort(([left], [right]) => left.localeCompare(right)),
+    [['deep', 'weixin'], ['mid', 'weixin'], ['origin', 'weixin']],
+  );
+
+  // A cycle in the parent links must not hang or misattribute.
+  const loopA = summary('loop-a', '环 A', { parentSessionId: 'loop-b' });
+  const loopB = summary('loop-b', '环 B', { parentSessionId: 'loop-a' });
+  const looped = groupBotSessions({ items: [] }, [loopA, loopB], [], registry);
+  assert.deepEqual(looped, []);
+});
+
+test('subagents and blank Sessions never fall through to the panel', () => {
+  const registry = { channelOf: (id) => (id === 'sub' || id === 'blank' ? 'feishu' : null) };
+  const groups = groupBotSessions({ items: [] }, [
+    summary('sub', '内部子任务', { origin: 'subagent' }),
+    summary('blank', undefined, { blank: true }),
+  ], [], registry);
+  assert.deepEqual(groups, []);
+});
+
+test('a registry hit cannot resurrect an archived Session', () => {
+  const registry = { channelOf: (id) => (id === 'archived-fork' ? 'qq' : null) };
+  const groups = groupBotSessions(
+    {
+      archivedSessionIds: ['archived-fork'],
+      items: [{ workspaceId: 'w1', title: '报表', path: '/code/reports', sessionIds: ['archived-fork'] }],
+    },
+    [summary('archived-fork', '已归档的重跑')],
+    [],
+    registry,
+  );
+  assert.deepEqual(groups, []);
+});
+
+test('the handler receives the registry so forks land in the Workspace groups', async () => {
+  const api = {
+    workspace: {
+      list: async () => ({
+        result: {
+          ok: true,
+          value: {
+            items: [{ workspaceId: 'w1', title: '报表', path: '/code/reports', sessionIds: ['fork'] }],
+            archivedSessionIds: [],
+          },
+        },
+      }),
+    },
+    sessions: {
+      list: async () => ({
+        result: {
+          ok: true,
+          value: {
+            items: [summary('fork', '重新运行的任务', { running: true })],
+          },
+        },
+      }),
+    },
+  };
+  const registry = { channelOf: (id) => (id === 'fork' ? 'dingtalk' : null) };
+  const handler = createBotSessionsHandler({}, { api, registry });
+  const result = await handler(BOT_SESSIONS_ENDPOINTS.list, {});
+  assert.equal(result.ok, true);
+  assert.deepEqual(
+    result.value.groups[0].sessions.map((session) => [session.sessionId, session.channel, session.running]),
+    [['fork', 'dingtalk', true]],
+  );
+
+  // No registry stays tolerated: the list simply loses the forked entry.
+  const bare = await createBotSessionsHandler({}, { api })(BOT_SESSIONS_ENDPOINTS.list, {});
+  assert.equal(bare.ok, true);
+  assert.deepEqual(bare.value.groups, []);
+});
+
 test('the handler reads the DSH Workspace and Session projections', async () => {
   const calls = [];
   const api = {
