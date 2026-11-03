@@ -238,6 +238,10 @@ export async function scheduleStartupNotice(deliveryService, {
   // A startup belongs to a freshly booted host; a later plugin reload must
   // stay silent, so the uptime gate comes before any lookup.
   if (!(uptime() < STARTUP_UPTIME_LIMIT_SECONDS)) return null;
+  const waitOnce = () => new Promise((resolve) => {
+    const timer = setTimer(resolve, delayMs);
+    if (unrefTimer && typeof timer?.unref === 'function') timer.unref();
+  });
   let targets;
   try {
     targets = await deliveryService.listStartupNotificationTargets();
@@ -245,12 +249,25 @@ export async function scheduleStartupNotice(deliveryService, {
     logger.warn?.(`[dsh-im] ignored startup notification lookup failure [${error?.code ?? error?.name}]`);
     return null;
   }
-  if (targets.length === 0) return null;
+  // The notification block starts BEFORE the channels mount their adapters, so
+  // an empty first lookup usually means "channels still connecting", not
+  // "nobody subscribed". Wait once — the same unref'd delay the send pass
+  // already uses — and look again; still empty means nobody checked the
+  // startup event and the notice stays silent. One retry, no error paths.
+  let waited = false;
+  if (targets.length === 0) {
+    await waitOnce();
+    waited = true;
+    try {
+      targets = await deliveryService.listStartupNotificationTargets();
+    } catch (error) {
+      logger.warn?.(`[dsh-im] ignored startup notification lookup failure [${error?.code ?? error?.name}]`);
+      return null;
+    }
+    if (targets.length === 0) return null;
+  }
   const text = startupNoticeText();
-  await new Promise((resolve) => {
-    const timer = setTimer(resolve, delayMs);
-    if (unrefTimer && typeof timer?.unref === 'function') timer.unref();
-  });
+  if (!waited) await waitOnce();
   const admitted = guard
     ? targets.filter((match) => guard.admit(match.botId, match.targetId))
     : targets;

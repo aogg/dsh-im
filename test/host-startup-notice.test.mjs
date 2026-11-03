@@ -156,7 +156,7 @@ test('a failing host lifecycle installation cannot break activation either', asy
   assert.deepEqual(fixture.channels, CHANNELS.map(([channel]) => channel),
     '生命周期安装失败时通道照常激活');
   assert.equal(fixture.errors.length, 1);
-  assert.match(fixture.errors[0][0], /failed to activate Session sync/u);
+  assert.match(fixture.errors[0][0], /failed to activate notifications before channel startup/u);
   assert.equal(fixture.errors[0][1]?.message, 'lifecycle exploded');
   assert.equal(startupNotices.length, 0,
     '同一安装点已失败，启动通知不应再被排定');
@@ -177,7 +177,7 @@ test('a failing notifier installation cannot break activation or reach the start
   assert.deepEqual(fixture.channels, CHANNELS.map(([channel]) => channel),
     'notifier 安装失败时通道照常激活');
   assert.equal(fixture.errors.length, 1);
-  assert.match(fixture.errors[0][0], /failed to activate Session sync/u);
+  assert.match(fixture.errors[0][0], /failed to activate notifications before channel startup/u);
   assert.equal(fixture.errors[0][1]?.message, 'notifier exploded');
   assert.equal(startupNotices.length, 0,
     '安装点已失败，启动通知不应再被排定');
@@ -196,6 +196,6 @@ test('a synchronous scheduleStartupNotice failure cannot break activation either
 
   assert.deepEqual(fixture.channels, CHANNELS.map(([channel]) => channel));
   assert.equal(fixture.errors.length, 1);
-  assert.match(fixture.errors[0][0], /failed to activate Session sync/u);
+  assert.match(fixture.errors[0][0], /failed to activate notifications before channel startup/u);
   assert.equal(fixture.errors[0][1]?.message, 'startup scheduling exploded');
 });

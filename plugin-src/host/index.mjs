@@ -150,6 +150,53 @@ export function createImHostPlugin(internals = {}) {
           listBots: () => deliveryService.listBots(),
         }));
       }
+      // The notification infrastructure must never wait behind the channel
+      // startup join: activateChannels reaches the ctx.on block only after
+      // every channel start settles, so a single channel that never settles —
+      // or any failure raised at the join itself — used to silently swallow
+      // the whole notification lifecycle (heartbeat, clean-exit marker,
+      // startup greeting included) with zero log output. Everything below is
+      // local-first and independent of channel readiness: the heartbeat and
+      // the exit marker are plain files under dshHome, the notifier subscribes
+      // to Host session events that fire on their own schedule, and the
+      // startup notice is a guarded best-effort send that fails soft (with one
+      // short delayed re-lookup) while the channel adapters are still mounting.
+      const notificationLogger = typeof ctx?.logger === 'function'
+        ? ctx.logger(name)
+        : (ctx?.logger ?? console);
+      if (typeof ctx?.on === 'function') {
+        try {
+          // One rate/merge guard shared by turn notifications and the host
+          // lifecycle notices; thresholds come from the plugin config with
+          // built-in defaults (5 notices per bot+target per minute, same error
+          // merged for 5 minutes).
+          const guard = createNotificationGuard(config.notificationLimits ?? undefined);
+          const notifier = startWorkspaceNotifier(ctx, deliveryService, {
+            logger: notificationLogger,
+            inputScope: ctx.root ?? ctx,
+            guard,
+          });
+          // The Host question waterfall reaches the notifier through the
+          // service, which is created before the channels and stays the same
+          // object for their whole lifetime.
+          deliveryService.workspaceQuestions = notifier;
+          // Host lifecycle: crash reconciliation reads the previous boot's
+          // heartbeat (and clean-exit marker) before this boot writes its own,
+          // then the heartbeat proves liveness and SIGTERM/SIGINT send the
+          // stop notice under a hard ceiling.
+          startHostLifecycle(ctx, deliveryService, { logger: notificationLogger, config, guard });
+          // Best-effort one-shot: a freshly booted DSH host may greet the bots
+          // that checked the startup event. Fire-and-forget; it never throws —
+          // the outer catch only keeps an unexpected rejection from becoming
+          // an unhandled one.
+          startStartupNotice(deliveryService, { logger: notificationLogger, guard })
+            .catch((error) => notificationLogger.warn?.(
+              `[dsh-im] startup notice failed unexpectedly [${error?.code ?? error?.name}]`,
+            ));
+        } catch (error) {
+          notificationLogger.error?.('[dsh-im] failed to activate notifications before channel startup; channels continue without them until they settle', error);
+        }
+      }
       const activate = async (readyCtx) => {
         await activateChannels(readyCtx, config, deliveryService);
       };
@@ -292,28 +339,13 @@ export function createImHostPlugin(internals = {}) {
           logger,
           inputScope: ctx.root ?? ctx,
         });
-        // One rate/merge guard shared by turn notifications and the host
-        // lifecycle notices; thresholds come from the plugin config with
-        // built-in defaults (5 notices per bot+target per minute, same error
-        // merged for 5 minutes).
-        const guard = createNotificationGuard(config.notificationLimits ?? undefined);
-        const notifier = startWorkspaceNotifier(ctx, deliveryService, {
-          logger,
-          inputScope: ctx.root ?? ctx,
-          guard,
-        });
-        // The Host question waterfall reaches the notifier through the service,
-        // which is created before the channels and stays the same object.
-        deliveryService.workspaceQuestions = notifier;
+        // The notification guard, the workspace notifier, the host lifecycle
+        // and the startup notice are installed in apply() BEFORE the channels
+        // (see the comment there): a channel that never settles must not
+        // swallow them. What deliberately stays behind the join is the Session
+        // sync coordinator — it mirrors channel-created Sessions and only
+        // makes sense once the channels had their chance to mount.
         installDsBotQuestionSync(ctx, deliveryService, { logger });
-        // Host lifecycle: crash reconciliation reads the previous boot's
-        // heartbeat (and clean-exit marker) before this boot writes its own,
-        // then the heartbeat proves liveness and SIGTERM/SIGINT send the stop
-        // notice under a hard ceiling.
-        startHostLifecycle(ctx, deliveryService, { logger, config, guard });
-        // Best-effort one-shot: a freshly booted DSH host may greet the bots
-        // that checked the startup event. Fire-and-forget; it never throws.
-        void startStartupNotice(deliveryService, { logger, guard });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate Session sync; continuing with channels', error);
       }
