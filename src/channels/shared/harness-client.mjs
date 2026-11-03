@@ -1506,6 +1506,69 @@ export class HarnessClient {
     return false;
   }
 
+  /**
+   * Yield one Session's durable event log as ascending, seq-deduplicated
+   * pages, paging backwards from the newest event with the supported
+   * `beforeSeq` cursor. Bounded by `maxPages` so a truncated recovery cannot
+   * loop unbounded; each yielded `events` array accumulates every page read
+   * so far, and `hasMore` reports whether older events exist below it.
+   */
+  async *#durableHistoryPages(sessionId, { signal, maxPages = 20, pageSize = 100 } = {}) {
+    const seen = new Map();
+    let beforeSeq;
+    for (let page = 0; page < maxPages; page += 1) {
+      const history = await this.#sessionRpc('session.history', {
+        sessionId,
+        maxMessages: pageSize,
+        ...(beforeSeq === undefined ? {} : { beforeSeq }),
+      }, 30_000, { signal });
+      for (const entry of history?.events ?? []) {
+        const event = entry?.event ?? entry;
+        if (Number.isSafeInteger(event?.seq)) seen.set(event.seq, event);
+      }
+      const ordered = [...seen.values()].sort((left, right) => left.seq - right.seq);
+      const hasMore = history?.hasMore === true;
+      const oldest = ordered[0]?.seq;
+      yield { events: ordered, hasMore };
+      if (!hasMore || !Number.isSafeInteger(oldest) || oldest <= 0 || oldest === beforeSeq) return;
+      beforeSeq = oldest;
+    }
+  }
+
+  /**
+   * 超时定性前的终局核对：reply.wait 只看得到最新 50 条窗口，长任务的
+   * turn/end 可能连同本提交的 user/message 一起被挤出窗口。按 promptRpcId
+   * 自最新事件向前翻页重查持久账本，仅当该提交对应的 turn 已确认 completed
+   * 时回传收集到的账本事件，让调用方喂回原有轮询路径按正常完成补发结果；
+   * 排队中、被中止、失败或翻页预算内查不到提交痕迹时返回 null，维持原
+   * 超时流程（deferred 兜底继续接管）。
+   */
+  async #completedReplyEvents(sessionId, { signal, promptRpcId } = {}) {
+    if (typeof sessionId !== 'string' || !sessionId) throw new TypeError('sessionId is required');
+    for await (const { events } of this.#durableHistoryPages(sessionId, { signal })) {
+      let openTurn = null;
+      let target = null;
+      for (const event of events) {
+        if (target !== null) break;
+        if (event.type === 'turn/start') openTurn = event.data?.turn ?? null;
+        if (event.type === 'user/message' && event.data?.source?.rpcId === promptRpcId) {
+          target = Number.isSafeInteger(event.data?.turn) ? event.data.turn : openTurn;
+          break;
+        }
+        if (event.type === 'turn/end') openTurn = null;
+      }
+      if (target === null) continue;
+      const end = [...events].reverse().find((event) => event.type === 'turn/end' && event.data?.turn === target);
+      // turn/end 若存在必然比 user/message 新，一定已在已收集范围内；
+      // 没找到说明 turn 仍未结束（排队/进行中），不能算完成。
+      if (!end) return null;
+      const reason = end.data?.reason;
+      if ((typeof reason === 'string' ? reason : reason?.kind) !== 'completed') return null;
+      return events;
+    }
+    return null;
+  }
+
   async sessionExists(sessionId, options = {}) {
     // Archived Sessions still exist. Returning false here would silently bind
     // the conversation to a new Session; reading their active log can also fail.
@@ -2252,6 +2315,23 @@ export class HarnessClient {
           if (running) {
             lastProgressAt = Date.now();
             continue;
+          }
+          // 方案②：抛超时前先按 promptRpcId 终局核对持久账本——任务其实已
+          // completed 就把补齐的事件喂回本轮询路径，按正常完成补发结果而不
+          // 误报超时；查不到、排队中或被中止/失败时维持原超时流程。
+          if (!ownership?.stopRequested) {
+            try {
+              const recovered = await this.#completedReplyEvents(sessionId, { signal, promptRpcId });
+              if (recovered) {
+                await consumeProgress(recovered);
+                if (tracker.finished && harnessTurnSucceeded(tracker.reason)) continue;
+              }
+            } catch (error) {
+              if (signal?.aborted) throw signal.reason ?? error;
+              if (error?.code === 'session-archived') throw error;
+              console.warn('[dsh-im] final completed-turn check before reply timeout failed:',
+                this.#logPrefix, error?.message ?? String(error));
+            }
           }
           const timeoutError = new HarnessTurnError('harness-reply-timeout');
           timeoutError.durationMs = Date.now() - lastProgressAt;
