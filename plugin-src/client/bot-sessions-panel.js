@@ -19,7 +19,7 @@ import { h, imLocale, localizeTemplate, localizeText } from './i18n.js';
 export const BOT_SESSIONS_RPC_CHANNEL = '/dsh-im-bot-sessions';
 export const BOT_SESSIONS_ENDPOINTS = Object.freeze({ list: 'session.list' });
 
-/** How often the mounted panel silently re-reads the session list. */
+/** How often the running page silently re-reads the session list. */
 export const RUNNING_REFRESH_MS = 5000;
 
 const CHANNEL_META = Object.freeze({
@@ -223,7 +223,14 @@ function RunningBlock({ sessions, openSession }) {
           }))));
 }
 
-export function BotSessionsPanel({ rpcCall, openSession }) {
+/**
+ * Shared data plumbing for both session pages: one initial read, then an
+ * optional silent background refresh. The poll never rewinds the phase to
+ * `loading` and a failure keeps the previous groups on screen. The catch is
+ * deliberate — an unhandled rejection every tick would be worse than a quiet
+ * retry, and the failure is still logged for anyone watching the console.
+ */
+function useBotSessionList(rpcCall, { poll: pollEnabled = false } = {}) {
   const [phase, setPhase] = React.useState('loading');
   const [groups, setGroups] = React.useState([]);
   const [error, setError] = React.useState(null);
@@ -249,10 +256,6 @@ export function BotSessionsPanel({ rpcCall, openSession }) {
     }
   }, [rpcCall]);
 
-  // The background poll must stay invisible: it never rewinds the phase to
-  // `loading` and a failure keeps the previous groups on screen. The catch is
-  // deliberate — an unhandled rejection every tick would be worse than a quiet
-  // retry, and the failure is still logged for anyone watching the console.
   const poll = React.useCallback(async ({ signal } = {}) => {
     try {
       if (typeof rpcCall !== 'function') return;
@@ -278,7 +281,7 @@ export function BotSessionsPanel({ rpcCall, openSession }) {
   }, [load]);
 
   React.useEffect(() => {
-    if (phase !== 'ready') return undefined;
+    if (!pollEnabled || phase !== 'ready') return undefined;
     const controller = new AbortController();
     const timerHost = globalThis.window ?? globalThis;
     const timer = timerHost.setInterval(() => {
@@ -291,13 +294,22 @@ export function BotSessionsPanel({ rpcCall, openSession }) {
       controller.abort();
       timerHost.clearInterval(timer);
     };
-  }, [phase, poll]);
+  }, [pollEnabled, phase, poll]);
 
-  const runningSessions = React.useMemo(() => collectRunningSessions(groups), [groups]);
+  return { phase, groups, error, load };
+}
+
+/**
+ * The Sessions tab: bot-created sessions grouped by Workspace, most recent
+ * activity first. Pure listing — the sessions that are running right now live
+ * on their own Running tab.
+ */
+export function BotSessionsPanel({ rpcCall, openSession }) {
+  const { phase, groups, error, load } = useBotSessionList(rpcCall);
 
   return h('section', { className: 'dim-botSessionsPage', 'aria-label': '会话列表' },
     h('div', { className: 'dim-botSessionsHeading' },
-      h('p', null, '机器人创建的会话按工作区分组，最近活动的排在前面。上方的「运行中」区块单独列出正在进行的会话，等你回答的会话标注为「提问中」。'),
+      h('p', null, '机器人创建的会话按工作区分组，最近活动的排在前面。'),
       h('button', {
         type: 'button',
         className: 'dim-deliveryButton',
@@ -314,16 +326,47 @@ export function BotSessionsPanel({ rpcCall, openSession }) {
           }, '重新读取'))
       : phase === 'loading'
         ? h('div', { className: 'dim-botSessionsState', 'aria-busy': 'true' }, '正在读取会话…')
-        : h(React.Fragment, null,
-            h(RunningBlock, { sessions: runningSessions, openSession }),
-            groups.length === 0
-              ? h('div', { className: 'dim-botSessionsState dim-botSessionsEmpty' },
-                  h('strong', null, '还没有机器人创建的会话'),
-                  h('p', null, '在 IM 里给机器人发一条消息，会话就会出现在这里。'))
-              : h('div', { className: 'dim-botSessionGroups' },
-                  groups.map((group, index) => h(GroupBlock, {
-                    key: groupKey(group, index),
-                    group,
-                    openSession,
-                  })))));
+        : groups.length === 0
+          ? h('div', { className: 'dim-botSessionsState dim-botSessionsEmpty' },
+              h('strong', null, '还没有机器人创建的会话'),
+              h('p', null, '在 IM 里给机器人发一条消息，会话就会出现在这里。'))
+          : h('div', { className: 'dim-botSessionGroups' },
+              groups.map((group, index) => h(GroupBlock, {
+                key: groupKey(group, index),
+                group,
+                openSession,
+              }))));
+}
+
+/**
+ * The Running tab: every session that is running right now across all
+ * Workspaces, including the ones suspended on an unanswered question (the
+ * warning dot and the asking label). Same data source as the session list,
+ * flattened through `collectRunningSessions`, and silently re-read every
+ * `RUNNING_REFRESH_MS` while the page is visible.
+ */
+export function RunningSessionsPanel({ rpcCall, openSession }) {
+  const { phase, groups, error, load } = useBotSessionList(rpcCall, { poll: true });
+  const runningSessions = React.useMemo(() => collectRunningSessions(groups), [groups]);
+
+  return h('section', { className: 'dim-botSessionsPage', 'aria-label': '运行中' },
+    h('div', { className: 'dim-botSessionsHeading' },
+      h('p', null, '机器人正在运行的会话，每 5 秒自动刷新；等你回答的会话标注为「提问中」。'),
+      h('button', {
+        type: 'button',
+        className: 'dim-deliveryButton',
+        onClick: () => void load(),
+        disabled: phase === 'loading',
+      }, phase === 'loading' ? '正在读取…' : '刷新')),
+    phase === 'error'
+      ? h('div', { className: 'dim-botSessionsState', role: 'alert' },
+          h('p', null, error),
+          h('button', {
+            type: 'button',
+            className: 'dim-deliveryButton',
+            onClick: () => void load(),
+          }, '重新读取'))
+      : phase === 'loading'
+        ? h('div', { className: 'dim-botSessionsState', 'aria-busy': 'true' }, '正在读取会话…')
+        : h(RunningBlock, { sessions: runningSessions, openSession }));
 }

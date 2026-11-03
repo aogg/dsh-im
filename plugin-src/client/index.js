@@ -68,7 +68,7 @@ import {
   DELIVERY_RPC_CHANNEL,
   DeliveryTargetSettingsPage,
 } from './delivery-settings.js';
-import { BotSessionsPanel, BOT_SESSIONS_RPC_CHANNEL } from './bot-sessions-panel.js';
+import { BotSessionsPanel, RunningSessionsPanel, BOT_SESSIONS_RPC_CHANNEL } from './bot-sessions-panel.js';
 import { createSessionOpener } from './session-jump.js';
 import {
   GLOBAL_SETTINGS_RPC_CHANNEL,
@@ -123,6 +123,7 @@ const CHANNELS = Object.freeze([
 const VIEWS = Object.freeze([
   Object.freeze({ key: 'bots', label: '机器人' }),
   Object.freeze({ key: 'sessions', label: '会话列表' }),
+  Object.freeze({ key: 'running', label: '运行中' }),
 ]);
 
 function WeixinLogo() {
@@ -422,7 +423,13 @@ export function IMSettingsTab({
         role: 'tabpanel',
         'aria-labelledby': 'dim-im-view-sessions',
       }, h(BotSessionsPanel, { rpcCall: rpcCalls.botSessionsRpcCall, openSession: openBotSession }))
-      : h('div', {
+      : view === 'running'
+        ? h('div', {
+          id: 'dim-im-view-panel-running',
+          role: 'tabpanel',
+          'aria-labelledby': 'dim-im-view-running',
+        }, h(RunningSessionsPanel, { rpcCall: rpcCalls.botSessionsRpcCall, openSession: openBotSession }))
+        : h('div', {
         id: 'dim-im-view-panel-bots',
         className: 'dim-layout',
         role: 'tabpanel',
