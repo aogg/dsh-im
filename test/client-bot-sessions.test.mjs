@@ -8,6 +8,7 @@ import {
   BOT_SESSIONS_ENDPOINTS,
   BotSessionsPanel,
   RUNNING_REFRESH_MS,
+  RunningSessionsPanel,
   collectRunningSessions,
 } from '../plugin-src/client/bot-sessions-panel.js';
 import { IMSettingsTab } from '../plugin-src/client/index.js';
@@ -79,6 +80,35 @@ function runningBlockOf(renderer) {
     && node.props.className === 'dim-botSessionGroup dim-botSessionGroupRunning');
 }
 
+function runningBlockOrNull(renderer) {
+  return renderer.root.findAll((node) => node.type === 'section'
+    && node.props.className === 'dim-botSessionGroup dim-botSessionGroupRunning')[0] ?? null;
+}
+
+/** One Workspace holding a plain running Session and one waiting for an answer. */
+function sessionsValueWithAsking() {
+  return {
+    groups: [
+      {
+        workspaceId: 'w1',
+        title: '报表',
+        path: '/code/reports',
+        sessions: [
+          {
+            sessionId: 's1', channel: 'weixin', title: '整理周报', updatedAt: 1_700_000_000_000,
+            running: true,
+          },
+          {
+            sessionId: 's2', channel: 'qq', title: '待回答', updatedAt: 1_750_000_000_000,
+            running: true, asking: true,
+          },
+        ],
+      },
+    ],
+    sessionCount: 2,
+  };
+}
+
 test('running sessions are collected across workspaces, newest first', () => {
   const running = collectRunningSessions([
     {
@@ -104,7 +134,7 @@ test('running sessions are collected across workspaces, newest first', () => {
   assert.equal(running[2].asking, true);
 });
 
-test('bot Sessions render as one block per Workspace below the running block', async (t) => {
+test('bot Sessions render as one block per Workspace, without a running block', async (t) => {
   const calls = [];
   let renderer;
   await act(async () => {
@@ -119,71 +149,54 @@ test('bot Sessions render as one block per Workspace below the running block', a
   t.after(() => renderer.unmount());
 
   assert.deepEqual(calls, [{ endpoint: BOT_SESSIONS_ENDPOINTS.list, payload: {} }]);
-  const ordered = renderer.root.findAll((node) => node.type === 'section'
+  const blocks = renderer.root.findAll((node) => node.type === 'section'
     && typeof node.props.className === 'string'
     && node.props.className.includes('dim-botSessionGroup'));
-  assert.deepEqual(ordered.map((node) => node.props.className), [
-    'dim-botSessionGroup dim-botSessionGroupRunning',
+  assert.deepEqual(blocks.map((node) => node.props.className), [
     'dim-botSessionGroup',
     'dim-botSessionGroup',
-  ]);
-
-  const runningBlock = runningBlockOf(renderer);
-  assert.match(textOf(runningBlock), /运行中/);
-  assert.match(textOf(runningBlock), /1 个会话/);
-  // The running block header carries the same official spinner as its rows.
-  assert.equal(runningBlock.findAll((node) => node.type === 'svg'
-    && node.props.className === 'dim-stateSpinner').length >= 1, true);
-  // The running row shows the workspace it belongs to next to the channel.
-  assert.equal(
-    runningBlock.findAll((node) => node.type === 'span'
-      && node.props.className === 'dim-botSessionWorkspace').length,
-    1,
-  );
-  assert.match(textOf(runningBlock), /报表/);
-  assert.match(textOf(runningBlock), /运行中/);
-  assert.doesNotMatch(textOf(runningBlock), /提问中/);
+  ], 'the Session list tab is a pure Workspace-grouped list, one block per Workspace');
 
   const text = textOf(renderer.toJSON());
+  // The pre-running-block heading is back: the running overview moved to its
+  // own tab and this page only explains the grouping.
+  assert.match(text, /机器人创建的会话按工作区分组，最近活动的排在前面。/);
+  assert.doesNotMatch(text, /上方的「运行中」区块/);
+  assert.equal(runningBlockOrNull(renderer), null, 'no running block on the Session list tab');
+  assert.doesNotMatch(text, /暂无运行中的会话/);
+
   assert.match(text, /\/code\/reports/);
   assert.match(text, /整理周报/);
   assert.match(text, /未归入工作区/);
   assert.match(text, /未命名会话/);
 });
 
-test('a session waiting for an answer carries the asking badge in the running block', async (t) => {
+test('a session waiting for an answer carries the asking badge on the Running tab', async (t) => {
   let renderer;
   await act(async () => {
-    renderer = create(React.createElement(BotSessionsPanel, {
-      rpcCall: async () => ({
-        ok: true,
-        value: {
-          groups: [
-            {
-              workspaceId: 'w1',
-              title: '报表',
-              path: '/code/reports',
-              sessions: [
-                {
-                  sessionId: 's1', channel: 'weixin', title: '整理周报', updatedAt: 1_700_000_000_000,
-                  running: true,
-                },
-                {
-                  sessionId: 's2', channel: 'qq', title: '待回答', updatedAt: 1_750_000_000_000,
-                  running: true, asking: true,
-                },
-              ],
-            },
-          ],
-          sessionCount: 2,
-        },
-      }),
+    renderer = create(React.createElement(RunningSessionsPanel, {
+      rpcCall: async () => ({ ok: true, value: sessionsValueWithAsking() }),
     }));
     await flush();
   });
   t.after(() => renderer.unmount());
 
+  const page = renderer.root.find((node) => node.type === 'section'
+    && node.props.className === 'dim-botSessionsPage');
+  assert.equal(page.props['aria-label'], '运行中');
+  assert.match(textOf(renderer.toJSON()), /每 5 秒自动刷新/);
+  assert.match(textOf(renderer.toJSON()), /提问中/);
+
   const runningBlock = runningBlockOf(renderer);
+  // Every running Session carries the Workspace it lives in next to the channel.
+  assert.equal(
+    runningBlock.findAll((node) => node.type === 'span'
+      && node.props.className === 'dim-botSessionWorkspace').length,
+    2,
+  );
+  assert.match(textOf(runningBlock), /报表/);
+  assert.match(textOf(runningBlock), /2 个会话/);
+
   const states = runningBlock.findAll((node) => node.type === 'span'
     && node.props.className === 'dim-botSessionState');
   assert.deepEqual(states.map((node) => [node.props.className, node.props['data-asking'] ?? null]), [
@@ -229,7 +242,7 @@ test('a session waiting for an answer carries the asking badge in the running bl
 test('zero running sessions keeps the block with a quiet line', async (t) => {
   let renderer;
   await act(async () => {
-    renderer = create(React.createElement(BotSessionsPanel, {
+    renderer = create(React.createElement(RunningSessionsPanel, {
       rpcCall: async () => ({
         ok: true,
         value: {
@@ -255,13 +268,14 @@ test('zero running sessions keeps the block with a quiet line', async (t) => {
   t.after(() => renderer.unmount());
 
   const runningBlock = runningBlockOf(renderer);
-  assert.ok(runningBlock, 'the running block still renders with zero running sessions');
+  assert.ok(runningBlock, 'the Running tab still renders its block with zero running sessions');
   assert.match(textOf(runningBlock), /0 个会话/);
   assert.match(textOf(runningBlock), /暂无运行中的会话/);
-  assert.match(textOf(renderer.toJSON()), /整理周报/);
+  // Idle Sessions never leak onto the Running tab.
+  assert.doesNotMatch(textOf(renderer.toJSON()), /整理周报/);
 });
 
-test('the mounted panel silently re-reads the list every interval tick', async (t) => {
+test('the Running tab silently re-reads the list every interval tick', async (t) => {
   const previousWindow = globalThis.window;
   const fake = fakeWindow();
   globalThis.window = fake;
@@ -274,7 +288,7 @@ test('the mounted panel silently re-reads the list every interval tick', async (
   const calls = [];
   let renderer;
   await act(async () => {
-    renderer = create(React.createElement(BotSessionsPanel, {
+    renderer = create(React.createElement(RunningSessionsPanel, {
       rpcCall: async (endpoint, payload) => {
         calls.push({ endpoint, payload });
         return responder();
@@ -287,13 +301,13 @@ test('the mounted panel silently re-reads the list every interval tick', async (
   assert.equal(timers.length, 1);
   assert.equal(timers[0].interval, RUNNING_REFRESH_MS);
 
-  // A tick re-reads silently: new data lands without the loading state.
+  // A tick re-reads silently: new running Sessions land without the loading state.
   responder = async () => ({
     ok: true,
     value: {
       groups: [{
         workspaceId: 'w2', title: '新工作区', path: '/code/new',
-        sessions: [{ sessionId: 's9', channel: 'qq', title: '新会话', updatedAt: 1, running: false }],
+        sessions: [{ sessionId: 's9', channel: 'qq', title: '新会话', updatedAt: 1, running: true }],
       }],
       sessionCount: 1,
     },
@@ -306,7 +320,7 @@ test('the mounted panel silently re-reads the list every interval tick', async (
   assert.match(textOf(renderer.toJSON()), /新会话/);
   assert.doesNotMatch(textOf(renderer.toJSON()), /正在读取会话…/);
 
-  // A failing tick keeps the previous groups and never surfaces the error state.
+  // A failing tick keeps the previous running Sessions and never surfaces the error state.
   responder = async () => {
     throw new Error('boom');
   };
@@ -337,8 +351,7 @@ test('an empty history explains how a Session appears', async (t) => {
   const text = textOf(renderer.toJSON());
   assert.match(text, /还没有机器人创建的会话/);
   assert.match(text, /在 IM 里给机器人发一条消息/);
-  assert.ok(runningBlockOf(renderer), 'the running block renders above the empty state');
-  assert.match(text, /暂无运行中的会话/);
+  assert.equal(runningBlockOrNull(renderer), null, 'the running block no longer lives on the Session list tab');
 });
 
 test('a failed read can be retried', async (t) => {
@@ -368,7 +381,7 @@ test('a failed read can be retried', async (t) => {
   assert.match(textOf(renderer.toJSON()), /整理周报/);
 });
 
-test('the settings page switches to the Session list tab', async (t) => {
+test('the settings page switches between Bots, the Session list and the Running tab', async (t) => {
   const previousWindow = globalThis.window;
   globalThis.window = {
     setInterval() { return 1; },
@@ -386,7 +399,7 @@ test('the settings page switches to the Session list tab', async (t) => {
       weixinRpcCall: async () => ({ ok: true, value: { revision: 1, bots: [] } }),
       botSessionsRpcCall: async (endpoint, payload) => {
         calls.push({ endpoint, payload });
-        return { ok: true, value: groupsValue() };
+        return { ok: true, value: sessionsValueWithAsking() };
       },
       updateRpcCall: async () => ({ ok: true, value: { runningVersion: '5.8.0', canInstall: false } }),
     }));
@@ -398,20 +411,67 @@ test('the settings page switches to the Session list tab', async (t) => {
     else globalThis.window = previousWindow;
   });
 
-  const tab = renderer.root.findAll((node) => node.type === 'button'
-    && textOf(node) === '会话列表')[0];
-  assert.ok(tab, 'the Session list tab is rendered next to the bot settings');
-  assert.equal(tab.props['aria-selected'], false);
+  const tabOf = (label) => renderer.root.findAll((node) => node.type === 'button'
+    && textOf(node) === label)[0];
+  const runningBlockOrNull = () => renderer.root.findAll((node) => node.type === 'section'
+    && node.props.className === 'dim-botSessionGroup dim-botSessionGroupRunning')[0] ?? null;
 
+  // All three peers render; the Bots view stays the landing tab.
+  assert.ok(tabOf('机器人'), 'the Bots tab is rendered');
+  assert.ok(tabOf('会话列表'), 'the Session list tab is rendered next to the bot settings');
+  const runningTab = tabOf('运行中');
+  assert.ok(runningTab, 'the Running tab is rendered as a peer of the other two');
+  assert.equal(tabOf('机器人').props['aria-selected'], true);
+  assert.equal(tabOf('会话列表').props['aria-selected'], false);
+  assert.equal(runningTab.props['aria-selected'], false);
+
+  // The Session list tab loads the grouped list and stays free of the running block.
   await act(async () => {
-    tab.props.onClick();
+    tabOf('会话列表').props.onClick();
     await flush();
   });
   assert.deepEqual(calls, [{ endpoint: BOT_SESSIONS_ENDPOINTS.list, payload: {} }]);
-  assert.equal(
-    renderer.root.findAll((node) => node.type === 'button' && textOf(node) === '会话列表')[0]
-      .props['aria-selected'],
-    true,
-  );
+  assert.equal(tabOf('会话列表').props['aria-selected'], true);
+  assert.match(textOf(renderer.toJSON()), /机器人创建的会话按工作区分组，最近活动的排在前面。/);
   assert.match(textOf(renderer.toJSON()), /整理周报/);
+  assert.equal(runningBlockOrNull(), null, 'the Session list tab is a pure grouped list');
+
+  // The Running tab flattens every running Session, warning dot included.
+  await act(async () => {
+    runningTab.props.onClick();
+    await flush();
+  });
+  assert.equal(runningTab.props['aria-selected'], true);
+  assert.equal(tabOf('会话列表').props['aria-selected'], false);
+  assert.deepEqual(calls, [
+    { endpoint: BOT_SESSIONS_ENDPOINTS.list, payload: {} },
+    { endpoint: BOT_SESSIONS_ENDPOINTS.list, payload: {} },
+  ]);
+  const runningBlock = runningBlockOrNull();
+  assert.ok(runningBlock, 'the Running tab shows the running block');
+  assert.match(textOf(runningBlock), /整理周报/);
+  assert.match(textOf(runningBlock), /提问中/);
+  const states = runningBlock.findAll((node) => node.type === 'span'
+    && node.props.className === 'dim-botSessionState');
+  assert.deepEqual(states.map((node) => node.props['data-asking'] ?? null), ['true', null]);
+  const askingState = states.find((node) => node.props['data-asking'] === 'true');
+  assert.equal(
+    askingState.findAll((node) => node.type === 'span'
+      && node.props.className === 'dim-botSessionStateDot').length,
+    1,
+    'an asking Session carries the warning dot on the Running tab',
+  );
+
+  // Keyboard navigation covers the third tab too.
+  await act(async () => {
+    runningTab.props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} });
+    await flush();
+  });
+  assert.equal(tabOf('会话列表').props['aria-selected'], true, 'ArrowLeft steps back to the Session list tab');
+
+  await act(async () => {
+    tabOf('机器人').props.onClick();
+    await flush();
+  });
+  assert.equal(tabOf('机器人').props['aria-selected'], true);
 });

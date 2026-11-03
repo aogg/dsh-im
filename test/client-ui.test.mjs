@@ -292,10 +292,11 @@ test('IM settings renders twelve IM channels plus the AI Office connector', asyn
   // This render's `emailRpcCall` never reports the channel as
   // enabled, so the mailbox entry point is omitted: twelve IM channels plus the
   // AI Office connector. The email tab is covered separately below.
-  // The rail keeps one tab per channel; the settings page adds its own two-view
-  // switch (bot settings / Session list), each tablist owning one selected tab.
+  // The rail keeps one tab per channel; the settings page adds its own
+  // three-view switch (bot settings / Session list / Running), each tablist
+  // owning one selected tab.
   assert.equal((markup.match(/class="dim-channel"/g) ?? []).length, 13);
-  assert.equal((markup.match(/role="tab"/g) ?? []).length, 15);
+  assert.equal((markup.match(/role="tab"/g) ?? []).length, 16);
   assert.equal((markup.match(/aria-selected="true"/g) ?? []).length, 2);
   assert.doesNotMatch(markup, /role="switch"|type="checkbox"/);
   assert.doesNotMatch(markup, /dim-chevron|扫码绑定<\/small>|扫码接入<\/small>/);
