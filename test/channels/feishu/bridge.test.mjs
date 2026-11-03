@@ -12,6 +12,7 @@ import { VerifiedFeishuChannel } from '../../../src/channels/feishu/feishu-chann
 import { DEFAULT_IMAGE_PROMPT } from '../../../src/channels/shared/image-prompt.mjs';
 import { connectionTestTarget } from '../../../src/channels/shared/connection-test.mjs';
 import { setImHostLanguage } from '../../../src/channels/shared/i18n.mjs';
+import { parseNewCommand } from '../../../src/channels/shared/new-command.mjs';
 import {
   OUTBOUND_ARTIFACT_TOOL,
   OutboundArtifactRegistry,
@@ -9564,6 +9565,128 @@ test('a follow-up inside the auto-created topic continues the managed dsh sessio
   assert.equal(asked.length, 2);
   assert.equal(asked[1].sessionId, 'session-topic');
   assert.equal(replies[1].data.reply_in_thread, true);
+});
+
+/** The bot's display name Feishu reports in this reader's mention entry. */
+const PLAIN_NAME_BOT = 'AI 助手，杂项';
+/** The exact body the reader produced: a plain-text name in front of /new. */
+const PLAIN_NAME_NEW_TEXT =
+  '@ AI 助手，杂项  /new zd   刚这个消息还是没有新建话题要和/new一样不管/new 后面是什么内容  @_user_1';
+
+function plainNameGroupEvent(messageId, text, extra = {}) {
+  return event(messageId, text, {
+    senderOpenId: 'ou_user',
+    chat_type: 'group',
+    chat_id: 'oc_group',
+    mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: PLAIN_NAME_BOT }],
+    ...extra,
+  });
+}
+
+/**
+ * A group fixture backed by the real Feishu StateStore, so the `/new <标题>`
+ * staging (chat-level key, persistence, one-shot consumption) is exercised
+ * end-to-end without any network.
+ */
+async function plainNameNewFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-im-feishu-new-title-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = await new StateStore(join(dir, 'state.json')).load();
+  const replies = [];
+  const creates = [];
+  const asked = [];
+  const renamed = [];
+  const client = {
+    im: { v1: { message: {
+      reply: async (request) => {
+        replies.push({
+          messageId: request.path.message_id,
+          msgType: request.data.msg_type,
+          text: request.data.msg_type === 'text' ? JSON.parse(request.data.content).text : null,
+        });
+        return { code: 0, data: { message_id: `om_new_title_reply_${replies.length}` } };
+      },
+      create: async (request) => {
+        creates.push(request.data.msg_type);
+        return { code: 0, data: { message_id: `om_new_title_create_${creates.length}` } };
+      },
+    } } },
+  };
+  const harness = {
+    ensureRunning: async () => true,
+    sessionExists: async () => true,
+    createSession: async () => 'session-created',
+    renameSession: async (sessionId, title) => {
+      renamed.push([sessionId, title]);
+      return { title };
+    },
+    ask: async (sessionId, text) => {
+      asked.push({ sessionId, text });
+      return '回答';
+    },
+  };
+  const bridge = new FeishuHarnessBridge({
+    client,
+    channel: {},
+    harness,
+    state: store,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+    botOpenId: 'ou_bot',
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  return { bridge, store, replies, creates, asked, renamed };
+}
+
+function expectedPlainNameCommand() {
+  return PLAIN_NAME_NEW_TEXT.replaceAll('@_user_1', '').replace(/^@\s*AI 助手，杂项\s*/u, '').trim();
+}
+
+test('a plain-text bot name before /new is a command, not a prompt', async (t) => {
+  const { bridge, store, replies, asked } = await plainNameNewFixture(t);
+  await store.setSession('group:oc_group', 'session-chat');
+  await store.setSession('group:oc_group:thread:omt_old', 'session-topic');
+
+  await bridge.accept(plainNameGroupEvent('om_new_root', PLAIN_NAME_NEW_TEXT));
+  await bridge.waitForIdle();
+
+  const receipts = replies.filter(({ msgType }) => msgType === 'text').map(({ text }) => text);
+  assert.equal(receipts.length, 1, 'the /new receipt is the only text reply');
+  assert.match(receipts[0], /已开启全新 Harness 会话/);
+  assert.match(receipts[0], /下一条消息创建的新会话将使用标题「/);
+  assert.deepEqual(asked, [], 'the command must never reach the harness as a prompt');
+
+  const staged = store.pendingSessionTitle('group:oc_group');
+  assert.ok(typeof staged === 'string' && staged.startsWith('zd '), `staged title: ${staged}`);
+  assert.ok(receipts[0].includes(staged), 'the receipt names the staged title');
+  assert.deepEqual(parseNewCommand(expectedPlainNameCommand()).title, staged,
+    'the title is what the parser sees after the name is stripped');
+
+  // /new on a main-feed mention must also reset the chat's own conversation,
+  // while a pre-existing per-topic binding stays untouched.
+  assert.equal(store.sessionFor('group:oc_group'), null);
+  assert.equal(store.sessionFor('group:oc_group:thread:omt_old'), 'session-topic');
+});
+
+test('the staged /new title names the next session created in any key of the chat', async (t) => {
+  const { bridge, store, asked, renamed } = await plainNameNewFixture(t);
+  await store.setSession('group:oc_group', 'session-chat');
+
+  await bridge.accept(plainNameGroupEvent('om_new_root', PLAIN_NAME_NEW_TEXT));
+  await bridge.waitForIdle();
+  const staged = store.pendingSessionTitle('group:oc_group');
+  assert.ok(staged, 'the /new title is staged');
+
+  // The next ordinary message lands in a fresh managed topic key of the same
+  // chat and must create the new Session with the staged title.
+  await bridge.accept(plainNameGroupEvent('om_new_follow', '继续普通提问'));
+  await bridge.waitForIdle();
+
+  assert.deepEqual(renamed, [['session-created', staged]]);
+  assert.deepEqual(asked, [{ sessionId: 'session-created', text: '继续普通提问' }],
+    'the title never leaks into the prompt');
+  assert.equal(store.pendingSessionTitle('group:oc_group'), null, 'one creation consumes the staged title');
+  assert.equal(store.sessionFor('group:oc_group:managed:om_new_follow'), 'session-created');
 });
 
 test('a topic the reply response does not report is read back and registered', async () => {

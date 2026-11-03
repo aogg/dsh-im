@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { StateStore } from '../../../src/channels/feishu/state-store.mjs';
@@ -132,3 +132,81 @@ test('StateStore loads legacy documents without a deferred field', async () => {
   const store = await new StateStore(path).load();
   assert.deepEqual(store.deferredEntries(), []);
 });
+
+test('StateStore stages /new titles at the chat level and survives a restart', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-feishu-state-pending-title-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.json');
+  const store = await new StateStore(path).load();
+
+  await store.setPendingSessionTitle('group:oc_x:managed:om_1', 'zd');
+  // The next message may resolve to a different message root, a thread or the
+  // chat itself: every one of them reads the chat-level title.
+  assert.equal(store.pendingSessionTitle('group:oc_x:managed:om_2'), 'zd');
+  assert.equal(store.pendingSessionTitle('group:oc_x:thread:omt_y'), 'zd');
+  assert.equal(store.pendingSessionTitle('group:oc_x'), 'zd');
+  assert.equal(store.pendingSessionTitle('group:oc_other'), null, 'another chat must not read it');
+  assert.equal(store.pendingSessionTitle('p2p:ou_a'), null);
+
+  const persisted = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(persisted.pendingSessionTitles['group:oc_x'], 'zd', 'stored under the chat-level key');
+
+  const reloaded = await new StateStore(path).load();
+  assert.equal(reloaded.pendingSessionTitle('group:oc_x:managed:om_2'), 'zd');
+  assert.equal(reloaded.pendingSessionTitle('group:oc_x'), 'zd');
+  assert.equal(reloaded.pendingSessionTitle('group:oc_other'), null);
+});
+
+test('StateStore ignores malformed persisted pending titles', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-feishu-state-pending-title-bad-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.json');
+  await writeFile(path, JSON.stringify({
+    version: 1,
+    sessions: {},
+    seenMessageIds: [],
+    watches: {},
+    pendingSessionTitles: {
+      'group:oc_number': 42,
+      'group:oc_empty': '',
+      'group:oc_null': null,
+      'group:oc_object': { title: 'zd' },
+      'group:oc_array': ['zd'],
+      'group:oc_boolean': true,
+    },
+  }), 'utf8');
+
+  const store = await new StateStore(path).load();
+  for (const key of [
+    'group:oc_number', 'group:oc_empty', 'group:oc_null',
+    'group:oc_object', 'group:oc_array', 'group:oc_boolean',
+  ]) {
+    assert.equal(store.pendingSessionTitle(key), null, key);
+  }
+
+  // A non-object map is equally harmless: loading must not throw or inject it.
+  await writeFile(path, JSON.stringify({ version: 1, pendingSessionTitles: ['zd'] }), 'utf8');
+  const arrayStore = await new StateStore(path).load();
+  assert.equal(arrayStore.pendingSessionTitle('group:oc_x'), null);
+});
+
+test('StateStore clearPendingSessionTitle clears the chat-level title from any key', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-feishu-state-pending-title-clear-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.json');
+  const store = await new StateStore(path).load();
+  await store.setPendingSessionTitle('group:oc_x:managed:om_1', 'zd');
+
+  await store.clearPendingSessionTitle('group:oc_x:thread:omt_9');
+  assert.equal(store.pendingSessionTitle('group:oc_x:managed:om_1'), null);
+  assert.equal(store.pendingSessionTitle('group:oc_x:managed:om_2'), null);
+  assert.equal(store.pendingSessionTitle('group:oc_x'), null);
+
+  const reloaded = await new StateStore(path).load();
+  assert.equal(reloaded.pendingSessionTitle('group:oc_x'), null, 'the clear is persisted');
+
+  // Clearing a conversation that staged nothing is a harmless no-op.
+  await reloaded.clearPendingSessionTitle('group:oc_y');
+  await assert.rejects(() => reloaded.setPendingSessionTitle('group:oc_y', ''), TypeError);
+});
+

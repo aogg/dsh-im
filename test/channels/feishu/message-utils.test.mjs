@@ -2,7 +2,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
 import {
+  botNamesFor,
   conversationKey,
+  conversationScopeOfKey,
   extractInboundMessage,
   extractText,
   isAllowedSender,
@@ -12,6 +14,7 @@ import {
   managedTopicRoot,
   splitText,
 } from '../../../src/channels/feishu/message-utils.mjs';
+import { parseNewCommand } from '../../../src/channels/shared/new-command.mjs';
 
 const PNG_1X1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -27,6 +30,91 @@ test('extractText removes bot mentions', () => {
     },
   };
   assert.equal(extractText(event), '你好');
+});
+
+test('conversationScopeOfKey drops the topic dimensions and keeps the chat key', () => {
+  assert.equal(conversationScopeOfKey('group:oc_x'), 'group:oc_x');
+  assert.equal(conversationScopeOfKey('group:oc_x:thread:omt_y'), 'group:oc_x');
+  assert.equal(conversationScopeOfKey('group:oc_x:managed:om_z'), 'group:oc_x');
+  assert.equal(conversationScopeOfKey('p2p:ou_a'), 'p2p:ou_a');
+  assert.equal(conversationScopeOfKey('p2p:ou_a:managed:om_z'), 'p2p:ou_a');
+  assert.equal(conversationScopeOfKey(''), null);
+  assert.equal(conversationScopeOfKey(undefined), null);
+});
+
+test('botNamesFor only names this bot, from the mention entries that identify it', () => {
+  const event = {
+    message: {
+      message_type: 'text',
+      mentions: [
+        { key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'AI 助手，杂项' },
+        { key: '@_user_2', id: { open_id: 'ou_other' }, name: '另一个机器人' },
+        { key: '@_user_3', open_id: 'ou_bot', name: '  ' },
+        { key: '@_user_4', id: { open_id: 'ou_bot' }, name: '别名' },
+      ],
+    },
+  };
+  assert.deepEqual(botNamesFor(event, 'ou_bot'), ['AI 助手，杂项', '别名']);
+  assert.deepEqual(botNamesFor(event, 'ou_missing'), []);
+  assert.deepEqual(botNamesFor(event, undefined), [], 'without a bot open id nothing is identified');
+});
+
+const PRODUCTION_NEW_TEXT =
+  '@ AI 助手，杂项  /new zd   刚这个消息还是没有新建话题要和/new一样不管/new 后面是什么内容  @_user_1';
+
+function productionNewEvent() {
+  return {
+    message: {
+      message_id: 'om_new_production',
+      chat_id: 'oc_group',
+      chat_type: 'group',
+      message_type: 'text',
+      content: JSON.stringify({ text: PRODUCTION_NEW_TEXT }),
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'AI 助手，杂项' }],
+    },
+  };
+}
+
+test('extractText strips the mention placeholder and the plain-text bot name', () => {
+  const event = productionNewEvent();
+  const text = extractText(event, { botNames: botNamesFor(event, 'ou_bot') });
+  assert.ok(text.startsWith('/new'), `expected a leading /new, got ${JSON.stringify(text)}`);
+  const parsed = parseNewCommand(text);
+  assert.equal(parsed.matched, true);
+  assert.ok(parsed.title, 'the title after /new survives');
+  assert.ok(parsed.title.startsWith('zd '), parsed.title);
+  // Without the resolved name only the placeholder is removed, so the command
+  // parser is never invoked on the plain-text name by accident.
+  const unresolved = extractText(event);
+  assert.ok(unresolved.startsWith('@ AI 助手，杂项'), JSON.stringify(unresolved));
+  assert.equal(parseNewCommand(unresolved).matched, false);
+});
+
+test('extractInboundMessage applies the resolved bot names to text and post bodies', () => {
+  const textEvent = productionNewEvent();
+  const textMessage = extractInboundMessage(textEvent, {}, {
+    botNames: botNamesFor(textEvent, 'ou_bot'),
+  });
+  assert.ok(textMessage.content.startsWith('/new'), textMessage.content);
+
+  const postEvent = {
+    message: {
+      message_id: 'om_new_post',
+      message_type: 'post',
+      mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' }, name: 'AI 助手，杂项' }],
+      content: JSON.stringify({
+        content: [[
+          { tag: 'text', text: '@ AI 助手，杂项 /new 修复登录页 ' },
+          { tag: 'at', user_id: '@_user_1' },
+        ]],
+      }),
+    },
+  };
+  const postMessage = extractInboundMessage(postEvent, {}, {
+    botNames: botNamesFor(postEvent, 'ou_bot'),
+  });
+  assert.equal(postMessage.content, '/new 修复登录页');
+  assert.deepEqual(parseNewCommand(postMessage.content), { matched: true, title: '修复登录页' });
 });
 
 test('extractInboundMessage lazily downloads a Feishu image resource as a bounded stream', async () => {
