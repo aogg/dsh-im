@@ -174,6 +174,13 @@ test('a hanging channel still cannot break the channel activation contract', asy
     createDeliveryService: () => ({}),
     installHostLanguage: () => ({ ready: Promise.resolve() }),
     installBotSessionRegistry: () => null,
+    // 本用例只验证渠道启动顺序契约：ctx 有 on 且 apply config 未覆写
+    // dshHome，真实 installHostLifecycle 会往真实 DSH_HOME 写/删心跳与退出
+    // 标记（心跳修复后确实落盘，测试残留会让下次真实重启误发 ❌[致命]）。
+    // 通知设施一并桩掉；首个用例已用 tmpdir dshHome 覆盖真实通知行为。
+    installWorkspaceNotifier: () => ({ close() {} }),
+    installHostLifecycle: () => ({}),
+    scheduleStartupNotice: () => Promise.resolve(null),
   });
   const ctx = {
     logger: { error() {}, warn() {}, info() {} },
