@@ -5544,8 +5544,9 @@ test('Feishu exposes a structured model rate limit without changing connection s
 
 // ── Interactive cards: menus, session lists, workspace lists ───────────────
 
-function cardClient(onSend, onPatch = null) {
+function cardClient(onSend, onPatch = null, onReply = null) {
   let sequence = 0;
+  let replySequence = 0;
   const client = {
     im: { v1: { message: { create: async (request) => {
       const outgoing = {
@@ -5563,6 +5564,14 @@ function cardClient(onSend, onPatch = null) {
   if (typeof onPatch === 'function') {
     client.im.v1.message.patch = async (request) => (
       await onPatch(request) ?? { code: 0 }
+    );
+  }
+  if (typeof onReply === 'function') {
+    client.im.v1.message.reply = async (request) => (
+      await onReply(request) ?? {
+        code: 0,
+        data: { message_id: `om_reply_${++replySequence}` },
+      }
     );
   }
   return client;
@@ -6804,7 +6813,22 @@ function collectVisibleCardText(card) {
   return fragments.join('\n');
 }
 
-test('model card pagination preserves its page across model selection and refreshes the same card', async () => {
+function bridgeModelHarness(catalog, onSelected = () => {}) {
+  return {
+    ...sessionsHarness(1),
+    listModels: async () => ({ ...catalog(), failures: [] }),
+    workspaceSession: () => ({
+      models: async () => ({ ...catalog(), failures: [] }),
+      sessionExists: async () => true,
+      isRunning: async () => false,
+      hasActiveTurn: async () => false,
+      selectModel: async (selection) => { onSelected(selection); return { selected: selection }; },
+    }),
+    selectSessionModel: async (_key, value) => { onSelected(value); return { selected: value }; },
+  };
+}
+
+test('model card pagination keeps its offset window across model selection and refreshes the same card', async () => {
   const fixture = stateFixture();
   const sent = [];
   let selected = { provider: 'provider', model: 'model-00' };
@@ -6817,18 +6841,7 @@ test('model card pagination preserves its page across model selection and refres
       return { code: 0 };
     }),
     channel: {},
-    harness: {
-      ...sessionsHarness(1),
-      listModels: async () => ({ ...catalog(), failures: [] }),
-      workspaceSession: () => ({
-        models: async () => ({ ...catalog(), failures: [] }),
-        sessionExists: async () => true,
-        isRunning: async () => false,
-        hasActiveTurn: async () => false,
-        selectModel: async (selection) => { selected = selection; return { selected }; },
-      }),
-      selectSessionModel: async (_key, value) => { selected = value; return { selected }; },
-    },
+    harness: bridgeModelHarness(catalog, (selection) => { selected = selection; }),
     state: fixture.state,
     status: bridgeStatus(),
     allowedSenderOpenIds: new Set(['ou_owner']),
@@ -6836,24 +6849,181 @@ test('model card pagination preserves its page across model selection and refres
   await fixture.state.setSession('p2p:ou_owner', 'session-01');
   await bridge.accept(event('model-card-open', '/m', { senderOpenId: 'ou_owner' }));
   await bridge.waitForIdle();
-  const first = sent.at(-1).content;
-  await bridge.onCardAction(cardActionEvent('om_card_1', 'models:2', 'ou_owner'));
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'models:30', 'ou_owner'));
   await bridge.waitForIdle();
-  const third = sent.at(-1).content;
-  assert.match(JSON.stringify(third), /model-40/);
-  assert.equal(selectsFromCard(third).find((select) => select.name === 'model_pick')?.options.length, 5);
-  const modelPick = selectsFromCard(third).find((select) => select.name === 'model_pick');
-  await bridge.onCardAction({
-    operator: { open_id: 'ou_owner' },
-    action: { value: { action: 'model_pick' }, option: modelPick.options[0].value },
-    context: { open_message_id: 'om_card_1' },
-  });
+  const windowCard = sent.at(-1).content;
+  // models:30 的 30 = 窗口起点（全量序号）：窗口 30–44（末窗不足一页）。
+  assert.equal(selectsFromCard(windowCard).find((select) => select.name === 'model_pick')?.options.length, 15);
+  assert.match(JSON.stringify(windowCard), /第 31–45 \/ 共 45 个模型/);
+  assert.doesNotMatch(JSON.stringify(windowCard), /model-29/);
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'model:select:provider/model-40', 'ou_owner'));
   await bridge.waitForIdle();
   assert.equal(selected.model, 'model-40');
   const refreshed = sent.filter((item) => item.msgType === 'interactive').at(-1);
   assert.equal(refreshed.patched, 'om_card_1');
-  assert.match(JSON.stringify(refreshed.content), /model-40/);
-  assert.ok(first);
+  // 选中刷新沿用回调前的窗口起点；当前模型在窗口内带 ✓，无「不在本页」提示。
+  const refreshedPick = selectsFromCard(refreshed.content).find((select) => select.name === 'model_pick');
+  assert.equal(refreshedPick?.options.length, 15);
+  assert.equal(refreshedPick?.options.at(0)?.value, 'provider/model-30');
+  assert.match(JSON.stringify(refreshed.content), /provider\/model-40 ✓/);
+  assert.doesNotMatch(JSON.stringify(refreshed.content), /当前模型不在本页/);
+});
+
+test('model card navigation buttons move the window start by MODEL_PAGE_SIZE', async () => {
+  const fixture = stateFixture();
+  const sent = [];
+  const patches = [];
+  let selected = { provider: 'provider', model: 'model-00' };
+  const models = Array.from({ length: 45 }, (_, index) => ({ id: `model-${String(index).padStart(2, '0')}`, name: `Model ${index}` }));
+  const catalog = () => ({ groups: [{ id: 'provider', name: 'Provider', models }], current: selected });
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async () => {}, async (request) => {
+      patches.push(JSON.parse(request.data.content));
+      return { code: 0 };
+    }, async (outgoing) => sent.push(outgoing)),
+    channel: {},
+    harness: bridgeModelHarness(catalog, (selection) => { selected = selection; }),
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+  });
+  await bridge.accept(event('model-card-nav', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'models:30', 'ou_owner'));
+  await bridge.waitForIdle();
+  const navOf = (card) => buttonsFromCard(card)
+    .filter((button) => /^models:\d+$/.test(callbackAction(button) ?? ''))
+    .map((button) => [button.text.content, callbackAction(button)]);
+  // 窗口起点 30：◀ 回到 10，▶ 已是末窗，钳制到最后一个整窗起点 40。
+  assert.deepEqual(navOf(patches.at(-1)), [['◀ 上一页', 'models:10'], ['最后一页', 'models:40']]);
+
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'models:10', 'ou_owner'));
+  await bridge.waitForIdle();
+  const midCard = patches.at(-1);
+  assert.match(JSON.stringify(midCard), /第 11–30 \/ 共 45 个模型/);
+  assert.deepEqual(navOf(midCard), [['◀ 上一页', 'models:0'], ['下一页 ▶', 'models:30']]);
+
+  // 越界翻页钳制到单条末窗。
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'models:999', 'ou_owner'));
+  await bridge.waitForIdle();
+  const tailCard = patches.at(-1);
+  assert.equal(selectsFromCard(tailCard).find((select) => select.name === 'model_pick')?.options.length, 1);
+  assert.match(JSON.stringify(tailCard), /第 45–45 \/ 共 45 个模型/);
+});
+
+test('model and preset card confirmations reply to the card message and persist the bot default', async () => {
+  const fixture = stateFixture();
+  const patches = [];
+  const replies = [];
+  const persisted = [];
+  let selected = { provider: 'provider', model: 'model-00' };
+  const models = Array.from({ length: 45 }, (_, index) => ({ id: `model-${String(index).padStart(2, '0')}`, name: `Model ${index}` }));
+  const presets = [{ id: 'preset-00', label: 'Preset 00' }, { id: 'preset-01', label: 'Preset 01' }];
+  const presetCatalog = () => ({ defaultId: 'preset-00', items: presets.map((item) => ({ ...item })) });
+  const catalog = () => ({ groups: [{ id: 'provider', name: 'Provider', models }], current: selected });
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async () => {}, async (request) => {
+      patches.push(JSON.parse(request.data.content));
+      return { code: 0 };
+    }, async (request) => {
+      replies.push(request);
+      // 卡片 reply 产生的新消息 id：让菜单卡路由仍落在 om_card_1 上。
+      return { code: 0, data: { message_id: 'om_card_1' } };
+    }),
+    channel: {},
+    harness: {
+      ...bridgeModelHarness(catalog, (selection) => { selected = selection; }),
+      agentPresetSettings: async () => ({ agentPreset: 'preset-00', agentPresetCatalog: presetCatalog() }),
+      updateAgentPreset: async (value) => ({ agentPreset: value, agentPresetCatalog: presetCatalog() }),
+      // scoped harness 的机器人级写入口：bridge 必须经它持久化模型选择。
+      updateModel: async (selection) => { persisted.push(selection); return selection; },
+    },
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+  });
+  await fixture.state.setSession('p2p:ou_owner', 'session-01');
+  await bridge.accept(event('model-card-reply', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  // 菜单卡自身经 reply 落在原话题，但那是 interactive 卡；此处只统计文本确认。
+  const textReplies = () => replies.filter((request) => request.data.msg_type === 'text');
+  assert.equal(textReplies().length, 0, 'plain /m must not send a text reply');
+
+  // 1) 卡片路径 model:select: → 确认文案 replyTo=om_card_1，机器人级记忆恰一次。
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'model:select:provider/model-40', 'ou_owner'));
+  await bridge.waitForIdle();
+  assert.equal(textReplies().length, 1);
+  assert.equal(textReplies()[0].path.message_id, 'om_card_1');
+  const modelConfirmation = JSON.parse(textReplies()[0].data.content).text;
+  assert.match(modelConfirmation, /模型已切换为/);
+  assert.match(modelConfirmation, /provider\/model-40/);
+  assert.deepEqual(persisted, [{ provider: 'provider', model: 'model-40' }]);
+
+  // 2) reasoning:select: → 同样回复卡片消息留在原话题。
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'reasoning:select:__reasoning_default__', 'ou_owner'));
+  await bridge.waitForIdle();
+  assert.equal(textReplies().length, 2);
+  assert.equal(textReplies()[1].path.message_id, 'om_card_1');
+  assert.match(JSON.parse(textReplies()[1].data.content).text, /推理等级已切换为/);
+  assert.deepEqual(persisted, [{ provider: 'provider', model: 'model-40' }],
+    'reasoning switching must not write the bot-level model default');
+
+  // 3) preset:select: / preset_default → 确认文案也回复卡片消息。
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'presets', 'ou_owner'));
+  await bridge.waitForIdle();
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'preset:select:preset-01', 'ou_owner'));
+  await bridge.waitForIdle();
+  assert.equal(textReplies().length, 3);
+  assert.equal(textReplies()[2].path.message_id, 'om_card_1');
+  assert.match(JSON.parse(textReplies()[2].data.content).text, /Agent Preset/);
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'preset_default', 'ou_owner'));
+  await bridge.waitForIdle();
+  assert.equal(textReplies().length, 4);
+  assert.equal(textReplies()[3].path.message_id, 'om_card_1');
+  assert.match(JSON.parse(textReplies()[3].data.content).text, /Agent Preset/);
+});
+
+test('bot model persistence failure degrades to session-level without blocking the confirmation', async () => {
+  const fixture = stateFixture();
+  const patches = [];
+  const replies = [];
+  let selected = { provider: 'provider', model: 'model-00' };
+  const models = Array.from({ length: 45 }, (_, index) => ({ id: `model-${String(index).padStart(2, '0')}`, name: `Model ${index}` }));
+  const catalog = () => ({ groups: [{ id: 'provider', name: 'Provider', models }], current: selected });
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async () => {}, async (request) => {
+      patches.push(JSON.parse(request.data.content));
+      return { code: 0 };
+    }, async (request) => {
+      replies.push(request);
+      // 卡片 reply 产生的新消息 id：让菜单卡路由仍落在 om_card_1 上。
+      return { code: 0, data: { message_id: 'om_card_1' } };
+    }),
+    channel: {},
+    harness: {
+      ...bridgeModelHarness(catalog, (selection) => { selected = selection; }),
+      // 模拟 bot store 不可用：写入口必须自容错，确认文案不能被阻塞。
+      updateModel: async () => {
+        throw Object.assign(new Error('找不到要修改的机器人。'), { code: 'workspace-bot-not-found' });
+      },
+    },
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn() {}, error() {} },
+  });
+  await fixture.state.setSession('p2p:ou_owner', 'session-01');
+  await bridge.accept(event('model-card-degrade', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'model:select:provider/model-05', 'ou_owner'));
+  await bridge.waitForIdle();
+  const textReply = replies.filter((request) => request.data.msg_type === 'text').at(-1);
+  assert.ok(textReply, 'the confirmation must still be delivered');
+  assert.equal(textReply.path.message_id, 'om_card_1');
+  assert.match(JSON.parse(textReply.data.content).text, /模型已切换为/);
+  assert.equal(selected.model, 'model-05', 'the session-level switch must survive');
+  const refreshed = patches.at(-1);
+  assert.match(JSON.stringify(refreshed), /provider\/model-05 ✓/);
 });
 
 // ── 菜单「更多」哨兵路由 + 预设/工作区列表翻页回调 ──────────────────────────
@@ -6920,7 +7090,7 @@ test('menu more-sentinel picks reroute to the existing list-card actions', async
   assert.match(JSON.stringify(presetList), /第 1\/3 页 · 共 45 个预设/);
   const modelList = await clickSentinel('model_pick', MENU_MORE_SENTINELS.models);
   assert.equal(modelList.header.title.content, '🧠 模型列表');
-  assert.match(JSON.stringify(modelList), /第 1\/3 页 · 共 45 个模型/);
+  assert.match(JSON.stringify(modelList), /第 1–20 \/ 共 45 个模型/);
   assert.ok(patches.every((patch) => patch.path.message_id === 'om_card_1'),
     'every sentinel rerender stays on the original menu card');
 });

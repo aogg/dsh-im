@@ -18,6 +18,7 @@ import {
 } from '../src/channels/shared/model-setting.mjs';
 import {
   BotWorkspaceStore,
+  createBotWorkspaceScope,
   createWorkspaceAwareController,
 } from '../src/channels/shared/bot-workspace-store.mjs';
 import {
@@ -184,6 +185,42 @@ test('workspace-aware model setting refreshes the catalog and rejects unavailabl
   const cleared = await controller.updateModel('bot_one', null);
   assert.equal(cleared.bots[0].model, null);
   assert.deepEqual(cleared.modelCatalog, catalog);
+});
+
+test('scoped harness updateModel persists a validated bot-level model default', async (t) => {
+  const { path, workspace } = await fixture(t);
+  const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace: workspace }).load();
+  await workspaces.ensure('bot_one');
+  const state = { sessionFor: () => null, setSession: async () => true };
+  const scope = createBotWorkspaceScope({
+    async listModels() { return CATALOG; },
+  }, { botId: 'bot_one', workspaces, state });
+
+  // 合法选择：写入成功且 modelFor 读回一致（含推理等级）。
+  assert.deepEqual(await scope.harness.updateModel(MODEL), MODEL);
+  assert.deepEqual(workspaces.modelFor('bot_one'), MODEL);
+  assert.deepEqual(await scope.harness.updateModel(REASONING_MODEL), REASONING_MODEL);
+  assert.deepEqual(workspaces.modelFor('bot_one'), REASONING_MODEL);
+
+  // 实时目录里没有的模型 → model-selection-unavailable，已保存默认保持不变。
+  await assert.rejects(scope.harness.updateModel({ provider: 'openai', model: 'missing' }), {
+    code: 'model-selection-unavailable',
+  });
+  assert.deepEqual(workspaces.modelFor('bot_one'), REASONING_MODEL);
+
+  // reasoningEffort 不被该模型支持 → model-reasoning-unavailable。
+  await assert.rejects(scope.harness.updateModel({ ...MODEL, reasoningEffort: 'unsupported' }), {
+    code: 'model-reasoning-unavailable',
+  });
+  assert.deepEqual(workspaces.modelFor('bot_one'), REASONING_MODEL);
+
+  // incarnation 不匹配（机器人被移除后重绑）→ workspace-bot-not-found。
+  const incarnation = workspaces.incarnationFor('bot_one');
+  await workspaces.remove('bot_one');
+  await workspaces.ensure('bot_one');
+  assert.notEqual(workspaces.incarnationFor('bot_one'), incarnation);
+  await assert.rejects(scope.harness.updateModel(MODEL), { code: 'workspace-bot-not-found' });
+  assert.equal(workspaces.modelFor('bot_one'), null);
 });
 
 test('saving model settings bypasses the shared catalog cache and reuses the fresh response', async (t) => {

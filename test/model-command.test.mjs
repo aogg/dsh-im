@@ -1007,3 +1007,112 @@ test(`model command failures use safe user-facing messages for ${code}`, async (
 test('non-model input is left for ordinary message routing', async () => {
   assert.equal(await runModelCommand('hello', {}, {}, 'direct:one'), null);
 });
+
+// ── persistBotModel：/model 选择成功后的机器人级持久默认回调 ─────────────────
+
+test('/model success calls persistBotModel exactly once with the applied selection', async () => {
+  const persisted = [];
+  const { calls, harness, state } = fixture({ initialSessionId: 'session-one' });
+  const result = await runModelCommand(
+    '/model deepseek-official/deepseek-v4-pro',
+    harness,
+    state,
+    'direct:one',
+    { persistBotModel: async (selection) => {
+      calls.push(['persistBotModel', selection]);
+      persisted.push(selection);
+    } },
+  );
+
+  assert.match(result.message, /模型已切换为/);
+  assert.deepEqual(persisted, [{ provider: 'deepseek-official', model: 'deepseek-v4-pro' }]);
+  // 回调被 await，且发生在会话切换确认（selectModel）之后。
+  assert.deepEqual(
+    calls.filter(([name]) => name === 'selectModel' || name === 'persistBotModel'),
+    [
+      ['selectModel', 'session-one', { provider: 'deepseek-official', model: 'deepseek-v4-pro' }, {}],
+      ['persistBotModel', { provider: 'deepseek-official', model: 'deepseek-v4-pro' }],
+    ],
+  );
+});
+
+test('/model persists the resolved reasoningEffort together with the selection', async () => {
+  const persisted = [];
+  const resolvedDefault = {
+    provider: 'deepseek-official',
+    model: 'deepseek-v4-pro',
+    reasoningEffort: 'medium',
+  };
+  const { harness, state } = fixture({
+    initialSessionId: 'session-one',
+    globalCatalog: REASONING_CATALOG,
+    sessionCatalog: reasoningSessionCatalog(),
+    selectionResult: resolvedDefault,
+    selectionReadback: resolvedDefault,
+  });
+  const result = await runModelCommand(
+    '/model deepseek-official/deepseek-v4-pro',
+    harness,
+    state,
+    'direct:one',
+    { persistBotModel: async (selection) => { persisted.push(selection); } },
+  );
+
+  assert.match(result.message, /模型已切换为/);
+  assert.deepEqual(persisted, [resolvedDefault]);
+});
+
+test('persistBotModel stays exclusive to successful /model selections', async () => {
+  const persisted = [];
+  const track = (selection) => { persisted.push(selection); };
+
+  // /models 列表、/model 只读查询、/reasoning 切换、选择失败：都不触发持久化。
+  const listing = fixture({ initialSessionId: 'session-one' });
+  await runModelCommand('/models', listing.harness, listing.state, 'direct:one', { persistBotModel: track });
+
+  const reading = fixture({
+    initialSessionId: 'session-one',
+    sessionCatalog: reasoningSessionCatalog(),
+  });
+  await runModelCommand('/model', reading.harness, reading.state, 'direct:one', { persistBotModel: track });
+
+  const reasoning = fixture({
+    initialSessionId: 'session-one',
+    globalCatalog: REASONING_CATALOG,
+    sessionCatalog: reasoningSessionCatalog(),
+  });
+  const switched = await runModelCommand(
+    '/reasoning max', reasoning.harness, reasoning.state, 'direct:one', { persistBotModel: track },
+  );
+  assert.match(switched.message, /推理等级已切换为/);
+
+  const missing = fixture({ initialSessionId: 'session-one' });
+  const failed = await runModelCommand(
+    '/model openrouter/no-such-model', missing.harness, missing.state, 'direct:one', { persistBotModel: track },
+  );
+  assert.match(failed.message, /没有找到模型/);
+
+  assert.deepEqual(persisted, []);
+});
+
+test('runModelCommand awaits persistBotModel and leaves fault tolerance to the callback', async () => {
+  // 契约：回调自容错、绝不抛出（bridge 侧包裹降级）。命令层不吞回调错误：
+  // 回调被调用、被 await，其失败会进入 select 错误路径而不是伪装成功。
+  let observed = null;
+  const { harness, state } = fixture({ initialSessionId: 'session-one' });
+  const result = await runModelCommand(
+    '/model deepseek-official/deepseek-v4-pro',
+    harness,
+    state,
+    'direct:one',
+    {
+      persistBotModel: async (selection) => {
+        observed = selection;
+        throw new Error('bot store offline');
+      },
+    },
+  );
+
+  assert.deepEqual(observed, { provider: 'deepseek-official', model: 'deepseek-v4-pro' });
+  assert.doesNotMatch(result.message, /模型已切换为/);
+});

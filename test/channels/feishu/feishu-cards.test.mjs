@@ -19,6 +19,7 @@ import {
   modelCard,
   presetCard,
   questionCard,
+  resolveModelWindowOffset,
   sessionListCard,
   statusCard,
   steerCard,
@@ -369,24 +370,122 @@ test('menu model picker remains capped at the compact-menu limit', () => {
   assert.equal(pick?.options.length, 30);
 });
 
-test('model cards paginate large catalogs and expose navigation actions', () => {
-  const models = Array.from({ length: 45 }, (_, index) => ({ id: `model-${index}`, name: `Model ${index}` }));
-  const first = JSON.parse(modelCard({ groups: [{ id: 'provider', name: 'Provider', models }], current: null }, { page: 0 }));
-  assert.equal(selects(first).find((s) => s.name === 'model_pick')?.options.length, 20);
-  assert.match(JSON.stringify(first), /models:1/);
-  const third = JSON.parse(modelCard({ groups: [{ id: 'provider', name: 'Provider', models }], current: null }, { page: 2 }));
-  assert.equal(selects(third).find((s) => s.name === 'model_pick')?.options.length, 5);
-  assert.match(JSON.stringify(third), /最后一页/);
+// 45 个模型的目录：models:N 的 N = 窗口起点（全量序号），末窗允许不足一页。
+function largeModelCatalog(current = null, length = 45) {
+  const models = Array.from({ length }, (_, index) => ({ id: `model-${index}`, name: `Model ${index}` }));
+  return { groups: [{ id: 'provider', name: 'Provider', models }], current };
+}
+
+function pageLine(card) {
+  return card.body.elements.find((element) => /共 \d+ 个模型/.test(element.text?.content ?? ''))?.text.content;
+}
+
+function modelButtons(card) {
+  return buttons(card).filter((button) => /^models:\d+$/.test(button.behaviors?.[0]?.value?.action ?? ''));
+}
+
+test('model cards render explicit offset windows and clamp navigation to the window-start semantics', () => {
+  const catalog = largeModelCatalog();
+  const tail = JSON.parse(modelCard(catalog, { offset: 30 }));
+  const pick = selects(tail).find((s) => s.name === 'model_pick');
+  // 第 31~45 个模型（15 条，末窗不足一页）。
+  assert.equal(pick?.options.length, 15);
+  assert.deepEqual(pick?.options.map((option) => option.value).at(0), 'provider/model-30');
+  assert.deepEqual(pick?.options.map((option) => option.value).at(-1), 'provider/model-44');
+  assert.equal(pageLine(tail), '第 31–45 / 共 45 个模型');
+  const nav = modelButtons(tail);
+  assert.deepEqual(nav.map((button) => button.text.content), ['◀ 上一页', '最后一页']);
+  // ◀ 回退一整页到窗口起点 10；▶ 已是末窗，钳制到最后一个整窗起点 40。
+  assert.deepEqual(nav.map((button) => button.behaviors[0].value.action), ['models:10', 'models:40']);
+
+  // 越界 offset 钳制到 total-1：单条窗口。
+  const clamped = JSON.parse(modelCard(catalog, { offset: 999 }));
+  const clampedPick = selects(clamped).find((s) => s.name === 'model_pick');
+  assert.equal(clampedPick?.options.length, 1);
+  assert.equal(clampedPick?.options.at(-1)?.value, 'provider/model-44');
+  assert.equal(pageLine(clamped), '第 45–45 / 共 45 个模型');
+  const clampedNav = modelButtons(clamped);
+  assert.deepEqual(clampedNav.map((button) => button.behaviors[0].value.action), ['models:24', 'models:40']);
 });
 
-test('model cards keep the full model catalog available across pages', () => {
-  const models = Array.from({ length: 35 }, (_, index) => ({ id: `model-${index}`, name: `Model ${index}` }));
-  const card = JSON.parse(modelCard({ groups: [{ id: 'provider', name: 'Provider', models }], current: null }));
+test('model cards keep the full model catalog available across offset windows', () => {
+  const catalog = largeModelCatalog();
+  const card = JSON.parse(modelCard(catalog));
   const pick = selects(card).find((s) => s.name === 'model_pick');
   assert.equal(pick?.options.length, 20);
   assert.equal(pick?.options.at(-1)?.value, 'provider/model-19');
-  const later = JSON.parse(modelCard({ groups: [{ id: 'provider', name: 'Provider', models }], current: null }, { page: 1 }));
-  assert.equal(selects(later).find((s) => s.name === 'model_pick')?.options.at(-1)?.value, 'provider/model-34');
+  const later = JSON.parse(modelCard(catalog, { offset: 20 }));
+  assert.equal(pageLine(later), '第 21–40 / 共 45 个模型');
+  assert.equal(selects(later).find((s) => s.name === 'model_pick')?.options.at(-1)?.value, 'provider/model-39');
+});
+
+test('model cards center the current model when opened without an offset', () => {
+  // 全量序号 35：窗口起点 = clamp(35-10, 0, 45-20) = 25，选中项在窗口中部。
+  const centered = JSON.parse(modelCard(largeModelCatalog({ provider: 'provider', model: 'model-35' })));
+  assert.equal(pageLine(centered), '第 26–45 / 共 45 个模型');
+  const centeredPick = selects(centered).find((s) => s.name === 'model_pick');
+  assert.equal(centeredPick?.options.length, 20);
+  // 0-based 第 10 项（1-based initial_index 11），即窗口中部。
+  assert.equal(centeredPick?.initial_index, 11);
+  assert.match(centeredPick?.options[centeredPick.initial_index - 1].text.content, /Model 35 ✓/);
+  assert.match(JSON.stringify(centered), /provider\/model-35 ✓/);
+
+  // 当前模型是第 0 个：窗口起点 0。
+  const first = JSON.parse(modelCard(largeModelCatalog({ provider: 'provider', model: 'model-0' })));
+  assert.equal(pageLine(first), '第 1–20 / 共 45 个模型');
+  assert.equal(selects(first).find((s) => s.name === 'model_pick')?.options[0].text.content, 'Provider - Model 0 ✓');
+
+  // 目录不足一页：无翻页按钮。
+  const small = JSON.parse(modelCard(largeModelCatalog(null, 12)));
+  assert.equal(modelButtons(small).length, 0);
+});
+
+test('model card flags the current model only when it is outside the visible window', () => {
+  const current = { provider: 'provider', model: 'model-35' };
+  const offPage = JSON.parse(modelCard(largeModelCatalog(current), { offset: 0 }));
+  assert.match(JSON.stringify(offPage), /当前模型不在本页：provider\/model-35/);
+
+  const onPage = JSON.parse(modelCard(largeModelCatalog(current), { offset: 30 }));
+  assert.equal(JSON.stringify(onPage).includes('当前模型不在本页'), false);
+  const centered = JSON.parse(modelCard(largeModelCatalog(current)));
+  assert.equal(JSON.stringify(centered).includes('当前模型不在本页'), false);
+
+  // 当前模型不在目录里时走「不可用」分支，不再叠加「不在本页」。
+  const unavailable = JSON.parse(modelCard(largeModelCatalog({ provider: 'provider', model: 'ghost' })));
+  assert.match(JSON.stringify(unavailable), /当前模型不可用：provider\/ghost/);
+  assert.equal(JSON.stringify(unavailable).includes('当前模型不在本页'), false);
+});
+
+test('resolveModelWindowOffset clamps explicit offsets and centers the current model', () => {
+  const catalog = largeModelCatalog({ provider: 'provider', model: 'model-35' });
+  // 显式翻页：合法值原样保留，越界钳制到 total-1（末窗可不足一页）。
+  assert.equal(resolveModelWindowOffset(catalog, 0), 0);
+  assert.equal(resolveModelWindowOffset(catalog, 30), 30);
+  assert.equal(resolveModelWindowOffset(catalog, 999), 44);
+  // 未给 offset（undefined/null）= 打开定位，让当前模型居中。
+  assert.equal(resolveModelWindowOffset(catalog, undefined), 25);
+  assert.equal(resolveModelWindowOffset(catalog, null), 25);
+  // 无当前模型：固定从第 0 个开始。
+  assert.equal(resolveModelWindowOffset(largeModelCatalog(), 25), 25);
+  assert.equal(resolveModelWindowOffset(largeModelCatalog(), undefined), 0);
+  // 空目录恒为 0。
+  assert.equal(resolveModelWindowOffset({ groups: [], current: null }, undefined), 0);
+
+  // 居中公式：clamp(idx-10, 0, max(0, total-20))。
+  const cases = [
+    [{ provider: 'provider', model: 'model-0' }, 0],   // 第 0 个 → 起点 0
+    [{ provider: 'provider', model: 'model-44' }, 25], // 末窗边界：保持整页 25–44
+    [{ provider: 'provider', model: 'model-10' }, 0],  // idx-10 = 0
+    [{ provider: 'provider', model: 'model-11' }, 1],
+  ];
+  for (const [current, expected] of cases) {
+    assert.equal(resolveModelWindowOffset(largeModelCatalog(current), undefined), expected);
+  }
+  // 目录不足一页：clamp 上限为 0。
+  const small = largeModelCatalog({ provider: 'provider', model: 'model-11' }, 15);
+  assert.equal(resolveModelWindowOffset(small, undefined), 0);
+  const full = largeModelCatalog({ provider: 'provider', model: 'model-19' }, 20);
+  assert.equal(resolveModelWindowOffset(full, undefined), 0);
 });
 
 test('model card dropdown highlights the current model via initial_index', () => {
