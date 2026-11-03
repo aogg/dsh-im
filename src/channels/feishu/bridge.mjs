@@ -108,6 +108,7 @@ import {
   menuHelpText,
   modelCard,
   presetCard,
+  resolveModelWindowOffset,
   answeredQuestionCard,
   questionCard,
   sessionListCard,
@@ -1721,6 +1722,7 @@ export class FeishuHarnessBridge {
         pendingInteraction: this.#hasPendingInteraction(key),
         busy: this.#queues.has(key),
         control: { owner: this, key },
+        persistBotModel: (selection) => this.#persistBotModel(selection),
         enhancement: captureContextEnhancementSource(
           this.#contextEnhancement,
           event.message.chat_type === 'p2p' ? 'direct' : 'group',
@@ -2455,7 +2457,9 @@ export class FeishuHarnessBridge {
       ?? nonEmptyString(event?.open_message_id)
       ?? nonEmptyString(event?.message_id);
     const route = messageId ? this.#cardKeys.get(messageId) : null;
-    const modelPage = route?.modelPage ?? 0;
+    // 模型卡窗口起点：null 表示「未定位」（打开时让当前模型居中），
+    // 数字表示沿用该窗口（model:select:/reasoning:select: 刷新不跳窗）。
+    const modelOffset = route?.modelOffset ?? null;
     const presetPage = route?.presetPage ?? 0;
     const workspacePage = route?.workspacePage ?? 0;
     if (!route) {
@@ -2499,7 +2503,7 @@ export class FeishuHarnessBridge {
     this.#cardKeys.set(messageId, route);
     const newSessionActionId = nonEmptyString(actionValue.newSessionActionId);
     if (resolvedAction === 'new' && (!route.menuContext || !newSessionActionId)) return Promise.resolve();
-    const entry = { ...route, messageId, selections: multiValues, operatorOpenId, newSessionActionId, modelPage, presetPage, workspacePage };
+    const entry = { ...route, messageId, selections: multiValues, operatorOpenId, newSessionActionId, modelOffset, presetPage, workspacePage };
     const source = nonEmptyString(actionValue.source);
     const formText = nonEmptyString(formValue.steer_text);
     const eventId = nonEmptyString(event?.event_id)
@@ -2535,6 +2539,7 @@ export class FeishuHarnessBridge {
             await this.#sendCard(entry.chatId, customSteerCard(), {
               key: entry.key,
               updateMessageId: entry.messageId,
+              replyTo: entry.messageId,
             });
             return;
           }
@@ -2708,7 +2713,7 @@ export class FeishuHarnessBridge {
     sessionWorkspace = null,
     sessionPage = 0,
     sessionLimit = null,
-    modelPage = 0,
+    modelOffset = null,
     selections = [],
     actor = null,
     menuContext = null,
@@ -2934,7 +2939,7 @@ export class FeishuHarnessBridge {
       return;
     }
     if (action === 'steer') {
-      await this.#showSteerCard(key, chatId, { updateMessageId: messageId });
+      await this.#showSteerCard(key, chatId, { updateMessageId: messageId, replyTo: messageId });
       return;
     }
     // 主菜单「补充指令」下拉：option = steer:<指令> / steer:custom
@@ -2953,8 +2958,12 @@ export class FeishuHarnessBridge {
       return;
     }
     if (action === 'models' || /^models:\d+$/.test(action)) {
-      const page = action === 'models' ? 0 : Number(action.slice('models:'.length));
-      await this.#showModelCard(key, chatId, { updateMessageId: messageId, page: Math.max(0, page) });
+      // models:N 的 N = 窗口起点 offset（◀/▶ 移动 ±MODEL_PAGE_SIZE）；
+      // 不带 N 时打开「当前模型居中」的窗口。范围 clamp 在 #showModelCard。
+      const requestedOffset = action === 'models'
+        ? undefined
+        : Number(action.slice('models:'.length));
+      await this.#showModelCard(key, chatId, { updateMessageId: messageId, offset: requestedOffset });
       return;
     }
     if (action === 'status') {
@@ -2970,27 +2979,31 @@ export class FeishuHarnessBridge {
       return;
     }
     if (action === 'preset_default') {
-      await this.#handlePresetDefault(key, chatId, { updateMessageId: messageId });
+      await this.#handlePresetDefault(key, chatId, { updateMessageId: messageId, replyTo: messageId });
       return;
     }
     if (action.startsWith('preset:select:')) {
       const presetId = action.slice('preset:select:'.length);
       // 哨兵值 = 用户在预设下拉里选了「跟随默认」
       if (presetId === PRESET_FOLLOW_DEFAULT_SENTINEL) {
-        await this.#handlePresetDefault(key, chatId, { updateMessageId: messageId });
+        await this.#handlePresetDefault(key, chatId, { updateMessageId: messageId, replyTo: messageId });
         return;
       }
-      await this.#handlePresetSelect(key, chatId, presetId, { updateMessageId: messageId });
+      await this.#handlePresetSelect(key, chatId, presetId, { updateMessageId: messageId, replyTo: messageId });
       return;
     }
     if (action.startsWith('model:select:')) {
       const modelId = action.slice('model:select:'.length);
-      await this.#handleModelSelect(key, chatId, modelId, { updateMessageId: messageId, page: modelPage });
+      await this.#handleModelSelect(key, chatId, modelId, {
+        updateMessageId: messageId, replyTo: messageId, offset: modelOffset,
+      });
       return;
     }
     if (action.startsWith('reasoning:select:')) {
       const effort = action.slice('reasoning:select:'.length);
-      await this.#handleReasoningSelect(key, chatId, effort, { updateMessageId: messageId, page: modelPage });
+      await this.#handleReasoningSelect(key, chatId, effort, {
+        updateMessageId: messageId, replyTo: messageId, offset: modelOffset,
+      });
       return;
     }
     if (action.startsWith('use:')) {
@@ -3302,9 +3315,9 @@ export class FeishuHarnessBridge {
       sessionPage: Number.isSafeInteger(options.sessionPage) && options.sessionPage >= 0
         ? options.sessionPage
         : 0,
-      modelPage: Number.isSafeInteger(options.modelPage) && options.modelPage >= 0
-        ? options.modelPage
-        : 0,
+      modelOffset: Number.isSafeInteger(options.modelOffset) && options.modelOffset >= 0
+        ? options.modelOffset
+        : null,
       presetPage: Number.isSafeInteger(options.presetPage) && options.presetPage >= 0
         ? options.presetPage
         : 0,
@@ -3595,8 +3608,11 @@ export class FeishuHarnessBridge {
 
   /**
    * Fetch the model catalog and show the model selection card.
+   * `offset` is the window start (models:N pagination); when absent the card
+   * opens a window centered on the current model, and the concrete start is
+   * remembered on the card route so a selection refresh keeps the window.
    */
-  async #showModelCard(key, chatId, { updateMessageId = null, page = 0 } = {}) {
+  async #showModelCard(key, chatId, { updateMessageId = null, offset } = {}) {
     try {
       const signal = this.#cardDataSignal();
       await this.#harness.ensureRunning({ signal });
@@ -3612,7 +3628,12 @@ export class FeishuHarnessBridge {
       if (!catalog) {
         catalog = await this.#harness.listModels({ signal });
       }
-      await this.#sendCard(chatId, modelCard(catalog, { page }), { key, updateMessageId, modelPage: page });
+      const windowStart = resolveModelWindowOffset(catalog, offset);
+      await this.#sendCard(
+        chatId,
+        modelCard(catalog, { offset: windowStart }),
+        { key, updateMessageId, modelOffset: windowStart },
+      );
     } catch (error) {
       await this.#sendFailure(chatId, error, { logLabel: 'model card', replyTo: updateMessageId });
     }
@@ -3766,10 +3787,10 @@ export class FeishuHarnessBridge {
   /**
    * Show the steer card (quick-select dropdown + free-text input).
    */
-  async #showSteerCard(key, chatId, { updateMessageId = null } = {}) {
+  async #showSteerCard(key, chatId, { updateMessageId = null, replyTo = null } = {}) {
     const hasSession = Boolean(this.#state.sessionFor?.(key));
     this.#rememberMenu(key, { kind: 'steer' });
-    await this.#sendCard(chatId, steerCard({ hasSession }), { key, updateMessageId });
+    await this.#sendCard(chatId, steerCard({ hasSession }), { key, updateMessageId, replyTo });
   }
 
   /**
@@ -3856,7 +3877,7 @@ export class FeishuHarnessBridge {
    * catalog validation, busy checks, pending-interaction checks and the
    * session binding lock stay in one place.
    */
-  async #handleReasoningSelect(key, chatId, effort, { updateMessageId = null, replyTo = null, page = 0 } = {}) {
+  async #handleReasoningSelect(key, chatId, effort, { updateMessageId = null, replyTo = null, offset = null } = {}) {
     try {
       const command = effort === REASONING_DEFAULT_SENTINEL ? '/reasoning --default' : `/reasoning ${effort}`;
       const result = await runModelCommand(command, this.#harness, this.#state, key, {
@@ -3872,19 +3893,41 @@ export class FeishuHarnessBridge {
       return;
     }
     try {
-      await this.#showModelCard(key, chatId, { updateMessageId, page });
+      await this.#showModelCard(key, chatId, { updateMessageId, offset });
     } catch (error) {
       this.#logger.warn?.('[dsh-feishu] model card refresh failed after reasoning select:', error.message);
     }
   }
 
-  async #handleModelSelect(key, chatId, modelId, { updateMessageId = null, replyTo = null, page = 0 } = {}) {
+  /**
+   * 机器人级持久默认：IM 内切换模型成功后，把同一选择写入 bot workspace
+   * store，后续新会话按 inheritBotModel 继承。写入失败（store 不可用、机器人
+   * 被重绑、模型目录变化等）只降级为会话级生效并 log warn，绝不抛出——
+   * 确认文案不能被持久化失败阻塞。
+   */
+  async #persistBotModel(selection) {
+    try {
+      if (typeof this.#harness?.updateModel !== 'function') {
+        this.#logger.warn?.('[dsh-feishu] bot model default unavailable: scoped harness exposes no bot model store');
+        return;
+      }
+      await this.#harness.updateModel(selection);
+    } catch (error) {
+      this.#logger.warn?.(
+        '[dsh-feishu] bot model default update failed; keeping the session-level model:',
+        error?.message ?? error,
+      );
+    }
+  }
+
+  async #handleModelSelect(key, chatId, modelId, { updateMessageId = null, replyTo = null, offset = null } = {}) {
     try {
       const result = await runModelCommand(
         `/model ${modelId}`, this.#harness, this.#state, key, {
           signal: this.#signal,
           pendingInteraction: this.#hasPendingInteraction(key),
           control: { owner: this, key },
+          persistBotModel: (selection) => this.#persistBotModel(selection),
         },
       );
       for (const reply of result?.messages ?? [result?.message]) {
@@ -3895,7 +3938,7 @@ export class FeishuHarnessBridge {
       return;
     }
     try {
-      await this.#showModelCard(key, chatId, { updateMessageId, page });
+      await this.#showModelCard(key, chatId, { updateMessageId, offset });
     } catch (error) {
       this.#logger.warn?.('[dsh-feishu] model card refresh failed after model select:', error.message);
     }

@@ -521,6 +521,12 @@ export function isModelCommand(text) {
 }
 
 export async function runModelCommand(text, harness, state, key, options = {}) {
+  // 可选注入回调：/model 选择成功后把同一 selection 写入机器人级持久默认。
+  // 回调契约：自行容错、绝不抛出（调用方如飞书 bridge 会 log warn 并降级为
+  // 仅会话级生效），因此这里不做 try 包裹，失败不得阻塞确认文案。
+  const persistBotModel = typeof options.persistBotModel === 'function'
+    ? options.persistBotModel
+    : null;
   if (!isModelCommand(text)) return null;
   const command = text.trim();
   if (options.hasImages) {
@@ -729,6 +735,9 @@ export async function runModelCommand(text, harness, state, key, options = {}) {
           throw stale;
         }
       }
+      // 会话切换已确认（bound 与新建两条路径在此汇合）：把同一选择同步为
+      // 机器人级持久默认，后续新会话按 inheritBotModel 继承。
+      if (persistBotModel) await persistBotModel(applied);
       return commandResult(t(`模型已切换为：
 {model}
 推理等级：{effort}

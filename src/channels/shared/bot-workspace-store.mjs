@@ -2195,6 +2195,34 @@ export function createBotWorkspaceScope(
           }
         };
       }
+      if (property === 'updateModel') {
+        // 机器人级持久默认的 IM 写入口（scoped harness 已绑定 botId，多机器人
+        // 场景不会写错对象）。与 Web 管理面板的 updateModel 同一套校验：模型
+        // 必须落在实时目录里，reasoningEffort 必须被该模型支持。
+        return async (value, options = {}) => {
+          options?.signal?.throwIfAborted();
+          assertCurrentBotScope(isCurrentScope);
+          const model = validateModelSelection(value);
+          if (model) {
+            if (typeof target.listModels !== 'function') throw unavailableModel();
+            const catalog = await resolveModelCatalog(
+              target.listModels(options.signal ? { signal: options.signal } : {}),
+            );
+            options?.signal?.throwIfAborted();
+            const entry = modelCatalogEntry(catalog, model);
+            if (!entry) throw unavailableModel();
+            if (model.reasoningEffort !== undefined
+              && !entry.reasoning?.efforts?.some((effort) => effort.id === model.reasoningEffort)) {
+              const error = new Error('当前模型不支持所选思考强度，请重新选择。');
+              error.code = 'model-reasoning-unavailable';
+              throw error;
+            }
+          }
+          await workspaces.setModel(botId, model, { incarnation });
+          assertCurrentBotScope(isCurrentScope);
+          return workspaces.modelFor(botId);
+        };
+      }
       if (property === 'currentBusyMessageMode') {
         return () => isCurrentScope() ? workspaces.busyMessageModeFor(botId) : 'queue';
       }

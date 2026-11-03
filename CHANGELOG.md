@@ -14,6 +14,18 @@ This file records the notable changes in each dsh-im release. Its format follows
   `/new` accepts an optional new-session title (`/new fix the login page`): the command word and the title must be separated by whitespace, the command word is case-insensitive, whitespace-only content stays the bare command, and `/newxxx` never matches. The title only names the Session created by the next ordinary message (cleaned with the session-title rules, capped at 60 bytes) and is never sent to the model as a prompt; it is consumed by one session creation. The bare `/new` behaves exactly as before, and restricted users' command permission recognizes the titled form too.
 - 新增默认关闭的 `groupByAgentPreset` 选项，按明确选择的 Agent Preset 为后续新会话创建工作区分组；已有聊天、手动工作区和飞书会话隔离目录保持原路径。
   Added opt-in `groupByAgentPreset` workspace grouping for new sessions with an explicitly selected Agent Preset. Existing chats, manual workspaces and Feishu conversation directories keep their paths.
+- 飞书 IM 内切换模型现在同步写入机器人级持久默认（卡片选型与 `/model` 命令两条路径）：当前会话立即生效之外，同一选择经实时模型目录校验后写入 bot workspace store，后续新会话按 `inheritBotModel` 继承；store 不可用或写入失败时仅记录警告并降级为会话级生效，不阻塞确认文案。Web 管理面板行为不变。
+  Switching models inside Feishu chats now also updates the bot-level persistent default (both the card picker and the `/model` command): on top of taking effect for the current session, the same selection is validated against the live model catalog and written to the bot workspace store, so future sessions inherit it via `inheritBotModel`; an unavailable store or failed write only logs a warning and degrades to session-level effect without blocking the confirmation message. The web management panel behaves as before.
+
+### Changed / 变更
+
+- 飞书模型卡翻页改为「窗口起点」（offset）语义：`models:N` 的 N 表示本窗口第一个模型的全量序号，◀/▶ 移动 ±20，页码行显示「第 x–y / 共 total 个模型」；不带 N 打开模型卡、菜单下拉直接选型与推理等级切换后的刷新，都会把当前模型定位到窗口中部（clamp 规则见方案文档），不再每次从第一页翻起。当前模型不在本窗口时卡片补「当前模型不在本页」提示行；卡片路由 `modelPage` 更名 `modelOffset` 并在选中/刷新时沿用当前窗口。
+  The Feishu model card now pages by window start (offset): `models:N` carries the ordinal of the first model in the window, ◀/▶ move by ±20, and the page line reads "第 x–y / 共 total 个模型" (models x–y of total). Opening the card without N, picking straight from the menu dropdown, and the refresh after a reasoning-effort change all center the current model in the window (clamp rules in the design doc) instead of always starting from page one. A "current model not on this page" hint appears when the current model falls outside the window; the card route field `modelPage` is renamed `modelOffset` and reused across selection refreshes.
+
+### Fixed / 修复
+
+- 飞书卡片操作的确认文案现在与卡片同话题：预设/模型/推理选择、「跟随默认」等分支此前漏传 `replyTo`，「已切换模型」类确认会落到主 feed（托管话题模式下还会新开话题）；现统一回复卡片消息并按会话形态附带 `reply_in_thread`，与 `use:`/`workspace:` 等既有分支一致。补充指令卡的两处原地刷新降级路径同样补齐话题锚定。
+  Feishu card-action confirmations now stay in the card's topic: the preset/model/reasoning selection and "follow default" branches missed `replyTo`, so "model switched" notices landed in the main feed (opening a new topic under managed topic mode); they now reply to the card message with `reply_in_thread` following the conversation shape, matching the existing `use:`/`workspace:` branches. Two steer-card in-place refresh fallbacks gained the same topic anchoring.
 
 ## [5.8.0] - 2026-10-30
 

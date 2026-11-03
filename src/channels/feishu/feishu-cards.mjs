@@ -567,37 +567,80 @@ export function presetCard(catalog, { page = 0 } = {}) {
 // ── Model management card ─────────────────────────────────────────────────
 
 /**
+ * 模型目录的全量扁平列表：数组下标即「窗口起点」语义里的模型序号。
+ */
+export function modelCatalogEntries(catalog) {
+  return (catalog?.groups ?? []).flatMap((group) => (group?.models ?? []).map((model) => ({
+    group, model, id: `${group?.id}/${model?.id}`,
+  })));
+}
+
+/**
+ * 解析模型卡的窗口起点（offset = 本窗口第一个模型在全量列表中的序号）。
+ * 显式传入非负整数（◀/▶ 翻页按钮携带 offset ± MODEL_PAGE_SIZE，旧卡片上的
+ * models:N 在新语义下同样按 offset 解释）时 clamp 到合法范围；未显式给定时
+ * 让当前模型尽量落在窗口中部（idx - MODEL_PAGE_SIZE/2），打开模型卡免翻页。
+ */
+export function resolveModelWindowOffset(catalog, requestedOffset) {
+  const entries = modelCatalogEntries(catalog);
+  const total = entries.length;
+  if (total === 0) return 0;
+  // 显式翻页：clamp 到非空窗口（末窗允许不足一页，◀/▶ 才能走完最后几个模型）。
+  if (Number.isSafeInteger(requestedOffset) && requestedOffset >= 0) {
+    return Math.min(requestedOffset, total - 1);
+  }
+  const currentId = catalog?.current
+    ? `${catalog.current.provider}/${catalog.current.model}`
+    : null;
+  const index = currentId ? entries.findIndex((entry) => entry.id === currentId) : -1;
+  if (index < 0) return 0;
+  // 打开定位：当前模型尽量居中，末窗保持整页（与任务公式一致）。
+  return Math.min(
+    Math.max(index - Math.floor(MODEL_PAGE_SIZE / 2), 0),
+    Math.max(0, total - MODEL_PAGE_SIZE),
+  );
+}
+
+/**
  * Model selection card with a dropdown of available models.
  * The catalog comes from `harness.listModels()` or `session.models()`.
  * Groups are shown as text, then a flat dropdown for selection.
+ * `offset` is the ordinal of the first model in the visible window
+ * (undefined/null opens a window centered on the current model).
  */
-export function modelCard(catalog, { page = 0 } = {}) {
+export function modelCard(catalog, { offset } = {}) {
   const { groups, current } = catalog;
   const currentId = current ? `${current.provider}/${current.model}` : null;
-  const allModels = groups.flatMap((group) => group.models.map((model) => ({
-    group, model, id: `${group.id}/${model.id}`,
-  })));
-  const pages = Math.max(1, Math.ceil(allModels.length / MODEL_PAGE_SIZE));
-  const selectedPage = Number.isSafeInteger(page) && page >= 0 ? Math.min(page, pages - 1) : 0;
-  const currentOrdinal = currentId ? allModels.findIndex((entry) => entry.id === currentId) : -1;
-  const visibleModels = allModels.slice(selectedPage * MODEL_PAGE_SIZE, (selectedPage + 1) * MODEL_PAGE_SIZE);
+  const allModels = modelCatalogEntries(catalog);
+  const total = allModels.length;
+  const windowStart = resolveModelWindowOffset(catalog, offset);
+  const visibleModels = allModels.slice(windowStart, windowStart + MODEL_PAGE_SIZE);
+  const lastWindowStart = Math.max(0, Math.floor((total - 1) / MODEL_PAGE_SIZE) * MODEL_PAGE_SIZE);
+  const currentOffPage = currentId !== null && !visibleModels.some((entry) => entry.id === currentId);
 
   const elements = [
     { tag: 'div', text: markdown(t('**当前模型**：{model}', { model: currentId || t('未设置') })) },
     { tag: 'hr' },
   ];
 
-  if (allModels.length === 0) {
+  if (total === 0) {
     elements.push(
       { tag: 'div', text: markdown(t('当前没有可用模型。')) },
       backButton(),
     );
   } else {
-    const currentUnavailable = currentId && currentOrdinal < 0;
-    elements.push({ tag: 'div', text: markdown(t('第 {page}/{pages} 页 · 共 {total} 个模型', {
-      page: selectedPage + 1, pages, total: allModels.length,
+    const currentUnavailable = currentId && !allModels.some((entry) => entry.id === currentId);
+    elements.push({ tag: 'div', text: markdown(t('第 {from}–{to} / 共 {total} 个模型', {
+      from: windowStart + 1,
+      to: windowStart + visibleModels.length,
+      total,
     })) });
-    if (currentUnavailable) elements.push({ tag: 'div', text: markdown(t('当前模型不可用：{model}', { model: currentId })) });
+    if (currentUnavailable) {
+      elements.push({ tag: 'div', text: markdown(t('当前模型不可用：{model}', { model: currentId })) });
+    } else if (currentOffPage) {
+      // 当前模型不在本窗口时补一行提示，翻页后当前模型依旧可见。
+      elements.push({ tag: 'div', text: markdown(t('当前模型不在本页：{model}', { model: currentId })) });
+    }
     // Bound the Markdown and the picker together, so a large catalog does not
     // produce an oversized card or silently hide selectable entries.
     for (const group of groups) {
@@ -650,12 +693,15 @@ export function modelCard(catalog, { page = 0 } = {}) {
         behaviors: [{ type: 'callback', value: { action: 'reasoning_pick' } }],
       });
     }
-    if (pages > 1) {
+    if (windowStart > 0 || windowStart + MODEL_PAGE_SIZE < total) {
+      // ◀/▶ 按 ±MODEL_PAGE_SIZE 移动窗口起点；首页/末页占位按钮保持原样式。
       elements.push(buttonPair(
-        selectedPage > 0 ? t('◀ 上一页') : t('第一页'),
-        selectedPage > 0 ? `models:${selectedPage - 1}` : 'models:0',
-        selectedPage + 1 < pages ? t('下一页 ▶') : t('最后一页'),
-        selectedPage + 1 < pages ? `models:${selectedPage + 1}` : `models:${pages - 1}`,
+        windowStart > 0 ? t('◀ 上一页') : t('第一页'),
+        windowStart > 0 ? `models:${Math.max(0, windowStart - MODEL_PAGE_SIZE)}` : 'models:0',
+        windowStart + MODEL_PAGE_SIZE < total ? t('下一页 ▶') : t('最后一页'),
+        windowStart + MODEL_PAGE_SIZE < total
+          ? `models:${windowStart + MODEL_PAGE_SIZE}`
+          : `models:${lastWindowStart}`,
       ));
     }
     elements.push({ tag: 'hr' }, backButton());
