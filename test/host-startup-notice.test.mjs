@@ -38,6 +38,7 @@ function quietInternals(overrides = {}) {
     installInjectedContext: () => {},
     installDeliveryRpc: () => {},
     installDeliveryHttp: () => {},
+    installHostLifecycle: () => ({}),
     ...overrides,
   };
 }
@@ -100,6 +101,65 @@ test('Host activation schedules the startup notice once through the injected hoo
   );
   assert.equal(sessionSync.length, 1, '同一安装流程里 Session sync 协调器照常启动');
   assert.equal(fixture.errors.length, 0, '正常路径没有错误日志');
+});
+
+test('Host activation wires one shared guard through notifier, lifecycle and startup hook', async () => {
+  const order = [];
+  const lifecycleInstalls = [];
+  const notifierInstalls = [];
+  const startupOptions = [];
+  const fixture = activation({
+    installSessionSyncCoordinator: () => {},
+    installWorkspaceNotifier: (ctx, service, options) => {
+      order.push('notifier');
+      notifierInstalls.push(options);
+      return { close() {} };
+    },
+    installHostLifecycle: (ctx, service, options) => {
+      order.push('lifecycle');
+      lifecycleInstalls.push(options);
+      return {};
+    },
+    scheduleStartupNotice: (service, options) => {
+      order.push('startup');
+      startupOptions.push(options);
+      return Promise.resolve(null);
+    },
+  });
+
+  await fixture.apply();
+
+  assert.deepEqual(order, ['notifier', 'lifecycle', 'startup'],
+    '崩溃对账（生命周期安装）先于启动通知排定');
+  const guard = notifierInstalls[0].guard;
+  assert.ok(guard, 'notifier 拿到共享守卫');
+  assert.equal(guard.capacity, 5, '守卫默认 5 条/分钟');
+  assert.equal(guard.mergeWindow, 300_000, '同错误合并默认 5 分钟');
+  assert.equal(lifecycleInstalls[0].guard, guard, '宿主生命周期共用同一守卫');
+  assert.deepEqual(lifecycleInstalls[0].config, {});
+  assert.equal(startupOptions[0].guard, guard, '启动通知共用同一守卫');
+});
+
+test('a failing host lifecycle installation cannot break activation either', async () => {
+  const startupNotices = [];
+  const fixture = activation({
+    installSessionSyncCoordinator: () => {},
+    installWorkspaceNotifier: () => ({ close() {} }),
+    installHostLifecycle: () => {
+      throw new Error('lifecycle exploded');
+    },
+    scheduleStartupNotice: (...args) => { startupNotices.push(args); return Promise.resolve(null); },
+  });
+
+  await assert.doesNotReject(() => fixture.apply());
+
+  assert.deepEqual(fixture.channels, CHANNELS.map(([channel]) => channel),
+    '生命周期安装失败时通道照常激活');
+  assert.equal(fixture.errors.length, 1);
+  assert.match(fixture.errors[0][0], /failed to activate Session sync/u);
+  assert.equal(fixture.errors[0][1]?.message, 'lifecycle exploded');
+  assert.equal(startupNotices.length, 0,
+    '同一安装点已失败，启动通知不应再被排定');
 });
 
 test('a failing notifier installation cannot break activation or reach the startup hook', async () => {

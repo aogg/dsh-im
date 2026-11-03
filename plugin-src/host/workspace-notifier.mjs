@@ -6,6 +6,7 @@ import {
   textFromHarnessContent,
 } from '../../src/channels/shared/harness-client.mjs';
 import { normalizeBindingPath } from '../../src/channels/shared/workspace-binding.mjs';
+import { createNotificationGuard } from './notification-guards.mjs';
 
 const MAX_BODY_LENGTH = 3_000;
 const MAX_PROMPT_LENGTH = 120;
@@ -100,6 +101,28 @@ function userCancelled(reason) {
   return reason?.reason?.kind === 'user';
 }
 
+/**
+ * Severity of one turn end: `success` for a completed turn, `warning` for
+ * error/blocked/max-tokens, `info` for an interruption nobody asked for
+ * (interrupted, or aborted for a non-user reason). A user's own abort stays
+ * silent. `family` selects the event key ('completed'/'failed') the turn
+ * reports under; the severity rides along as the message header tag.
+ */
+function turnOutcome(reason) {
+  if (completedTurn(reason)) return { family: 'completed', severity: 'success' };
+  if (userCancelled(reason)) return null;
+  const kind = typeof reason === 'string' ? reason : reason?.kind;
+  const informational = kind === 'interrupted' || kind === 'aborted';
+  return { family: 'failed', severity: informational ? 'info' : 'warning' };
+}
+
+/** First line of a turn-end notice: icon + tag + one-line summary, per severity. */
+const COMPLETED_HEADER = '✅[完成] 任务完成';
+const FAILURE_HEADERS = Object.freeze({
+  warning: '⚠️[异常] 任务异常结束',
+  info: 'ℹ️[信息] 任务已中断',
+});
+
 function workspaceLabel(workspace, entries) {
   const list = Array.isArray(entries) ? entries : [];
   const target = normalizeBindingPath(workspace);
@@ -112,7 +135,7 @@ function workspaceLabel(workspace, entries) {
 
 function completedText({ label, title, sessionId, firstPrompt, prompt, startedAt, body }) {
   return [
-    '✅ 任务完成',
+    COMPLETED_HEADER,
     `工作区：${label}`,
     `会话：${title ?? '—'}`,
     `Session ID：${sessionId ?? '—'}`,
@@ -125,11 +148,11 @@ function completedText({ label, title, sessionId, firstPrompt, prompt, startedAt
   ].join('\n');
 }
 
-function failureText({ label, title, sessionId, firstPrompt, prompt, startedAt, reason }) {
+function failureText({ label, title, sessionId, firstPrompt, prompt, startedAt, reason, severity = 'warning' }) {
   const kind = failureLabel(reason);
   const detail = clip(reason?.error?.message, MAX_SUMMARY_LENGTH);
   return [
-    '⚠️ 任务异常结束',
+    FAILURE_HEADERS[severity] ?? FAILURE_HEADERS.warning,
     `工作区：${label}`,
     `会话：${title ?? '—'}`,
     `Session ID：${sessionId ?? '—'}`,
@@ -148,6 +171,53 @@ export function startupNoticeText(now = Date.now()) {
   return ['🚀 DSH 已启动', `时间：${formatLocalTime(now)}`].join('\n');
 }
 
+/** The clean-stop notice body, sent best-effort while handling SIGTERM/SIGINT. */
+export function shutdownNoticeText(now = Date.now()) {
+  return ['🛑[停止] DSH 宿主已停止', `时间：${formatLocalTime(now)}`].join('\n');
+}
+
+/** The crash notice body, sent when the previous boot left a stale heartbeat. */
+export function crashNoticeText(now = Date.now()) {
+  return ['❌[致命] 上次宿主异常退出（疑似 kill/崩溃）', `时间：${formatLocalTime(now)}`].join('\n');
+}
+
+/**
+ * Send one host-level notice (startup/shutdown/crash) to every bot that
+ * checked `event`. Host events are workspace-independent, so the recipient
+ * lookup is the same listing the startup notice uses. Best-effort: lookup and
+ * send failures are warned about, never thrown; with a guard, targets the
+ * bucket blocks are skipped with a debug line. Returns the delivered count.
+ */
+export async function sendHostEventNotice(deliveryService, event, text, {
+  logger = console,
+  guard = null,
+} = {}) {
+  let targets;
+  try {
+    targets = await deliveryService.listStartupNotificationTargets(event);
+  } catch (error) {
+    logger.warn?.(`[dsh-im] ignored ${event} notification lookup failure [${error?.code ?? error?.name}]`);
+    return 0;
+  }
+  const admitted = guard
+    ? targets.filter((match) => guard.admit(match.botId, match.targetId))
+    : targets;
+  if (admitted.length < targets.length) {
+    logger.debug?.(`[dsh-im] ${event} notification suppressed for ${targets.length - admitted.length} target(s) by rate guards`);
+  }
+  if (admitted.length === 0) return 0;
+  const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
+    match.botId, match.target, text, { format: 'markdown' },
+  )));
+  const failed = results.filter((result) => result.status === 'rejected');
+  if (failed.length > 0) {
+    logger.warn?.(
+      `[dsh-im] ${event} notification delivery failed for ${failed.length}/${admitted.length} target(s)`,
+    );
+  }
+  return admitted.length;
+}
+
 /**
  * Announce one DSH host boot to every bot that checked the startup event. A
  * plugin re-mounted into a long-running host is not a boot, and with no
@@ -163,6 +233,7 @@ export async function scheduleStartupNotice(deliveryService, {
   delayMs = STARTUP_NOTICE_DELAY_MS,
   setTimer = setTimeout,
   unrefTimer = true,
+  guard = null,
 } = {}) {
   // A startup belongs to a freshly booted host; a later plugin reload must
   // stay silent, so the uptime gate comes before any lookup.
@@ -180,20 +251,27 @@ export async function scheduleStartupNotice(deliveryService, {
     const timer = setTimer(resolve, delayMs);
     if (unrefTimer && typeof timer?.unref === 'function') timer.unref();
   });
-  const results = await Promise.allSettled(targets.map((match) => deliveryService.sendWorkspaceNotice(
+  const admitted = guard
+    ? targets.filter((match) => guard.admit(match.botId, match.targetId))
+    : targets;
+  if (admitted.length < targets.length) {
+    logger.debug?.(`[dsh-im] startup notification suppressed for ${targets.length - admitted.length} target(s) by rate guards`);
+  }
+  if (admitted.length === 0) return 0;
+  const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
     match.botId, match.target, text, { format: 'markdown' },
   )));
   const failed = results.filter((result) => result.status === 'rejected');
   if (failed.length > 0) {
     logger.warn?.(
-      `[dsh-im] startup notification delivery failed for ${failed.length}/${targets.length} target(s)`,
+      `[dsh-im] startup notification delivery failed for ${failed.length}/${admitted.length} target(s)`,
     );
   }
-  return targets.length;
+  return admitted.length;
 }
 
 export function createWorkspaceNotifier({
-  deliveryService, logger = console, inputScope, workspaceEntries = null,
+  deliveryService, logger = console, inputScope, workspaceEntries = null, guard = null,
 }) {
   const turns = new Map();
   const sent = new Set();
@@ -233,7 +311,7 @@ export function createWorkspaceNotifier({
     )));
   };
 
-  const notify = async (session, state, event, text) => {
+  const notify = async (session, state, event, text, { severity = 'success', error = null } = {}) => {
     const workspace = state.workspace;
     if (!workspace) return;
     const key = `${state.sessionId}:${state.turn}:${event}`;
@@ -245,15 +323,30 @@ export function createWorkspaceNotifier({
       logger.warn?.(`[dsh-im] ignored workspace notification lookup failure [${error?.code ?? error?.name}]`);
       return;
     }
-    if (targets.length === 0) return;
+    if (targets.length === 0) {
+      // No recipient: previously a silent return, now one debug line so the
+      // "why did nothing arrive" question has an answer in the host log.
+      logger.debug?.(`[dsh-im] workspace notification (${event}) has no recipient for ${workspace}`);
+      return;
+    }
     remember(key);
-    const results = await Promise.allSettled(targets.map((match) => deliveryService.sendWorkspaceNotice(
+    const admitted = guard
+      ? targets.filter((match) => guard.admit(match.botId, match.targetId, error))
+      : targets;
+    if (admitted.length === 0) {
+      logger.debug?.(
+        `[dsh-im] workspace notification (${event}) suppressed for ${targets.length} target(s)`
+          + ' by rate/merge guards',
+      );
+      return;
+    }
+    const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
       match.botId, match.target, text, { format: 'markdown' },
     )));
     const failed = results.filter((result) => result.status === 'rejected');
     if (failed.length > 0) {
       logger.warn?.(
-        `[dsh-im] workspace notification delivery failed for ${failed.length}/${targets.length} target(s)`,
+        `[dsh-im] workspace notification delivery failed for ${failed.length}/${admitted.length} target(s)`,
       );
     }
   };
@@ -316,15 +409,26 @@ export function createWorkspaceNotifier({
       prompt: state.prompt,
       startedAt: state.startedAt,
     };
-    if (completedTurn(reason)) {
+    const outcome = turnOutcome(reason);
+    if (!outcome) return;
+    if (outcome.family === 'completed') {
       await notify(state.session, state, 'completed', completedText({
         ...context,
         body: clip(state.assistant.text, MAX_SUMMARY_LENGTH),
-      }));
+      }), { severity: outcome.severity });
       return;
     }
-    if (userCancelled(reason)) return;
-    await notify(state.session, state, 'failed', failureText({ ...context, reason }));
+    await notify(state.session, state, 'failed', failureText({
+      ...context, reason, severity: outcome.severity,
+    }), {
+      severity: outcome.severity,
+      // Warning and info notices merge on kind + message head; the guard
+      // decides whether this exact failure was already reported recently.
+      error: {
+        kind: failureLabel(reason),
+        message: reason?.error?.message ?? reason?.message ?? '',
+      },
+    });
   };
 
   const tails = new Map();
@@ -365,10 +469,19 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
   logger = console,
   inputScope = ctx?.root ?? ctx,
   workspaceEntries = null,
+  guard = null,
+  notificationLimits = null,
 } = {}) {
   if (typeof ctx?.on !== 'function') throw new TypeError('Workspace notifications require Host session events');
+  // The rate/merge guard is shared with the host lifecycle (startup, shutdown,
+  // crash notices) when the wiring passes one in; otherwise the notifier owns
+  // a default-configured guard (5 notices per bot+target per minute).
+  const ownedGuard = guard ?? (notificationLimits !== null
+    ? createNotificationGuard(notificationLimits)
+    : createNotificationGuard());
   const notifier = createWorkspaceNotifier({
     deliveryService, logger, inputScope,
+    guard: ownedGuard,
     // Session cwd → workspace title for the notification body; a registry
     // without a list simply degrades every label to the path's last segment.
     workspaceEntries: workspaceEntries ?? (() => {
@@ -389,9 +502,10 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
     disposed = true;
     disposeEvent?.();
     notifier.close();
+    if (guard === null) ownedGuard.dispose();
   };
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => close, 'dsh-im: Workspace notifier');
   }
-  return Object.freeze({ ...notifier, close });
+  return Object.freeze({ ...notifier, close, guard: ownedGuard });
 }

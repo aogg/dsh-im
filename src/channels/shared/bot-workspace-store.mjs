@@ -47,6 +47,10 @@ import {
   workspaceManualEditDisabled,
 } from './conversation-directory.mjs';
 import { conversationDirectoryName, prepareDirectoryPath } from './conversation-directory-ensure.mjs';
+// Notification binding entries accept local absolute paths or remote
+// `ssh://<别名>/<远端绝对路径>` keys; the shared normalizer keeps both forms
+// comparable with session workspaces.
+import { isSshBindingEntry, normalizeBindingPath } from './workspace-binding.mjs';
 
 const DELIVERY_DOCUMENT_VERSION = 2;
 const SESSION_SYNC_DOCUMENT_VERSION = 3;
@@ -280,18 +284,28 @@ function normalizeNotificationPaths(value, field) {
   }
   const paths = [];
   for (const item of value) {
-    if (typeof item !== 'string' || !item.trim() || !isAbsolute(item.trim())) {
+    const trimmed = typeof item === 'string' ? item.trim() : '';
+    if (!trimmed) throw invalidWorkspaceConfig(field, 'invalid-notification');
+    const path = normalizeBindingPath(trimmed);
+    // Local entries stay absolute filesystem paths; ssh:// keys must carry a
+    // host and a path (hostless `ssh:///x` is rejected, never read as local).
+    if (path === null || (!isSshBindingEntry(trimmed) && !isAbsolute(trimmed))) {
       throw invalidWorkspaceConfig(field, 'invalid-notification');
     }
-    const path = resolve(item.trim());
     if (!paths.includes(path)) paths.push(path);
   }
   return paths;
 }
 
 // 'startup' is workspace-independent: it keys off the bot's checkbox only, so
-// it is a pure additive key and never bumps the document version.
-const NOTIFICATION_EVENTS = Object.freeze(['completed', 'failed', 'question', 'startup']);
+// it is a pure additive key and never bumps the document version. 'shutdown'
+// and 'crash' are host-level too and follow the same additive policy — they
+// never bump the document version. A persisted document missing either key
+// reads back as opted-in (`true`): a host that never had the choice must still
+// be covered by the stop/crash notices. Only an explicit `false` turns off.
+const NOTIFICATION_EVENTS = Object.freeze(['completed', 'failed', 'question', 'startup', 'shutdown', 'crash']);
+/** Event keys that read back as `true` while absent from the persisted events. */
+const HOST_EVENTS_DEFAULT_TRUE = Object.freeze(new Set(['shutdown', 'crash']));
 
 function normalizeNotificationConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -308,7 +322,10 @@ function normalizeNotificationConfig(value) {
   if (Object.keys(events).some((key) => !NOTIFICATION_EVENTS.includes(key))) {
     throw invalidWorkspaceConfig('notification.events', 'invalid-notification');
   }
-  const normalizedEvents = Object.fromEntries(NOTIFICATION_EVENTS.map((key) => [key, events[key] === true]));
+  const normalizedEvents = Object.fromEntries(NOTIFICATION_EVENTS.map((key) => [
+    key,
+    events[key] === true || (events[key] === undefined && HOST_EVENTS_DEFAULT_TRUE.has(key)),
+  ]));
   let targets = [];
   if (value.targets !== undefined) {
     if (!Array.isArray(value.targets) || value.targets.length > 64) {

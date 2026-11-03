@@ -7,7 +7,16 @@ const EVENT_OPTIONS = Object.freeze([
   Object.freeze({ key: 'failed', label: '异常结束', hint: '出错、被阻断或中断时发送原因' }),
   Object.freeze({ key: 'question', label: '交互提问', hint: '需要补充信息时发到聊天，可直接回复作答' }),
   Object.freeze({ key: 'startup', label: 'DSH 启动', hint: 'DSH 宿主启动完成后通知（与工作区无关，按机器人勾选生效）' }),
+  Object.freeze({ key: 'shutdown', label: 'DSH 停止', hint: 'DSH 宿主收到停止信号（SIGTERM/SIGINT）时尽力补发通知' }),
+  Object.freeze({ key: 'crash', label: '异常退出', hint: '上次宿主未干净退出（疑似 kill/崩溃）时在下次启动补发通知' }),
 ]);
+
+/** Directory bindings accept local absolute paths or ssh:// remote keys. */
+const SSH_DIRECTORY = /^ssh:\/\/[^/\s]+\/\S*$/i;
+
+function isBindableDirectory(value) {
+  return typeof value === 'string' && (value.startsWith('/') || SSH_DIRECTORY.test(value));
+}
 
 export function notificationEventsEnabled(events) {
   return EVENT_OPTIONS.some((option) => events?.[option.key] === true);
@@ -42,7 +51,9 @@ function Button({ children, kind = 'secondary', ...props }) {
 function useNotificationConfig({ account, rpcCall }) {
   const [phase, setPhase] = React.useState('loading');
   const [error, setError] = React.useState(null);
-  const [events, setEvents] = React.useState({ completed: false, failed: false, question: false, startup: false });
+  const [events, setEvents] = React.useState({
+    completed: false, failed: false, question: false, startup: false, shutdown: false, crash: false,
+  });
   const [workspaces, setWorkspaces] = React.useState([]);
   const [directories, setDirectories] = React.useState([]);
   const [selectedTargets, setSelectedTargets] = React.useState([]);
@@ -62,7 +73,10 @@ function useNotificationConfig({ account, rpcCall }) {
       ]);
       if (!mounted.current) return;
       const config = settings?.config ?? {};
-      setEvents({ completed: false, failed: false, question: false, startup: false, ...(config.events ?? {}) });
+      setEvents({
+        completed: false, failed: false, question: false, startup: false, shutdown: false, crash: false,
+        ...(config.events ?? {}),
+      });
       setWorkspaces(Array.isArray(config.workspaces) ? config.workspaces : []);
       setDirectories(Array.isArray(config.directories) ? config.directories : []);
       setSelectedTargets(Array.isArray(config.targets) ? config.targets : []);
@@ -200,7 +214,7 @@ export function WorkspaceBindingSettingsPage({ account, rpcCall }) {
 
   const addDirectory = () => {
     const path = directoryDraft.trim();
-    if (!path || !path.startsWith('/') || directories.includes(path)) return;
+    if (!path || !isBindableDirectory(path) || directories.includes(path)) return;
     void save({ directories: [...directories, path] });
     setDirectoryDraft('');
   };
@@ -245,11 +259,11 @@ export function WorkspaceBindingSettingsPage({ account, rpcCall }) {
         : null,
       h('div', { className: 'dim-targetFormGrid' },
         h('label', { className: 'dim-targetField' },
-          h('span', null, '文件夹路径（自动覆盖其下工作区）'),
+          h('span', null, '文件夹路径（自动覆盖其下工作区，支持 /本地/绝对路径 或 ssh://别名/远端/绝对/路径）'),
           h('input', {
             value: directoryDraft,
             disabled: saving,
-            placeholder: '/code/www/my/github',
+            placeholder: '文件夹路径示例：/code/www/my/github 或 ssh://win/D:/code/www',
             spellCheck: false,
             onChange: (event) => setDirectoryDraft(event.target.value),
           }))),

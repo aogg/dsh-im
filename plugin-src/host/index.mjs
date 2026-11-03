@@ -28,6 +28,8 @@ import { installSidebarSettingsRpc } from './sidebar-settings.mjs';
 import { installInjectedContext } from './injected-context.mjs';
 import { installSessionSyncCoordinator } from './session-sync-coordinator.mjs';
 import { installWorkspaceNotifier, scheduleStartupNotice } from './workspace-notifier.mjs';
+import { installHostLifecycle } from './host-lifecycle.mjs';
+import { createNotificationGuard } from './notification-guards.mjs';
 import { installSessionTitlePrefix } from './session-title-prefix.mjs';
 import { installBotSessionRegistry } from './bot-session-registry.mjs';
 import { installBotSessionsRpc } from './bot-sessions-rpc.mjs';
@@ -67,6 +69,7 @@ export function createImHostPlugin(internals = {}) {
   const startWorkspaceNotifier = internals.installWorkspaceNotifier
     ?? installWorkspaceNotifier;
   const startStartupNotice = internals.scheduleStartupNotice ?? scheduleStartupNotice;
+  const startHostLifecycle = internals.installHostLifecycle ?? installHostLifecycle;
   const makeDeliveryService = internals.createDeliveryService ?? createDeliveryService;
   const startFeishu = internals.applyFeishu ?? applyFeishu;
   const startWeixin = internals.applyWeixin ?? applyWeixin;
@@ -289,17 +292,28 @@ export function createImHostPlugin(internals = {}) {
           logger,
           inputScope: ctx.root ?? ctx,
         });
+        // One rate/merge guard shared by turn notifications and the host
+        // lifecycle notices; thresholds come from the plugin config with
+        // built-in defaults (5 notices per bot+target per minute, same error
+        // merged for 5 minutes).
+        const guard = createNotificationGuard(config.notificationLimits ?? undefined);
         const notifier = startWorkspaceNotifier(ctx, deliveryService, {
           logger,
           inputScope: ctx.root ?? ctx,
+          guard,
         });
         // The Host question waterfall reaches the notifier through the service,
         // which is created before the channels and stays the same object.
         deliveryService.workspaceQuestions = notifier;
         installDsBotQuestionSync(ctx, deliveryService, { logger });
+        // Host lifecycle: crash reconciliation reads the previous boot's
+        // heartbeat (and clean-exit marker) before this boot writes its own,
+        // then the heartbeat proves liveness and SIGTERM/SIGINT send the stop
+        // notice under a hard ceiling.
+        startHostLifecycle(ctx, deliveryService, { logger, config, guard });
         // Best-effort one-shot: a freshly booted DSH host may greet the bots
         // that checked the startup event. Fire-and-forget; it never throws.
-        void startStartupNotice(deliveryService, { logger });
+        void startStartupNotice(deliveryService, { logger, guard });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate Session sync; continuing with channels', error);
       }

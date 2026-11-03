@@ -580,14 +580,15 @@ export class DeliveryService {
   }
 
   /**
-   * Every delivery target whose bot selected the startup event. A startup
-   * notice belongs to the DSH host boot, not to any workspace, so bindings
-   * play no role: no workspace match filters the result and an unbound bot
-   * still receives it. Without explicit recipients a bot answers with all of
-   * its delivery targets, and the same bot+target pair seen through two
-   * channels is delivered once.
+   * Every delivery target whose bot selected the given host-level event
+   * (`startup` by default; `shutdown` and `crash` share the same listing). A
+   * host notice belongs to the DSH host lifecycle, not to any workspace, so
+   * bindings play no role: no workspace match filters the result and an
+   * unbound bot still receives it. Without explicit recipients a bot answers
+   * with all of its delivery targets, and the same bot+target pair seen
+   * through two channels is delivered once.
    */
-  async listStartupNotificationTargets() {
+  async listStartupNotificationTargets(event = 'startup') {
     const matches = [];
     const seen = new Set();
     for (const { adapter } of this.#adapters.values()) {
@@ -603,7 +604,7 @@ export class DeliveryService {
         let targets;
         try {
           config = await adapter.notificationConfig(botId);
-          if (!config || config.events?.startup !== true) continue;
+          if (!config || config.events?.[event] !== true) continue;
           targets = await adapter.listTargets(botId);
         } catch {
           continue;

@@ -8,7 +8,14 @@ import { BotWorkspaceStore, CURRENT_DOCUMENT_VERSION } from '../src/channels/sha
 import { workspaceMatchesBinding } from '../src/channels/shared/workspace-binding.mjs';
 import { createDeliveryAdapter } from '../plugin-src/host/delivery-adapter.mjs';
 import { createDeliveryService } from '../plugin-src/host/delivery-service.mjs';
-import { createWorkspaceNotifier, scheduleStartupNotice } from '../plugin-src/host/workspace-notifier.mjs';
+import {
+  createWorkspaceNotifier,
+  crashNoticeText,
+  scheduleStartupNotice,
+  sendHostEventNotice,
+  shutdownNoticeText,
+} from '../plugin-src/host/workspace-notifier.mjs';
+import { createNotificationGuard } from '../plugin-src/host/notification-guards.mjs';
 
 async function storeWithBot() {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-im-notification-'));
@@ -28,12 +35,16 @@ test('notification config persists and reloads at the current document version',
     directories: [join(workspace, 'nested')],
     targets: ['tgt_one'],
   });
-  assert.deepEqual(saved.events, { completed: true, failed: false, question: true, startup: false });
+  assert.deepEqual(saved.events, {
+    completed: true, failed: false, question: true, startup: false, shutdown: true, crash: true,
+  });
   assert.deepEqual(saved.workspaces, [workspace]);
 
   const document = JSON.parse(await readFile(path, 'utf8'));
   assert.equal(document.version, CURRENT_DOCUMENT_VERSION);
-  assert.deepEqual(document.notifications['bot-a'].events, { completed: true, failed: false, question: true, startup: false });
+  assert.deepEqual(document.notifications['bot-a'].events, {
+    completed: true, failed: false, question: true, startup: false, shutdown: true, crash: true,
+  });
 
   const reloaded = new BotWorkspaceStore(path, { defaultWorkspace: workspace });
   await reloaded.load();
@@ -72,6 +83,28 @@ test('workspace binding matches exact entries and later workspaces under a folde
   assert.equal(workspaceMatchesBinding('/code/www/new-project', { directories: ['/code/www'] }), true);
   assert.equal(workspaceMatchesBinding('/code/www-other', { directories: ['/code/www'] }), false);
   assert.equal(workspaceMatchesBinding('/code/www', { directories: ['/code/www'] }), true);
+});
+
+test('ssh:// directories cover remote workspaces without touching the local filesystem', () => {
+  // 目录前缀命中：远端绝对路径与其下（含后续新建的）工作区。
+  assert.equal(workspaceMatchesBinding('ssh://win/D:/code/www/proj', { directories: ['ssh://win/D:/code/www'] }), true);
+  assert.equal(workspaceMatchesBinding('ssh://win/D:/code/www', { directories: ['ssh://win/D:/code/www'] }), true);
+  assert.equal(workspaceMatchesBinding('ssh://win/D:/code/www/deep/new-proj', { directories: ['ssh://win/D:/code/www'] }), true);
+  // 同一机器的其他盘 / 其他机器的别名不命中；兄弟目录不误伤。
+  assert.equal(workspaceMatchesBinding('ssh://win/D:/code/www-other', { directories: ['ssh://win/D:/code/www'] }), false);
+  assert.equal(workspaceMatchesBinding('ssh://win/E:/code/www/proj', { directories: ['ssh://win/D:/code/www'] }), false);
+  assert.equal(workspaceMatchesBinding('ssh://linux/code/www/proj', { directories: ['ssh://win/D:/code/www'] }), false);
+  // Windows 反斜杠与末尾分隔符归一化后等价。
+  assert.equal(workspaceMatchesBinding('ssh://win/D:\\code\\www\\proj', { directories: ['ssh://win/D:/code/www'] }), true);
+  assert.equal(workspaceMatchesBinding('ssh://win/D:/code/www/proj', { directories: ['ssh://win/D:/code/www/'] }), true);
+  // 精确条目同样接受 ssh://；scheme 大小写不敏感，路径大小写保留。
+  assert.equal(workspaceMatchesBinding('ssh://win/D:/proj', { workspaces: ['SSH://win/D:/proj'] }), true);
+  assert.equal(workspaceMatchesBinding('ssh://win/D:/Proj', { workspaces: ['ssh://win/D:/proj'] }), false);
+  // 未绑定的本地路径依旧不命中；本地目录匹配不吸收 ssh:// 键。
+  assert.equal(workspaceMatchesBinding('/code/www/demo', { directories: ['ssh://win/D:/code/www'] }), false);
+  assert.equal(workspaceMatchesBinding('ssh://win/D:/code/www/proj', { directories: ['/code/www'] }), false);
+  // 未识别的 scheme 保持本地解释，永远匹配不到远程会话（明确降级）。
+  assert.equal(workspaceMatchesBinding('sftp://win/D:/code/www/proj', { directories: ['ssh://win/D:/code/www'] }), false);
 });
 
 function harness({ workspace, delivered, workspaceEntries } = {}) {
@@ -180,7 +213,7 @@ test('completed notices carry workspace title, session id, prompts, time and dur
   await notifier.whenIdle();
   assert.equal(delivered.length, 1);
   const text = delivered[0].text;
-  assert.match(text, /✅ 任务完成/);
+  assert.match(text, /✅\[完成\] 任务完成/);
   assert.match(text, /工作区：演示工作区（\/code\/www\/demo）/);
   assert.match(text, /会话：修复登录/);
   assert.match(text, /Session ID：session-1/);
@@ -247,7 +280,7 @@ test('failed notices keep the reason label and the error summary', async () => {
   await notifier.whenIdle();
   assert.equal(delivered.length, 1);
   const text = delivered[0].text;
-  assert.match(text, /⚠️ 任务异常结束/);
+  assert.match(text, /⚠️\[异常\] 任务异常结束/);
   assert.match(text, /工作区：demo（\/code\/www\/demo）/);
   assert.match(text, /Session ID：session-1/);
   assert.match(text, /首条提示词：出错的提示/);
@@ -299,7 +332,7 @@ test('notification targets resolve through exact and folder bindings and deliver
   assert.equal(sends[0][2], '任务通知');
 });
 
-test('startup event persists as a pure additive key and old documents still load', async () => {
+test('shutdown and crash persist as additive host-level keys defaulting to true', async () => {
   const { path, workspace, store } = await storeWithBot();
   const saved = await store.setNotification('bot-a', {
     events: { startup: true },
@@ -307,20 +340,48 @@ test('startup event persists as a pure additive key and old documents still load
     directories: [],
     targets: [],
   });
-  assert.deepEqual(saved.events, { completed: false, failed: false, question: false, startup: true });
+  // 缺省补 true：shutdown/crash 是宿主级兜底通知，没选过的存量配置也要覆盖。
+  assert.deepEqual(saved.events, {
+    completed: false, failed: false, question: false, startup: true, shutdown: true, crash: true,
+  });
   const document = JSON.parse(await readFile(path, 'utf8'));
-  assert.equal(document.version, CURRENT_DOCUMENT_VERSION);
+  assert.equal(document.version, CURRENT_DOCUMENT_VERSION, '纯增量键不 bump 文档版本');
 
-  // 旧 v6 文档的 events 没有 startup 键：加载不受影响，读取时补全为 false。
+  // 旧 v6 文档的 events 没有 startup/shutdown/crash 键：加载不受影响，
+  // 读取时 startup 补 false、shutdown/crash 补 true。
   delete document.notifications['bot-a'].events.startup;
+  delete document.notifications['bot-a'].events.shutdown;
+  delete document.notifications['bot-a'].events.crash;
   await writeFile(path, `${JSON.stringify(document, null, 2)}\n`);
   const reloaded = new BotWorkspaceStore(path, { defaultWorkspace: workspace });
   await reloaded.load();
-  assert.deepEqual(reloaded.notificationFor('bot-a').events,
-    { completed: false, failed: false, question: false, startup: false });
+  assert.deepEqual(reloaded.notificationFor('bot-a').events, {
+    completed: false, failed: false, question: false, startup: false, shutdown: true, crash: true,
+  });
 
-  // startup 键在白名单内；未列入的键依旧整份拒绝。
+  // 显式 false 才是关闭；未列入的键依旧整份拒绝。
+  const off = await store.setNotification('bot-a', { events: { shutdown: false, crash: false } });
+  assert.equal(off.events.shutdown, false);
+  assert.equal(off.events.crash, false);
   await assert.rejects(store.setNotification('bot-a', { events: { done: true } }));
+});
+
+test('notification binding entries accept ssh:// paths and keep rejecting the rest', async () => {
+  const { store } = await storeWithBot();
+  const saved = await store.setNotification('bot-a', {
+    events: { completed: true },
+    workspaces: ['ssh://win/D:/code/www/proj'],
+    directories: ['ssh://win/D:/code/www', 'ssh://win/D:\\code\\www\\nested\\'],
+    targets: [],
+  });
+  assert.deepEqual(saved.workspaces, ['ssh://win/D:/code/www/proj']);
+  assert.deepEqual(saved.directories, ['ssh://win/D:/code/www', 'ssh://win/D:/code/www/nested']);
+  await assert.rejects(store.setNotification('bot-a', { directories: ['ssh:///no-host'] }),
+    undefined, '无主机名的 ssh:// 拒绝保存');
+  await assert.rejects(store.setNotification('bot-a', { directories: ['file:///etc'] }),
+    undefined, '非 ssh scheme 不按远程键收下');
+  await assert.rejects(store.setNotification('bot-a', { directories: ['relative/path'] }),
+    undefined, '相对路径依旧拒绝');
 });
 
 function startupAdapter(channel, notificationFor, listDeliveryTargets) {
@@ -435,4 +496,229 @@ test('startup notice sends once after the grace delay and tolerates a failed tar
   assert.equal(sends[0].botId, 'bot_one');
   assert.match(sends[0].text, /^🚀 DSH 已启动\n时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/u);
   assert.match(warnings[0], /startup notification delivery failed for 1\/2 target/u);
+});
+
+test('severity mapping covers the whole turn-end reason table', async () => {
+  const cases = [
+    { reason: { kind: 'completed' }, match: /✅\[完成\] 任务完成/ },
+    { reason: { kind: 'error', error: { message: 'boom' } }, match: /⚠️\[异常\] 任务异常结束/ },
+    { reason: { kind: 'blocked' }, match: /⚠️\[异常\] 任务异常结束/ },
+    { reason: { kind: 'max-tokens' }, match: /⚠️\[异常\] 任务异常结束/ },
+    { reason: { kind: 'interrupted' }, match: /ℹ️\[信息\] 任务已中断/ },
+    { reason: { kind: 'aborted', reason: { kind: 'system' } }, match: /ℹ️\[信息\] 任务已中断/ },
+    { reason: { kind: 'aborted' }, match: /ℹ️\[信息\] 任务已中断/ },
+  ];
+  for (const [index, item] of cases.entries()) {
+    const delivered = [];
+    const { notifier } = harness({ workspace: `/code/www/demo-${index}`, delivered });
+    const session = { id: `session-sev-${index}`, header: { cwd: `/code/www/demo-${index}` } };
+    await runTurn(notifier, session, { reason: item.reason });
+    assert.equal(delivered.length, 1, `reason ${JSON.stringify(item.reason)} 应通知一次`);
+    assert.match(delivered[0].text, item.match);
+    if (item.reason.kind !== 'completed') {
+      assert.match(delivered[0].text, new RegExp(`原因：${item.reason.kind}`));
+    }
+  }
+});
+
+test('interrupted notices keep the failure skeleton but downgrade to info', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  await runTurn(notifier, SESSION, { reason: { kind: 'interrupted' } });
+  assert.equal(delivered.length, 1);
+  const text = delivered[0].text;
+  assert.match(text, /ℹ️\[信息\] 任务已中断/);
+  assert.doesNotMatch(text, /⚠️/);
+  assert.match(text, /工作区：demo（\/code\/www\/demo）/);
+  assert.match(text, /原因：interrupted/);
+});
+
+test('an empty recipient list logs a debug line instead of staying silent', async () => {
+  const debugs = [];
+  const service = {
+    listWorkspaceNotificationTargets: async () => [],
+    listSessionSyncTargets: async () => [],
+    sendWorkspaceNotice: async () => ({ sent: true }),
+  };
+  const notifier = createWorkspaceNotifier({
+    deliveryService: service,
+    logger: { warn() {}, debug: (message) => debugs.push(message) },
+  });
+  await runTurn(notifier, SESSION);
+  assert.equal(debugs.length, 1);
+  assert.match(debugs[0], /no recipient/u);
+  assert.match(debugs[0], /completed/u);
+});
+
+test('the notifier routes sends through the guard bucket and merge window', async () => {
+  let nowMs = 0;
+  // 桶容量 1：第二个回合被令牌桶拦下。
+  const bucketService = {
+    listWorkspaceNotificationTargets: async () => [{
+      channel: 'feishu', botId: 'bot-a', targetId: 'tgt_one',
+      target: { targetId: 'tgt_one', kind: 'user', route: {} },
+    }],
+    listSessionSyncTargets: async () => [],
+    sendWorkspaceNotice: async (botId, target, text) => ({ sent: true, text }),
+  };
+  const bucketNotifier = createWorkspaceNotifier({
+    deliveryService: bucketService,
+    logger: { warn() {}, debug() {} },
+    guard: createNotificationGuard({ perMinute: 1, errorMergeMs: 0, now: () => nowMs }),
+  });
+  await runTurn(bucketNotifier, SESSION);
+  await bucketNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 2 } }, 'other');
+  await bucketNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }, 'other');
+  await bucketNotifier.whenIdle();
+  assert.ok(true, '被拦下的发送不抛错');
+
+  // 同错误合并：同一 kind+message 前 80 字在窗口内只发第一条。
+  const delivered = [];
+  const mergeService = {
+    listWorkspaceNotificationTargets: async () => [{
+      channel: 'feishu', botId: 'bot-a', targetId: 'tgt_one',
+      target: { targetId: 'tgt_one', kind: 'user', route: {} },
+    }],
+    listSessionSyncTargets: async () => [],
+    sendWorkspaceNotice: async (botId, target, text) => {
+      delivered.push(text);
+      return { sent: true };
+    },
+  };
+  const mergeNotifier = createWorkspaceNotifier({
+    deliveryService: mergeService,
+    logger: { warn() {}, debug() {} },
+    guard: createNotificationGuard({ perMinute: 100, errorMergeMs: 300_000, now: () => nowMs }),
+  });
+  const boom = { kind: 'error', error: { message: 'boom' } };
+  await runTurn(mergeNotifier, SESSION, { reason: boom });
+  await mergeNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 3 } }, 'other');
+  await mergeNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/end', data: { turn: 3, reason: boom } }, 'other');
+  await mergeNotifier.whenIdle();
+  assert.equal(delivered.length, 1, '同错误 5 分钟内合并为一条');
+
+  // 换一个 message 指纹立即放行；出窗后同指纹也放行。
+  nowMs = 60_000;
+  await mergeNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 4 } }, 'other');
+  await mergeNotifier.enqueue(SESSION.id, SESSION, {
+    type: 'turn/end',
+    data: { turn: 4, reason: { kind: 'error', error: { message: 'another failure' } } },
+  }, 'other');
+  await mergeNotifier.whenIdle();
+  assert.equal(delivered.length, 2, '不同错误指纹不被合并');
+  nowMs = 360_000;
+  await mergeNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 5 } }, 'other');
+  await mergeNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/end', data: { turn: 5, reason: boom } }, 'other');
+  await mergeNotifier.whenIdle();
+  assert.equal(delivered.length, 3, '合并窗口过期后同错误重新发送');
+});
+
+test('notification guard enforces the token bucket and the same-error merge', () => {
+  let nowMs = 0;
+  const guard = createNotificationGuard({ perMinute: 2, errorMergeMs: 300_000, now: () => nowMs });
+  assert.equal(guard.admit('bot', 'tgt'), true);
+  assert.equal(guard.admit('bot', 'tgt'), true);
+  assert.equal(guard.admit('bot', 'tgt'), false, '同分钟超出容量被拦下');
+  assert.equal(guard.admit('bot', 'tgt_two'), true, '不同 target 有独立桶');
+  nowMs = 30_000;
+  assert.equal(guard.admit('bot', 'tgt'), true, '半分钟后回填一条');
+  assert.equal(guard.admit('bot', 'tgt'), false);
+
+  const merge = createNotificationGuard({ perMinute: 100, errorMergeMs: 300_000, now: () => nowMs });
+  assert.equal(merge.admit('b', 't', { kind: 'error', message: 'boom' }), true);
+  nowMs = 60_000;
+  assert.equal(merge.admit('b', 't', { kind: 'error', message: 'boom' }), false, '同指纹在窗口内合并');
+  assert.equal(merge.admit('b', 't', { kind: 'error', message: 'different failure' }), true, '不同指纹放行');
+  nowMs = 360_001;
+  assert.equal(merge.admit('b', 't', { kind: 'error', message: 'boom' }), true, '出窗后重新发送');
+  // 指纹只取 kind + message 前 80 字。
+  assert.equal(merge.admit('b', 'u', { kind: 'error', message: 'x'.repeat(90) }), true);
+  assert.equal(merge.admit('b', 'u', { kind: 'error', message: `${'x'.repeat(85)}tail` }), false,
+    '前 80 字相同的错误视为同一指纹');
+  assert.equal(merge.errorMerged('b', 'u', { kind: 'error', message: 'x'.repeat(200) }), true);
+  merge.dispose();
+});
+
+test('host-level event targets enumerate per event key with channel dedupe', async () => {
+  const service = createDeliveryService();
+  service.registerAdapter(startupAdapter('telegram',
+    (botId) => ({
+      events: {
+        completed: false, failed: false, question: false,
+        startup: false,
+        shutdown: botId === 'bot_one',
+        crash: botId === 'bot_two',
+      },
+      workspaces: [],
+      directories: [],
+      targets: botId === 'bot_one' ? ['tgt_one'] : ['tgt_two'],
+    }),
+    () => [
+      { targetId: 'tgt_one', kind: 'chat', route: { chatId: '100' } },
+      { targetId: 'tgt_two', kind: 'chat', route: { chatId: '200' } },
+    ]));
+  service.registerAdapter(startupAdapter('slack',
+    (botId) => ({
+      events: {
+        completed: false, failed: false, question: false,
+        startup: false,
+        shutdown: botId === 'bot_one',
+        crash: false,
+      },
+      workspaces: [],
+      directories: [],
+      targets: [],
+    }),
+    () => [
+      { targetId: 'tgt_one', kind: 'chat', route: { chatId: '100' } },
+      { targetId: 'tgt_two', kind: 'chat', route: { chatId: '200' } },
+    ]));
+  const ids = async (event) => (await service.listStartupNotificationTargets(event))
+    .map((match) => [match.channel, match.botId, match.targetId]);
+  assert.deepEqual(await ids('shutdown'), [
+    ['telegram', 'bot_one', 'tgt_one'],
+    ['slack', 'bot_one', 'tgt_two'],
+  ], 'shutdown 按勾选枚举并按 bot+target 去重');
+  assert.deepEqual(await ids('crash'), [['telegram', 'bot_two', 'tgt_two']],
+    'crash 只发给勾选的机器人');
+  assert.deepEqual(await ids(), [], 'startup 未勾选时为空');
+});
+
+test('sendHostEventNotice delivers to admitted targets and degrades explicitly', async () => {
+  const sends = [];
+  const debugs = [];
+  const warnings = [];
+  const logger = { warn: (message) => warnings.push(message), debug: (message) => debugs.push(message) };
+  const targets = [
+    { channel: 'telegram', botId: 'bot_one', targetId: 'tgt_one', target: { targetId: 'tgt_one', kind: 'chat', route: { chatId: '100' } } },
+    { channel: 'telegram', botId: 'bot_one', targetId: 'tgt_two', target: { targetId: 'tgt_two', kind: 'chat', route: { chatId: '200' } } },
+    { channel: 'telegram', botId: 'bot_one', targetId: 'tgt_three', target: { targetId: 'tgt_three', kind: 'chat', route: { chatId: '300' } } },
+  ];
+  const service = {
+    listStartupNotificationTargets: async (event) => (event === 'shutdown' ? targets : []),
+    sendWorkspaceNotice: async (botId, target, text) => {
+      sends.push({ targetId: target.targetId, text });
+      return { sent: true };
+    },
+  };
+  // 每个不同 target 有独立令牌桶，这里用守卫替身钉住「过滤 + debug」行为；
+  // 真实令牌桶的耗尽语义已在前面的 guard 专项用例覆盖。
+  const guard = { admit: (botId, targetId) => targetId !== 'tgt_three' };
+  assert.equal(await sendHostEventNotice(service, 'shutdown', shutdownNoticeText(), { logger, guard }), 2);
+  assert.equal(sends.length, 2);
+  assert.match(sends[0].text, /^🛑\[停止\] DSH 宿主已停止\n时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/u);
+  assert.equal(debugs.length, 1, '被守卫拦下的目标记 debug');
+  assert.match(debugs[0], /suppressed for 1 target/u);
+
+  // 查询失败只警告不抛出；没有勾选者保持安静。
+  const failing = {
+    listStartupNotificationTargets: async () => {
+      throw Object.assign(new Error('registry down'), { code: 'registry-down' });
+    },
+  };
+  assert.equal(await sendHostEventNotice(failing, 'crash', crashNoticeText(), { logger }), 0);
+  assert.match(warnings[0], /crash notification lookup failure/u);
+  const idle = { listStartupNotificationTargets: async () => [] };
+  assert.equal(await sendHostEventNotice(idle, 'crash', crashNoticeText(), { logger }), 0);
+  assert.match(crashNoticeText(Number.NaN), /^❌\[致命\] 上次宿主异常退出（疑似 kill\/崩溃）\n时间：—$/u);
 });

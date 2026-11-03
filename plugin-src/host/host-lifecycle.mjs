@@ -1,0 +1,332 @@
+import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+
+import {
+  crashNoticeText,
+  sendHostEventNotice,
+  shutdownNoticeText,
+} from './workspace-notifier.mjs';
+
+export const HEARTBEAT_INTERVAL_MS = 30_000;
+/** Total ceiling for the SIGTERM/SIGINT stop path so container stop never hangs. */
+export const EXIT_NOTICE_DEADLINE_MS = 3_000;
+
+/**
+ * File layout for the host lifecycle evidence, mirroring the bot-session
+ * registry convention: everything lives under `<dshHome>/integrations/dsh-im/`.
+ */
+export function hostLifecyclePaths(config = {}) {
+  const root = join(
+    resolve(config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')),
+    'integrations', 'dsh-im',
+  );
+  return {
+    root,
+    heartbeatFile: join(root, 'host-heartbeat.json'),
+    cleanExitFile: join(root, 'host-clean-exit.json'),
+  };
+}
+
+/**
+ * Periodically prove this boot is alive: one JSON document with the boot id,
+ * rewritten every `intervalMs`. The timer is unref'd — the heartbeat never
+ * keeps the event loop alive — and `dispose()` stops it. The first write is
+ * delayed by one interval so the crash reconciliation always reads the
+ * PREVIOUS boot's beat before this boot overwrites it.
+ */
+export function startHostHeartbeat({
+  file,
+  bootId,
+  intervalMs = HEARTBEAT_INTERVAL_MS,
+  logger = console,
+  pid = process.pid,
+  startedAt = Date.now(),
+  setTimer = setInterval,
+  clearTimer = clearInterval,
+  writeFileImpl = writeFile,
+  mkdirImpl = mkdir,
+  now = Date.now,
+} = {}) {
+  if (!file || !bootId) throw new TypeError('Host heartbeat requires a file and a boot id');
+  let disposed = false;
+  /** Writes run serialized; a tick never overlaps the previous write. */
+  let pending = Promise.resolve();
+  const write = async () => {
+    await mkdirImpl(dirname(file), { recursive: true, mode: 0o700 });
+    await writeFileImpl(file, `${JSON.stringify({
+      version: 1,
+      bootId,
+      pid,
+      startedAt,
+      updatedAt: now(),
+    }, null, 2)}\n`, 'utf8');
+  };
+  const tick = () => {
+    if (disposed) return;
+    pending = pending.then(() => {
+      // dispose() may have landed while the previous write was in flight.
+      if (disposed) return undefined;
+      return write();
+    }).catch((error) => {
+      logger.warn?.(`[dsh-im] host heartbeat write failed [${error?.code ?? error?.name}]`);
+    });
+  };
+  const timer = setTimer(tick, intervalMs);
+  timer?.unref?.();
+  return Object.freeze({
+    /**
+     * Stop the beat and wait for any in-flight write to settle, so a caller
+     * that reads the file right after dispose observes the final state.
+     */
+    dispose() {
+      disposed = true;
+      clearTimer(timer);
+      return pending;
+    },
+  });
+}
+
+/** Read a heartbeat file; returns `{state, value}` without throwing. */
+async function readHeartbeat(file, { readFileImpl = readFile, logger = console }) {
+  let raw;
+  try {
+    raw = await readFileImpl(file, 'utf8');
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      logger.warn?.(`[dsh-im] host heartbeat read failed [${error?.code ?? error?.name}]`);
+    }
+    return { state: 'absent', value: null };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && typeof parsed.bootId === 'string' && parsed.bootId) {
+      return { state: 'valid', value: parsed };
+    }
+    logger.warn?.('[dsh-im] host heartbeat content is malformed; treated as absent');
+  } catch {
+    // An unparsable beat is an unknown previous state: explicitly not a
+    // claimable crash, and the degradation is logged right above.
+    logger.warn?.('[dsh-im] host heartbeat content is malformed; treated as absent');
+  }
+  return { state: 'damaged', value: null };
+}
+
+/**
+ * Consume the clean-exit marker once: read it and delete the file, so a
+ * marker from an older run can never mask a later crash.
+ */
+async function consumeCleanExitMarker(file, { readFileImpl = readFile, unlinkImpl = unlink, logger = console }) {
+  let raw;
+  try {
+    raw = await readFileImpl(file, 'utf8');
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      logger.warn?.(`[dsh-im] clean-exit marker read failed [${error?.code ?? error?.name}]`);
+    }
+    return null;
+  }
+  try {
+    await unlinkImpl(file);
+  } catch (error) {
+    logger.warn?.(`[dsh-im] clean-exit marker removal failed [${error?.code ?? error?.name}]`);
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && typeof parsed.bootId === 'string' && parsed.bootId
+      ? parsed
+      : null;
+  } catch {
+    logger.warn?.('[dsh-im] clean-exit marker content is malformed; treated as absent');
+    return null;
+  }
+}
+
+/**
+ * Startup reconciliation: a valid heartbeat from a DIFFERENT boot without a
+ * matching clean-exit marker proves the previous host died without a clean
+ * stop (kill/crash) — send one ❌[致命] notice to the bots that checked the
+ * crash event, then drop the stale beat so this boot cannot re-report it.
+ * No heartbeat, a malformed one, or a marker whose boot id matches the beat
+ * all mean "no crash to claim": explicitly silent, no guessing.
+ */
+export async function reconcileHostCrashNotice(deliveryService, {
+  logger = console,
+  heartbeatFile,
+  cleanExitFile,
+  bootId,
+  guard = null,
+  readFileImpl = readFile,
+  unlinkImpl = unlink,
+  now = Date.now,
+} = {}) {
+  const [marker, heartbeat] = await Promise.all([
+    consumeCleanExitMarker(cleanExitFile, { readFileImpl, unlinkImpl, logger }),
+    readHeartbeat(heartbeatFile, { readFileImpl, logger }),
+  ]);
+  const crashed = heartbeat.state === 'valid'
+    && heartbeat.value.bootId !== bootId
+    && marker?.bootId !== heartbeat.value.bootId;
+  if (!crashed) return false;
+  try {
+    await unlinkImpl(heartbeatFile);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      logger.warn?.(`[dsh-im] stale heartbeat removal failed [${error?.code ?? error?.name}]`);
+    }
+  }
+  await sendHostEventNotice(deliveryService, 'crash', crashNoticeText(now()), { logger, guard });
+  return true;
+}
+
+/**
+ * Best-effort stop path for SIGTERM/SIGINT: write the clean-exit marker, then
+ * send the 🛑[停止] notice, all under a hard ~3s ceiling. Adding signal
+ * listeners stops Node's default termination, so once the notice finished or
+ * the ceiling fired the handler exits the process itself — a container
+ * stop/restart must never wait on IM delivery.
+ */
+export function installHostExitNotice(ctx, deliveryService, {
+  logger = console,
+  cleanExitFile,
+  bootId,
+  guard = null,
+  deadlineMs = EXIT_NOTICE_DEADLINE_MS,
+  processLike = process,
+  signals = ['SIGTERM', 'SIGINT'],
+  writeFileImpl = writeFile,
+  mkdirImpl = mkdir,
+  setTimer = setTimeout,
+} = {}) {
+  if (!cleanExitFile || !bootId) throw new TypeError('Host exit notice requires a marker file and a boot id');
+  if (typeof processLike?.on !== 'function' || typeof processLike?.removeListener !== 'function') {
+    return Object.freeze({ dispose() {} });
+  }
+  let handling = false;
+  const writeMarker = async (signal) => {
+    await mkdirImpl(dirname(cleanExitFile), { recursive: true, mode: 0o700 });
+    await writeFileImpl(cleanExitFile, `${JSON.stringify({
+      version: 1,
+      bootId,
+      pid: processLike.pid,
+      signal,
+      at: Date.now(),
+    }, null, 2)}\n`, 'utf8');
+  };
+  const handler = (signal) => {
+    if (handling) return;
+    handling = true;
+    for (const name of signals) processLike.removeListener(name, handler);
+    const work = (async () => {
+      // The marker goes first: it is cheap, local, and even a failed send
+      // still proves this boot stopped cleanly to the next reconciliation.
+      try {
+        await writeMarker(signal);
+      } catch (error) {
+        logger.warn?.(`[dsh-im] clean-exit marker write failed [${error?.code ?? error?.name}]`);
+      }
+      try {
+        await sendHostEventNotice(deliveryService, 'shutdown', shutdownNoticeText(), { logger, guard });
+      } catch (error) {
+        logger.warn?.(`[dsh-im] shutdown notification failed [${error?.code ?? error?.name}]`);
+      }
+    })();
+    const ceiling = new Promise((resolveCap) => {
+      const timer = setTimer(resolveCap, deadlineMs);
+      timer?.unref?.();
+    });
+    void Promise.race([work, ceiling]).then(() => {
+      // Our listeners suppressed the default signal termination; leave
+      // explicitly so the host process dies as the signal intends.
+      processLike.exit(0);
+    });
+  };
+  for (const name of signals) processLike.on(name, handler);
+  const dispose = () => {
+    for (const name of signals) processLike.removeListener(name, handler);
+  };
+  if (typeof ctx?.effect === 'function') {
+    ctx.effect(dispose, 'dsh-im: Host exit notice');
+  }
+  return Object.freeze({ dispose, handler });
+}
+
+/**
+ * One installer wiring the whole host lifecycle: crash reconciliation reads
+ * the previous boot's evidence first, then the heartbeat keeps proving this
+ * boot is alive, and the signal handlers cover the clean-stop path. Every
+ * step is best-effort — a failing filesystem or delivery degrades to a logged
+ * warning, never to a broken channel activation.
+ */
+export function installHostLifecycle(ctx, deliveryService, {
+  logger = console,
+  config = {},
+  guard = null,
+  bootId = randomUUID(),
+  heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
+  deadlineMs = EXIT_NOTICE_DEADLINE_MS,
+  readFileImpl = readFile,
+  writeFileImpl = writeFile,
+  unlinkImpl = unlink,
+  mkdirImpl = mkdir,
+  setTimer,
+  clearTimer,
+  processLike = process,
+} = {}) {
+  const paths = hostLifecyclePaths(config);
+  let disposed = false;
+  let heartbeat = null;
+  const startHeartbeat = () => {
+    if (disposed || heartbeat) return;
+    heartbeat = startHostHeartbeat({
+      file: paths.heartbeatFile,
+      bootId,
+      intervalMs: heartbeatIntervalMs,
+      logger,
+      setTimer,
+      clearTimer,
+      writeFileImpl,
+      mkdirImpl,
+    });
+  };
+  // Order matters: reconciliation reads the previous boot's beat before this
+  // boot writes its own (the first heartbeat write waits one interval).
+  const reconciliation = reconcileHostCrashNotice(deliveryService, {
+    logger,
+    heartbeatFile: paths.heartbeatFile,
+    cleanExitFile: paths.cleanExitFile,
+    bootId,
+    guard,
+    readFileImpl,
+    unlinkImpl,
+  }).then(
+    (reported) => {
+      startHeartbeat();
+      return reported;
+    },
+    (error) => {
+      logger.warn?.(`[dsh-im] host crash reconciliation failed [${error?.code ?? error?.name}]`);
+      startHeartbeat();
+      return false;
+    },
+  );
+  const exitNotice = installHostExitNotice(ctx, deliveryService, {
+    logger,
+    cleanExitFile: paths.cleanExitFile,
+    bootId,
+    guard,
+    deadlineMs,
+    processLike,
+    writeFileImpl,
+    mkdirImpl,
+    setTimer,
+  });
+  if (typeof ctx?.effect === 'function') {
+    ctx.effect(() => {
+      disposed = true;
+      heartbeat?.dispose();
+    }, 'dsh-im: Host heartbeat');
+  }
+  return Object.freeze({ bootId, paths, reconciliation, heartbeatRef: () => heartbeat, exitNotice });
+}
