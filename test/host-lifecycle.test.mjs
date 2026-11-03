@@ -173,6 +173,9 @@ function fakeProcess() {
     emit(signal) {
       for (const handler of [...(listeners.get(signal) ?? [])]) handler(signal);
     },
+    listenerCount(signal) {
+      return (listeners.get(signal) ?? []).length;
+    },
     exit(code) {
       recorded.exits.push({ code, at: Date.now() });
     },
@@ -275,6 +278,91 @@ test('installHostLifecycle reconciles first, then starts the heartbeat', async (
   assert.ok(beat === null || beat.bootId === BOOT_ID, '心跳文件要么等待首写，要么已是本次 boot');
   lifecycle.exitNotice.dispose();
   lifecycle.heartbeatRef()?.dispose();
+  assert.equal(typeof shutdownNoticeText(), 'string');
+  assert.match(crashNoticeText(), /^❌\[致命\]/u);
+});
+
+const sleep = (ms) => new Promise((resolveTimer) => setTimeout(resolveTimer, ms));
+async function waitForFile(file, timeoutMs = 2_000) {
+  for (let deadline = Date.now() + timeoutMs; Date.now() < deadline;) {
+    try {
+      return JSON.parse(await readFile(file, 'utf8'));
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error;
+      await sleep(10);
+    }
+  }
+  throw new Error(`heartbeat file never appeared: ${file}`);
+}
+
+/**
+ * Regression for the 5.8.2/5.8.3 root cause, this time against the REAL
+ * cordis the Host runs: `ctx.effect(setup)` executes the setup immediately
+ * and the function the setup returns is the teardown at fiber dispose. The
+ * 5.8.3 shape passed the teardown body as the setup, so the heartbeat was
+ * disposed the instant the plugin installed and host-heartbeat.json never
+ * appeared. Mock contexts without real effect semantics cannot catch this —
+ * this test fails against the old code because the file never lands.
+ */
+test('real cordis: installHostLifecycle lands the heartbeat on disk and the teardown stops it', async (t) => {
+  let cordis = null;
+  try {
+    cordis = await import('@deepseek-ai/cordis');
+  } catch (error) {
+    // 依赖缺失时显式跳过并说明原因（选择：devDependency @deepseek-ai/cordis，
+    // 版本对齐宿主 node_modules 里那份 4.0.4），不留静默空转。
+    t.skip(`@deepseek-ai/cordis unavailable (${error?.code ?? error?.name ?? error})`);
+    return;
+  }
+  const directory = await tempDir();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const paths = hostLifecyclePaths({ dshHome: directory });
+  const sends = [];
+  const service = noticeService({ sends });
+  const processLike = fakeProcess();
+
+  // 真实 cordis Context：effect(setup) 立即执行 setup，setup 的返回值才是
+  // fiber dispose 时执行的 teardown。这里只包一层记录 teardown 句柄，便于
+  // 用例末尾走真实的 cordis dispose 路径（wrapper()）验证清理形态。
+  const root = new cordis.Context();
+  const teardowns = [];
+  const ctx = {
+    effect: (setup, label) => {
+      const wrapper = root.effect(setup, label);
+      teardowns.push(wrapper);
+      return wrapper;
+    },
+  };
+
+  const lifecycle = installHostLifecycle(ctx, service, {
+    logger: quietLogger,
+    config: { dshHome: directory },
+    bootId: BOOT_ID,
+    heartbeatIntervalMs: 20,
+    processLike,
+  });
+  assert.equal(teardowns.length, 2, 'exit notice 与心跳各注册一个 effect');
+  // 退出通知的处理器必须在安装后存活（旧形态 ctx.effect(dispose) 会在安装
+  // 时立即把监听器摘掉，这里计数归零）。
+  assert.equal(processLike.listenerCount('SIGTERM'), 1, 'SIGTERM 处理器安装后仍在');
+  assert.equal(processLike.listenerCount('SIGINT'), 1, 'SIGINT 处理器安装后仍在');
+  await lifecycle.reconciliation;
+  // 旧形态下 disposed 在安装时即为 true，startHeartbeat 永远不会执行，
+  // 心跳引用为 null 且文件永不出现——本断言就是防回归核心。
+  assert.ok(lifecycle.heartbeatRef(), '对账 settle 后心跳必须在真实 cordis 下真正启动');
+  const beat = await waitForFile(paths.heartbeatFile);
+  assert.equal(beat.bootId, BOOT_ID, '落盘心跳属于本次 boot');
+  assert.equal(beat.version, 1);
+  assert.ok(Number.isFinite(beat.updatedAt));
+
+  // 走真实 cordis teardown：effect wrapper() 触发 setup 返回的清理函数。
+  for (const wrapper of teardowns) wrapper();
+  const frozen = JSON.parse(await readFile(paths.heartbeatFile, 'utf8'));
+  await sleep(60);
+  const after = JSON.parse(await readFile(paths.heartbeatFile, 'utf8'));
+  assert.equal(after.updatedAt, frozen.updatedAt, 'cordis teardown 之后心跳不再写入');
+  assert.equal(processLike.listenerCount('SIGTERM'), 0, 'teardown 摘除 SIGTERM 处理器');
+  assert.equal(processLike.listenerCount('SIGINT'), 0, 'teardown 摘除 SIGINT 处理器');
   assert.equal(typeof shutdownNoticeText(), 'string');
   assert.match(crashNoticeText(), /^❌\[致命\]/u);
 });
