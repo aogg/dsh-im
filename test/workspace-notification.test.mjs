@@ -15,6 +15,7 @@ import {
   sendHostEventNotice,
   shutdownNoticeText,
 } from '../plugin-src/host/workspace-notifier.mjs';
+import { createNotificationActionProviders } from '../plugin-src/host/notification-action-providers.mjs';
 import { createNotificationGuard } from '../plugin-src/host/notification-guards.mjs';
 
 async function storeWithBot() {
@@ -107,25 +108,35 @@ test('ssh:// directories cover remote workspaces without touching the local file
   assert.equal(workspaceMatchesBinding('sftp://win/D:/code/www/proj', { directories: ['ssh://win/D:/code/www'] }), false);
 });
 
-function harness({ workspace, delivered, workspaceEntries } = {}) {
+function harness({
+  workspace, delivered, workspaceEntries, targets = null,
+  actionProviders = null, notificationActions = null, logger = null,
+} = {}) {
   const service = {
-    listWorkspaceNotificationTargets: async () => ([{
+    listWorkspaceNotificationTargets: async () => (targets ?? [{
       channel: 'feishu',
       botId: 'bot-a',
       targetId: 'tgt_one',
       target: { targetId: 'tgt_one', kind: 'user', route: { openId: 'ou_one' } },
     }]),
     listSessionSyncTargets: async () => [],
-    sendWorkspaceNotice: async (botId, target, text) => {
-      delivered.push({ botId, targetId: target.targetId, text });
+    sendWorkspaceNotice: async (botId, target, text, options) => {
+      delivered.push({ botId, targetId: target.targetId, text, options });
       return { sent: true };
     },
-    presentWorkspaceQuestion: async () => false,
+    presentWorkspaceQuestion: async (...args) => {
+      delivered.push({ question: true, args });
+      return false;
+    },
   };
   const notifier = createWorkspaceNotifier({
-    deliveryService: service, logger: { warn() {} }, workspaceEntries,
+    deliveryService: service,
+    logger: logger ?? { debug() {}, warn() {} },
+    workspaceEntries,
+    actionProviders,
+    notificationActions,
   });
-  return { notifier, workspace };
+  return { notifier, workspace, service };
 }
 
 const SESSION = Object.freeze({ id: 'session-1', title: '修复登录', header: { cwd: '/code/www/demo' } });
@@ -721,4 +732,257 @@ test('sendHostEventNotice delivers to admitted targets and degrades explicitly',
   const idle = { listStartupNotificationTargets: async () => [] };
   assert.equal(await sendHostEventNotice(idle, 'crash', crashNoticeText(), { logger }), 0);
   assert.match(crashNoticeText(Number.NaN), /^❌\[致命\] 上次宿主异常退出（疑似 kill\/崩溃）\n时间：—$/u);
+});
+
+// ── 通知操作按钮：宿主收集层（方案 §4.2/§4.3/§4.6） ─────────────────────────
+
+function builtInActionIds(options) {
+  return (options?.actions?.buttons ?? []).map((entry) => entry.id);
+}
+
+test('completed notices carry the built-in 继续/打开会话/状态 buttons', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  await runTurn(notifier, SESSION);
+
+  const { options } = delivered[0];
+  assert.equal(options.format, 'markdown');
+  assert.deepEqual(
+    options.actions.buttons.map((entry) => [entry.id, entry.kind, entry.command]),
+    [
+      ['continue', 'command', 'continue'],
+      ['open-session', 'command', 'open-session'],
+      ['status', 'command', 'status'],
+    ],
+  );
+  assert.equal(options.actions.sessionId, 'session-1');
+  assert.match(options.actions.notificationId, /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u);
+  assert.equal(options.actions.buttons[0].style, 'primary', '继续 is the primary action');
+  for (const entry of options.actions.buttons) assert.ok(entry.label.length > 0);
+});
+
+test('failed notices carry 重试任务/打开会话/状态 instead of 继续', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  await runTurn(notifier, SESSION, { reason: { kind: 'error', error: { message: 'boom' } } });
+
+  const { options } = delivered[0];
+  assert.deepEqual(
+    options.actions.buttons.map((entry) => [entry.id, entry.command]),
+    [
+      ['retry', 'retry'],
+      ['open-session', 'open-session'],
+      ['status', 'status'],
+    ],
+  );
+  assert.equal(options.actions.buttons[0].style, 'primary');
+});
+
+test('a session id of an unusable shape drops the 打开会话 button but keeps the notice', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  await runTurn(notifier, { ...SESSION, id: 'bad session id' });
+  assert.deepEqual(builtInActionIds(delivered[0].options), ['continue', 'status']);
+});
+
+test('provider buttons are appended after the built-ins, with owner filled by dsh-im', async () => {
+  const delivered = [];
+  const contexts = [];
+  const registry = createNotificationActionProviders();
+  registry.register({
+    id: 'ci-pipeline',
+    events: ['completed'],
+    async resolve(context) {
+      contexts.push(context);
+      return [{ id: 'rerun', label: '重跑构建', kind: 'callback', payload: { jobId: 42 } }];
+    },
+    async handle() { return { ok: true }; },
+  });
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered, actionProviders: registry });
+  await runTurn(notifier, SESSION);
+
+  const buttons = delivered[0].options.actions.buttons;
+  assert.deepEqual(buttons.map((entry) => entry.id), ['continue', 'open-session', 'status', 'rerun']);
+  const rerun = buttons.at(-1);
+  assert.equal(rerun.owner, 'ci-pipeline', 'the provider may not name another owner');
+  assert.equal(rerun.once, true, 'callback buttons are one-shot by default');
+  assert.deepEqual(rerun.payload, { jobId: 42 });
+
+  assert.equal(contexts.length, 1, 'one notification collects once, not once per target');
+  assert.equal(contexts[0].event, 'completed');
+  assert.equal(contexts[0].workspace, '/code/www/demo');
+  assert.equal(contexts[0].sessionId, 'session-1');
+  assert.equal(contexts[0].severity, 'success');
+  assert.deepEqual(contexts[0].channels, ['feishu']);
+  assert.equal(typeof contexts[0].text, 'string');
+  assert.ok(contexts[0].text.includes('任务完成'));
+  assert.equal(contexts[0].notificationId, delivered[0].options.actions.notificationId);
+});
+
+test('a provider whose resolve never settles still lets the notice go out', async () => {
+  const delivered = [];
+  const registry = createNotificationActionProviders();
+  let resolveCalls = 0;
+  registry.register({
+    id: 'slow-plugin',
+    async resolve() {
+      resolveCalls += 1;
+      return new Promise(() => {});
+    },
+    async handle() { return { ok: true }; },
+  });
+  const { notifier } = harness({
+    workspace: '/code/www/demo',
+    delivered,
+    actionProviders: registry,
+    notificationActions: { resolveTimeoutMs: 25 },
+  });
+
+  const startedAt = Date.now();
+  await runTurn(notifier, SESSION);
+  const elapsed = Date.now() - startedAt;
+
+  assert.equal(delivered.length, 1, 'the notice is never blocked by a stuck provider');
+  assert.equal(resolveCalls, 1);
+  assert.deepEqual(builtInActionIds(delivered[0].options), ['continue', 'open-session', 'status']);
+  assert.ok(delivered[0].options.actions.buttons.every((entry) => entry.owner === undefined));
+  assert.ok(elapsed < 2_000, `collection budget is bounded, took ${elapsed}ms`);
+});
+
+test('a provider that throws or returns an invalid button is dropped without silencing the notice', async () => {
+  const delivered = [];
+  const warnings = [];
+  const registry = createNotificationActionProviders();
+  registry.register({
+    id: 'broken-plugin',
+    events: ['completed'],
+    async resolve() { throw new Error('boom'); },
+    async handle() { return { ok: true }; },
+  });
+  registry.register({
+    id: 'owner-forging-plugin',
+    events: ['completed'],
+    async resolve() {
+      return [
+        { id: 'rerun', label: '重跑', kind: 'callback', owner: 'another-plugin' },
+        { id: 'Bad Id', label: '坏的', kind: 'command', command: 'status' },
+      ];
+    },
+    async handle() { return { ok: true }; },
+  });
+  const { notifier } = harness({
+    workspace: '/code/www/demo',
+    delivered,
+    actionProviders: registry,
+    logger: { debug() {}, warn: (...args) => warnings.push(args.join(' ')) },
+  });
+  await runTurn(notifier, SESSION);
+
+  assert.equal(delivered.length, 1);
+  assert.deepEqual(builtInActionIds(delivered[0].options), ['continue', 'open-session', 'status']);
+  assert.ok(warnings.some((line) => line.includes('owner-forging-plugin')), 'the invalid button is reported');
+  assert.ok(warnings.some((line) => line.includes('a provider button must not set owner')));
+});
+
+test('startup and crash notices never call a provider, shutdown carries no buttons at all', async () => {
+  const deliveries = [];
+  let resolveCalls = 0;
+  const registry = createNotificationActionProviders();
+  registry.register({
+    id: 'ci-pipeline',
+    async resolve() { resolveCalls += 1; return []; },
+    async handle() { return { ok: true }; },
+  });
+  const service = {
+    async listStartupNotificationTargets() {
+      return [{ botId: 'bot-a', targetId: 'tgt_one', target: { targetId: 'tgt_one', kind: 'user', route: {} } }];
+    },
+    async sendWorkspaceNotice(botId, target, text, options) {
+      deliveries.push({ botId, targetId: target.targetId, text, options });
+      return { sent: true };
+    },
+  };
+  const logger = { debug() {}, warn() {} };
+
+  await sendHostEventNotice(service, 'startup', '🚀 DSH 已启动', { actionProviders: registry, logger });
+  await sendHostEventNotice(service, 'crash', '❌ 上次宿主异常退出', { actionProviders: registry, logger });
+  await sendHostEventNotice(service, 'shutdown', '👋 DSH 已停止', { actionProviders: registry, logger });
+
+  assert.equal(deliveries.length, 3);
+  assert.deepEqual(builtInActionIds(deliveries[0].options), ['status', 'menu']);
+  assert.deepEqual(builtInActionIds(deliveries[1].options), ['status', 'menu']);
+  assert.equal(deliveries[2].options.actions, undefined, 'shutdown keeps the exact pre-actions shape');
+  assert.deepEqual(Object.keys(deliveries[2].options), ['format']);
+  assert.equal(resolveCalls, 0, 'boot/crash/shutdown never depend on third-party plugins');
+});
+
+test('the startup notice path uses the same provider registry but still skips provider collection', async () => {
+  const deliveries = [];
+  let resolveCalls = 0;
+  const registry = createNotificationActionProviders();
+  registry.register({
+    id: 'ci-pipeline',
+    async resolve() { resolveCalls += 1; return []; },
+    async handle() { return { ok: true }; },
+  });
+  const service = {
+    async listStartupNotificationTargets() {
+      return [{ botId: 'bot-a', targetId: 'tgt_one', target: { targetId: 'tgt_one', kind: 'user', route: {} } }];
+    },
+    async sendWorkspaceNotice(botId, target, text, options) {
+      deliveries.push({ botId, targetId: target.targetId, text, options });
+      return { sent: true };
+    },
+  };
+
+  const count = await scheduleStartupNotice(service, {
+    logger: { debug() {}, warn() {} },
+    uptime: () => 0,
+    delayMs: 0,
+    actionProviders: registry,
+    setTimer: (fn) => { fn(); return { unref() {} }; },
+  });
+  assert.equal(count, 1);
+  assert.deepEqual(builtInActionIds(deliveries[0].options), ['status', 'menu']);
+  assert.equal(resolveCalls, 0);
+});
+
+test('one fan-out to several targets shares a single notificationId and one provider resolve', async () => {
+  const delivered = [];
+  const targets = [
+    { channel: 'feishu', botId: 'bot-a', targetId: 'tgt_one', target: { targetId: 'tgt_one', kind: 'user', route: { openId: 'ou_one' } } },
+    { channel: 'telegram', botId: 'bot-b', targetId: 'tgt_two', target: { targetId: 'tgt_two', kind: 'chat', route: { chatId: '9' } } },
+  ];
+  let resolveCalls = 0;
+  const registry = createNotificationActionProviders();
+  registry.register({
+    id: 'ci-pipeline',
+    async resolve() {
+      resolveCalls += 1;
+      return [{ id: 'rerun', label: '重跑构建', kind: 'callback' }];
+    },
+    async handle() { return { ok: true }; },
+  });
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered, targets, actionProviders: registry });
+  await runTurn(notifier, SESSION);
+
+  assert.equal(delivered.length, 2);
+  assert.equal(resolveCalls, 1, 'one user-visible notification collects buttons once');
+  const [first, second] = delivered;
+  assert.equal(first.options.actions.notificationId, second.options.actions.notificationId);
+  assert.deepEqual(builtInActionIds(first.options), builtInActionIds(second.options));
+  assert.ok(builtInActionIds(first.options).includes('rerun'));
+});
+
+test('a host question is still presented without notification buttons', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  const presented = await notifier.presentQuestion('session-1', '/code/www/demo', {
+    id: 'question-1', questions: [{ id: 'q1', text: '继续吗？', options: [] }],
+  }, { signal: undefined });
+  assert.equal(presented, false);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].question, true);
+  const options = delivered[0].args[3] ?? {};
+  assert.equal(Object.hasOwn(options, 'actions'), false, 'question cards already carry their own interaction');
 });
