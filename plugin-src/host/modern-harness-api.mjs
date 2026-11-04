@@ -652,8 +652,19 @@ class ModernHarnessApi {
     // A question in a workspace-bound Session is also offered to the bots that
     // subscribed to that workspace. Delivery targets already mirrored by session
     // sync are skipped inside the service, so one chat never gets two cards.
+    // An IM-owned session already renders the interactive card in its own
+    // conversation, so its question stays there instead of also duplicating
+    // into the workspace notification targets (`void notify` never cancelled
+    // the pending delivery — the promise was created before the branch).
+    // A bot-created session additionally gets its question routed back to the
+    // chat that created it (live binding, then the archived origin). The
+    // dedup lives on this strictly serial chain — a chat that is at once the
+    // origin, a session-sync target and a notification target receives exactly
+    // one presentation, because every step starts only after the previous one
+    // answered false (concurrent starts could render two cards before either
+    // knows about the other).
     const workspace = request?.agent?.session?.header?.cwd;
-    const notify = (typeof workspace === 'string' && workspace
+    const notify = (!owner && typeof workspace === 'string' && workspace
       && typeof this.#deliveryService?.workspaceQuestions?.presentQuestion === 'function')
       ? Promise.resolve().then(() => {
           if (question.signal.aborted) return false;
@@ -670,6 +681,20 @@ class ModernHarnessApi {
           return false;
         })
       : Promise.resolve(false);
+    const presentOrigin = async () => {
+      if (question.signal.aborted
+        || typeof this.#deliveryService?.presentConversationQuestion !== 'function') return false;
+      try {
+        return await this.#deliveryService.presentConversationQuestion(sessionId, {
+          ...im.interaction, withdraw,
+        }, { signal: question.signal, completion: result }) === true;
+      } catch (error) {
+        if (!question.signal.aborted) {
+          console.warn('[dsh-im] conversation question delivery unavailable:', error?.code ?? error?.name);
+        }
+        return false;
+      }
+    };
     if (!owner) {
       Promise.resolve().then(() => {
         if (question.signal.aborted) return false;
@@ -678,11 +703,18 @@ class ModernHarnessApi {
         }, { signal: question.signal, completion: result });
       }).then(async (available) => {
         if (available) return;
+        // 会话同步目标没接住（无绑定/呈现失败）时，先把提问卡送回来源聊天，
+        // 再落回工作区事件通知目标；两者都失败才 withdraw。
+        if (await presentOrigin()) return;
         if (await notify) return;
         withdraw();
       }, (error) => {
         if (!question.signal.aborted) console.warn('[dsh-im] synced question delivery unavailable:', error?.code ?? error?.name);
-        void notify.then((available) => { if (!available) withdraw(); });
+        void (async () => {
+          if (await presentOrigin()) return;
+          if (await notify) return;
+          withdraw();
+        })();
       });
     } else {
       void notify;

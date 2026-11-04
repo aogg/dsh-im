@@ -154,6 +154,43 @@ export async function createProductionController(ctx, config = {}, internals = {
     || botConfig.secretRef === LEGACY_FEISHU_SECRET_REF
     ? paths.legacyState
     : resolve(paths.bots, botConfig.id, 'state.json');
+  // 来源档案（提问通知按来源路由的反查兜底）：飞书绑定/采纳会话成功
+  // （state.setSession 落库成功）时，把 {botId, conversationKey, sessionId}
+  // 记入宿主侧 bot-session-registry。聊天切走、活绑定消失后，提问通知仍能
+  // 按档案把交互提问卡送回来源聊天。记录失败绝不影响绑定本身；宿主侧未提供
+  // 档案（旧版本宿主/测试环境）时零包装直通，行为与从前完全一致。
+  const recordSessionOrigin = typeof config.deliveryService?.rememberConversationSession === 'function'
+    ? config.deliveryService.rememberConversationSession.bind(config.deliveryService)
+    : null;
+  const originRecordingStates = new Map();
+  const withSessionOriginRecording = (state, botId) => {
+    if (!recordSessionOrigin || typeof botId !== 'string' || !botId) return state;
+    let wrapped = originRecordingStates.get(state);
+    if (wrapped) return wrapped;
+    wrapped = new Proxy(state, {
+      get(target, property) {
+        if (property === 'setSession') {
+          return async (key, sessionId, ...args) => {
+            const result = await target.setSession(key, sessionId, ...args);
+            // setSession 返回 false 表示工作区 scope 拒绝了这次绑定，不能记档。
+            if (result !== false && typeof key === 'string' && key
+              && typeof sessionId === 'string' && sessionId) {
+              try {
+                recordSessionOrigin(botId, 'feishu', key, sessionId);
+              } catch {
+                // 档案只是反查兜底，写入失败不必追溯。
+              }
+            }
+            return result;
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    originRecordingStates.set(state, wrapped);
+    return wrapped;
+  };
   const stateFor = async (botConfig) => {
     const stateKey = botConfig.id ?? '__legacy__';
     let state = stateStores.get(stateKey);
@@ -161,7 +198,9 @@ export async function createProductionController(ctx, config = {}, internals = {
       state = await new SessionStateStore(statePathFor(botConfig)).load();
       stateStores.set(stateKey, state);
     }
-    return state;
+    // 包装层按 state 缓存（恒等稳定：连接测试/绑定锁按对象身份取锁），
+    // delivery-adapter 的绑定与 workspace scope 的采纳共用同一条记录路径。
+    return withSessionOriginRecording(state, botConfig.id);
   };
   const stateForBotId = async (botId) => {
     const botConfig = listConfiguredBots().find((bot) => bot.id === botId);

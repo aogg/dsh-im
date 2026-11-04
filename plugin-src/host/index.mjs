@@ -251,6 +251,12 @@ export function createImHostPlugin(internals = {}) {
         logger.error?.('[dsh-im] failed to activate the bot session registry; channel origins fall back to titles only', error);
       }
     }
+    // 提问通知的来源档案兜底：飞书绑定/采纳会话成功时渠道层把 conversation
+    // origin 记进这份档案（production.mjs 注入回调），事件通知/来源回投在
+    // 活绑定反查失败后按档案找回曾创建该 Session 的聊天。投递服务先于本激活
+    // 步骤创建，这里接上；安装失败（registry 为 null）时保持未接状态，
+    // 服务按无档案处理，其余行为完全不变。
+    deliveryService.attachSessionOriginArchive?.(botSessionRegistry);
     if (typeof ctx?.inject === 'function') {
       ctx.inject(['sessions'], startTitlePrefix);
     } else if (ctx?.sessions && typeof ctx.on === 'function') {
