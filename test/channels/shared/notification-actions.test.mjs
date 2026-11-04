@@ -213,6 +213,41 @@ test('payloads are JSON values within 512 bytes and free of control characters',
     () => normalize([button({ kind: 'callback', owner: 'ci-pipeline', payload: cyclic })]),
     rejectsCode('action-invalid', /payload must be JSON-serializable/u),
   );
+  // Properties JSON cannot represent are dropped, not rejected: the normalized
+  // value is exactly what the provider would receive.
+  assert.deepEqual(
+    normalize([button({
+      kind: 'callback',
+      owner: 'ci-pipeline',
+      payload: { keep: 1, missing: undefined, handler: () => {} },
+    })]).buttons[0].payload,
+    { keep: 1 },
+  );
+});
+
+test('payload control characters are rejected wherever they hide in the value', () => {
+  // Regression: the check used to run on JSON.stringify output, which always
+  // escapes U+0000-U+001F, so every one of these was silently accepted.
+  for (const payload of [
+    { text: 'a\u0001b' },
+    { text: '重跑\n构建' },
+    { nested: { text: 'a\u0000b' } },
+    { list: ['ok', { deep: 'x\u001f' }] },
+    { 'bad\u0001key': 'ok' },
+    { outer: [{ 'inner\nkey': 'ok' }] },
+  ]) {
+    assert.throws(
+      () => normalize([button({ kind: 'callback', owner: 'ci-pipeline', payload })]),
+      rejectsCode('action-invalid', /payload is too large or contains control characters/u),
+      `payload rejected: ${JSON.stringify(payload)}`,
+    );
+  }
+  // Printable whitespace-adjacent characters above U+001F stay legal.
+  assert.deepEqual(
+    normalize([button({ kind: 'callback', owner: 'ci-pipeline', payload: { text: 'line one line two' } })])
+      .buttons[0].payload,
+    { text: 'line one line two' },
+  );
 });
 
 test('url buttons accept only https without embedded credentials', () => {
@@ -684,6 +719,52 @@ test('open-session replays the session id from the card payload, never from the 
   });
   assert.equal(result.status, 'dispatched');
   assert.deepEqual(commands, [`/session ${SESSION_ID}`]);
+});
+
+test('an open-session press with no usable session id goes stale instead of throwing', async () => {
+  // Regression: dispatchCommandPress referenced an undeclared `registry` and
+  // threw ReferenceError. A card whose sessionId is missing or malformed has
+  // no command text to replay, so it must settle stale, acknowledge with the
+  // unified invalid-operation text and retire the keyboard.
+  for (const sessionId of [null, 'bad id', undefined, 'a/b']) {
+    const registry = recordingRegistry();
+    const entry = issueNotificationCard(registry, [button({ id: 'open', command: 'open-session' })], { sessionId });
+    const answers = [];
+    const edits = [];
+
+    const result = await handleNotificationPress({
+      press: pressOf(entry, 'open'),
+      registry,
+      access: ALLOWED_ACCESS,
+      answer: (text) => answers.push(text),
+      runCommand: () => assert.fail('an unresolvable command must not replay'),
+      editCard: async (payload) => { edits.push(payload); },
+      logger: silentLogger(),
+    });
+
+    assert.deepEqual(
+      result,
+      { handled: true, status: ACTION_CARD_STATUS.STALE },
+      `sessionId rejected: ${JSON.stringify(sessionId)}`,
+    );
+    assert.equal(registry.get(entry.nonce).status, ACTION_CARD_STATUS.STALE);
+    assert.deepEqual(answers, [actionCardStateText(ACTION_CARD_STATUS.UNKNOWN)]);
+    assert.deepEqual(edits, [{ nonce: entry.nonce, messageId: '4242', retireKeyboard: true }]);
+  }
+
+  // A failing card edit must not turn the stale outcome into a throw either.
+  const registry = recordingRegistry();
+  const entry = issueNotificationCard(registry, [button({ id: 'open', command: 'open-session' })], { sessionId: '' });
+  const stale = await handleNotificationPress({
+    press: pressOf(entry, 'open'),
+    registry,
+    access: ALLOWED_ACCESS,
+    answer: () => {},
+    editCard: async () => { throw new Error('edit failed'); },
+    logger: silentLogger(),
+  });
+  assert.deepEqual(stale, { handled: true, status: ACTION_CARD_STATUS.STALE });
+  assert.equal(registry.get(entry.nonce).status, ACTION_CARD_STATUS.STALE);
 });
 
 test('a command press the policy refuses gets the shared command denial', async () => {
