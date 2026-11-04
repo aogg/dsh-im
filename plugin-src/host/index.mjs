@@ -185,6 +185,11 @@ export function createImHostPlugin(internals = {}) {
             logger: notificationLogger,
             inputScope: ctx.root ?? ctx,
             guard,
+            // Phase 2 collection: the process-wide provider registry lives on
+            // the delivery service; the optional config overrides the 400ms
+            // resolve budget.
+            actionProviders: deliveryService.actionProviders,
+            notificationActions: config.notificationActions ?? null,
           });
           // The Host question waterfall reaches the notifier through the
           // service, which is created before the channels and stays the same
@@ -193,13 +198,24 @@ export function createImHostPlugin(internals = {}) {
           // Host lifecycle: crash reconciliation reads the previous boot's
           // heartbeat (and clean-exit marker) before this boot writes its own,
           // then the heartbeat proves liveness and SIGTERM/SIGINT send the
-          // stop notice under a hard ceiling.
-          startHostLifecycle(ctx, deliveryService, { logger: notificationLogger, config, guard });
+          // stop notice under a hard ceiling. The registry rides along so the
+          // crash notice goes through the same button collector; host events
+          // still never call a provider (§4.3).
+          startHostLifecycle(ctx, deliveryService, {
+            logger: notificationLogger,
+            config,
+            guard,
+            actionProviders: deliveryService.actionProviders,
+          });
           // Best-effort one-shot: a freshly booted DSH host may greet the bots
           // that checked the startup event. Fire-and-forget; it never throws —
           // the outer catch only keeps an unexpected rejection from becoming
           // an unhandled one.
-          startStartupNotice(deliveryService, { logger: notificationLogger, guard })
+          startStartupNotice(deliveryService, {
+            logger: notificationLogger,
+            guard,
+            actionProviders: deliveryService.actionProviders,
+          })
             .catch((error) => notificationLogger.warn?.(
               `[dsh-im] startup notice failed unexpectedly [${error?.code ?? error?.name}]`,
             ));

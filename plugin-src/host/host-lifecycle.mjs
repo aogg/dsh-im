@@ -164,6 +164,7 @@ export async function reconcileHostCrashNotice(deliveryService, {
   cleanExitFile,
   bootId,
   guard = null,
+  actionProviders = null,
   readFileImpl = readFile,
   unlinkImpl = unlink,
   now = Date.now,
@@ -183,7 +184,9 @@ export async function reconcileHostCrashNotice(deliveryService, {
       logger.warn?.(`[dsh-im] stale heartbeat removal failed [${error?.code ?? error?.name}]`);
     }
   }
-  await sendHostEventNotice(deliveryService, 'crash', crashNoticeText(now()), { logger, guard });
+  await sendHostEventNotice(deliveryService, 'crash', crashNoticeText(now()), {
+    logger, guard, actionProviders,
+  });
   return true;
 }
 
@@ -278,6 +281,7 @@ export function installHostLifecycle(ctx, deliveryService, {
   logger = console,
   config = {},
   guard = null,
+  actionProviders = null,
   bootId = randomUUID(),
   heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
   deadlineMs = EXIT_NOTICE_DEADLINE_MS,
@@ -314,6 +318,10 @@ export function installHostLifecycle(ctx, deliveryService, {
     cleanExitFile: paths.cleanExitFile,
     bootId,
     guard,
+    // The crash notice goes through the same collector as turn notices; host
+    // events still skip provider resolve (§4.3), so this only supplies the
+    // collector's registry argument.
+    actionProviders,
     readFileImpl,
     unlinkImpl,
   }).then(

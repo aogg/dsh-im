@@ -220,4 +220,10 @@ export default {
   '操作：{actions}': 'Actions: {actions}',
   '也可以直接回复「继续」或「重试」。':
     'You can also reply "Continue" or "Retry" directly.',
+  // workspace-notifier.mjs — built-in notification action button labels (phase 2).
+  // 「继续」 already ships with the feishu area, so it is reused, not repeated.
+  '打开会话': 'Open session',
+  '状态': 'Status',
+  '重试任务': 'Retry task',
+  '菜单': 'Menu',
 };

@@ -182,4 +182,10 @@ export default {
   '操作：{actions}': 'Действия: {actions}',
   '也可以直接回复「继续」或「重试」。':
     'Также можно просто ответить «Продолжить» или «Повторить».',
+  // workspace-notifier.mjs — built-in notification action button labels (phase 2).
+  // 「继续」 already ships with the feishu area, so it is reused, not repeated.
+  '打开会话': 'Открыть сессию',
+  '状态': 'Статус',
+  '重试任务': 'Повторить задачу',
+  '菜单': 'Меню',
 };
