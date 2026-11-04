@@ -6,6 +6,13 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ## [Unreleased]
 
+## [5.8.10] - 2026-11-05
+
+### Fixed / 修复
+
+- 修复 5.8.9 上线后 dsh-im 宿主插件整体激活失败的根因：`apply()` 里新增的 bot session 档案安装块引用了 `logger`，而该标识符只声明在同文件 `activateChannels()` 的作用域里。真实宿主存在 `ctx.on`，于是 `installBotSessionRegistry()` 的入参求值先抛 `ReferenceError: logger is not defined`，`catch` 里 `logger.error?.` 又抛一次，`apply()` 直接 reject——插件不激活，所有 dsh-im 管理 RPC 路由（含 `/api/dsh-im/feishu`）都不注册，Web 设置页表现为「无法读取飞书机器人 / management-unreachable」。现在按 `activateChannels()` 的既有写法在 `apply()` 内先行声明 `const logger = typeof ctx?.logger === 'function' ? ctx.logger(name) : (ctx?.logger ?? console);`；档案安装失败只记一条日志并降级为无档案，激活阶段仍按既有守卫重试安装，其余流程不受影响。新增两条回归用例：带 `ctx.on` + `logger` 的最小 Host 桩下 `apply()` 不再抛错且档案对象抵达投递服务；首次总线订阅失败时只记一条降级日志、渠道照常全部启动（5.8.9 的既有 host 用例在修复前本可复现同一 ReferenceError）。
+  Fixes the root cause of the whole dsh-im host plugin failing to activate after 5.8.9 shipped: the bot-session-archive block added to `apply()` referenced `logger`, which was only declared in the scope of `activateChannels()` in the same file. A real Host has `ctx.on`, so evaluating `installBotSessionRegistry()`'s arguments threw `ReferenceError: logger is not defined` first and the `catch` branch's `logger.error?.` threw it a second time, rejecting `apply()` outright — the plugin never activated and none of the dsh-im management RPC routes (including `/api/dsh-im/feishu`) were registered, which the Web settings page surfaced as "cannot read the Feishu bot / management-unreachable". `apply()` now declares `const logger = typeof ctx?.logger === 'function' ? ctx.logger(name) : (ctx?.logger ?? console);` up front, exactly like `activateChannels()`; a failed archive install now only logs one line and degrades to "no archive", activation still retries the install behind its existing guard, and the rest of the flow is untouched. Two regression tests were added: with a minimal Host stub carrying `ctx.on` + `logger`, `apply()` no longer throws and the archive object reaches the delivery service; when the first bus subscription fails, exactly one degrade log line is written and every channel still starts. (The pre-existing host tests already reproduced the same ReferenceError before the fix.)
+
 ## [5.8.9] - 2026-11-04
 
 ### Added / 新增

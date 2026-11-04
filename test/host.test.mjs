@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
 import { Context } from '@deepseek-ai/cordis';
@@ -416,4 +419,102 @@ test('Host reports aggregate failure only after every channel was attempted', as
   );
   assert.deepEqual(fixture.calls, CHANNELS.map(([channel]) => channel));
   assert.equal(fixture.errors.length, CHANNELS.length);
+});
+
+/**
+ * apply() 的最小内部依赖桩：渠道与各安装器全部旁路，只留 delivery service
+ * 观测点；ctx（事件总线 + logger）由用例自己构造，ctx.on 正是触发 bot
+ * session 档案安装的那道门。
+ */
+function applyFixtureInternals({ channels = () => {}, archives = [] } = {}) {
+  const internals = Object.fromEntries(CHANNELS.map(([channel, applyName]) => [
+    applyName,
+    async () => channels(channel),
+  ]));
+  return Object.assign(internals, {
+    createDeliveryService: (options) => {
+      archives.push(options.sessionOriginArchive);
+      return {
+        actionProviders: { register() {}, list() {} },
+        attachSessionOriginArchive: (archive) => { archives.push(archive); },
+        // DS Bot 提问同步在激活尾部无条件拉一次会话列表，这里返回空表。
+        listDsBotSessions: async () => [],
+      };
+    },
+    installHostLanguage: () => undefined,
+    installHostLanguageRpc: () => {},
+    installUpdateRpc: () => {},
+    installInboundTtlRpc: () => {},
+    installSidebarSettingsRpc: () => {},
+    installInjectedContext: () => {},
+    installDeliveryRpc: () => {},
+    installBotSessionsRpc: () => {},
+    installDeliveryHttp: () => {},
+    installSessionSyncCoordinator: () => {},
+    installWorkspaceNotifier: () => ({}),
+    installHostLifecycle: () => ({}),
+    scheduleStartupNotice: async () => {},
+  });
+}
+
+test('Host apply() owns a logger before installing the bot session archive', async (t) => {
+  // 回归：档案块误用了 activateChannels 作用域里的 logger。真实 Host 有
+  // ctx.on 时先抛 ReferenceError，catch 里再抛一次，apply() 直接 reject，
+  // 插件整体不激活，所有 dsh-im 管理 RPC 路由都缺失。
+  const errors = [];
+  const onEvents = [];
+  const archives = [];
+  const ctx = {
+    on: (event, _handler, options) => {
+      onEvents.push([event, options]);
+      return () => {};
+    },
+    logger: () => ({ info() {}, warn() {}, error: (...args) => errors.push(args) }),
+  };
+  const dshHome = await mkdtemp(join(tmpdir(), 'dsh-im-host-apply-'));
+  t.after(() => rm(dshHome, { recursive: true, force: true }));
+  const internals = applyFixtureInternals({ archives });
+
+  await createImHostPlugin(internals).apply(ctx, { dshHome });
+
+  assert.equal(errors.length, 0);
+  const archive = archives[0];
+  assert.equal(typeof archive?.channelOf, 'function');
+  assert.equal(typeof archive?.originOf, 'function');
+  assert.equal(archives[1], archive, 'the same archive reaches the activation hook');
+  assert.ok(
+    onEvents.some(([event, options]) => event === 'session/event' && options?.global === true),
+    'the registry subscribed to global session events',
+  );
+});
+
+test('Host apply() degrades a failed archive install and still starts channels', async () => {
+  const errors = [];
+  const channels = [];
+  const archives = [];
+  let onCalls = 0;
+  const ctx = {
+    // 第一次总线订阅属于档案安装：拒绝它就是“安装失败”这条路径。
+    on: () => {
+      onCalls += 1;
+      if (onCalls === 1) throw new Error('event bus unavailable');
+      return () => {};
+    },
+    logger: () => ({ info() {}, warn() {}, error: (...args) => errors.push(args) }),
+  };
+  const internals = applyFixtureInternals({
+    archives,
+    channels: (channel) => channels.push(channel),
+  });
+
+  await createImHostPlugin(internals).apply(ctx, { dshHome: tmpdir() });
+
+  assert.equal(errors.length, 1, 'the apply-scope logger records the failure once');
+  assert.match(errors[0][0], /bot session registry/);
+  assert.equal(errors[0][1]?.message, 'event bus unavailable');
+  // 先降级：delivery service 拿到 null 档案照样建起来；随后激活阶段按既有
+  // 守卫再装一次，这次成功后把同一个 registry 接到投递服务上。
+  assert.equal(archives[0], null);
+  assert.equal(typeof archives[1]?.channelOf, 'function');
+  assert.deepEqual(channels, CHANNELS.map(([channel]) => channel));
 });
