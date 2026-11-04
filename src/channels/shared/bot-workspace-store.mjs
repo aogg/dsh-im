@@ -477,6 +477,46 @@ function normalizeDocument(value) {
       }
     }
   }
+  // 工作区级模型记忆是纯增量键：文档缺失该字段（旧版本）原样加载为空。
+  // botId → { 绝对工作区路径 → 模型选择 }；单个机器人下的损坏条目与 models
+  // 一样整体 fail closed，绝不静默丢一半或放宽校验。
+  const workspaceModels = Object.create(null);
+  if (value.workspaceModels !== undefined) {
+    if (!value.workspaceModels || typeof value.workspaceModels !== 'object'
+      || Array.isArray(value.workspaceModels)) {
+      return invalidWorkspaceConfig('workspaceModels', 'expected-object');
+    }
+    for (const [index, [botId, entries]] of Object.entries(value.workspaceModels).entries()) {
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(botId)) {
+        return invalidWorkspaceConfig(`workspaceModels[${index}].key`, 'invalid-identifier');
+      }
+      if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+        return invalidWorkspaceConfig(`workspaceModels[${index}].value`, 'expected-object');
+      }
+      const perWorkspace = Object.create(null);
+      for (const [pathIndex, [workspace, model]] of Object.entries(entries).entries()) {
+        if (typeof workspace !== 'string' || !isAbsolute(workspace)) {
+          return invalidWorkspaceConfig(
+            `workspaceModels[${index}].value[${pathIndex}].key`, 'invalid-workspace-path',
+          );
+        }
+        try {
+          const normalized = validateModelSelection(model);
+          if (!normalized) {
+            return invalidWorkspaceConfig(
+              `workspaceModels[${index}].value[${pathIndex}].value`, 'invalid-model-selection',
+            );
+          }
+          perWorkspace[resolve(workspace)] = normalized;
+        } catch {
+          return invalidWorkspaceConfig(
+            `workspaceModels[${index}].value[${pathIndex}].value`, 'invalid-model-selection',
+          );
+        }
+      }
+      if (Object.keys(perWorkspace).length > 0) workspaceModels[botId] = perWorkspace;
+    }
+  }
   if (value.version === 1 && value.deliveryTargets !== undefined) return invalidWorkspaceConfig('deliveryTargets', 'unexpected-field');
   const deliveryTargets = normalizeDeliveryTargets(value.deliveryTargets, { version: value.version });
   const dsBotBindings = normalizeDsBotBindings(value.dsBotBindings);
@@ -518,6 +558,7 @@ function normalizeDocument(value) {
     sessionDirectories,
     agentPresets,
     models,
+    workspaceModels,
     modelOptions,
     contextEnhancement,
     deliveryTargets,
@@ -538,6 +579,7 @@ function storedDocument({
   sessionDirectories,
   agentPresets,
   models,
+  workspaceModels,
   modelOptions,
   contextEnhancement,
   deliveryTargets,
@@ -559,6 +601,7 @@ function storedDocument({
   }
   if (Object.keys(agentPresets).length > 0) document.agentPresets = agentPresets;
   if (Object.keys(models).length > 0) document.models = models;
+  if (Object.keys(workspaceModels).length > 0) document.workspaceModels = workspaceModels;
   if (Object.keys(modelOptions).length > 0) document.modelOptions = modelOptions;
   if (Object.keys(contextEnhancement).length > 0) {
     document.contextEnhancement = contextEnhancement;
@@ -618,6 +661,9 @@ export class BotWorkspaceStore {
   #workspaces = {};
   #agentPresets = {};
   #models = {};
+  // (botId, workspacePath) → 模型记忆：IM 内切换模型的工作区级持久默认。
+  // 纯增量键（文档缺失读为空），工作区级记忆一旦存在优先于 bot 级 models。
+  #workspaceModels = Object.create(null);
   #modelOptions = Object.create(null);
   #aliases = Object.create(null);
   #busyMessageModes = Object.create(null);
@@ -657,6 +703,7 @@ export class BotWorkspaceStore {
       this.#workspaces = normalized.workspaces;
       this.#agentPresets = normalized.agentPresets;
       this.#models = normalized.models;
+      this.#workspaceModels = normalized.workspaceModels;
       this.#modelOptions = normalized.modelOptions;
       this.#aliases = normalized.aliases;
       this.#busyMessageModes = normalized.busyMessageModes;
@@ -675,6 +722,7 @@ export class BotWorkspaceStore {
       this.#workspaces = {};
       this.#agentPresets = {};
       this.#models = {};
+      this.#workspaceModels = Object.create(null);
       this.#modelOptions = Object.create(null);
       this.#aliases = Object.create(null);
       this.#busyMessageModes = Object.create(null);
@@ -863,6 +911,75 @@ export class BotWorkspaceStore {
   modelFor(botId) {
     const selection = this.#models[botIdOf(botId)];
     return selection ? { ...selection } : null;
+  }
+
+  /**
+   * 工作区级模型记忆读取：(botId, workspace) → 选择，无记忆返回 null。
+   * 路径统一 resolve 归一（读写同一把钥匙）；返回副本，调用方不能改内部态。
+   * 语义：某工作区的新会话默认模型 = 工作区记忆 > bot 级记忆(modelFor) > 默认。
+   */
+  workspaceModelFor(botId, workspace) {
+    const id = botIdOf(botId);
+    const perWorkspace = this.#workspaceModels[id];
+    if (!perWorkspace || typeof workspace !== 'string' || !isAbsolute(workspace)) return null;
+    const selection = perWorkspace[resolve(workspace)];
+    return selection ? { ...selection } : null;
+  }
+
+  /**
+   * 写入工作区级模型记忆（IM 内切换模型）。`value` 传 null 删除该工作区的
+   * 记忆（该工作区回退 bot 级记忆）。与 setModel 同一套守卫：机器人必须在、
+   * incarnation 必须新鲜、选择经 validateModelSelection；写队列串行 + 失败
+   * 回滚，持久化失败抛错由调用方降级（绝不阻塞会话级生效）。
+   */
+  async setWorkspaceModel(botId, workspace, value, { incarnation } = {}) {
+    const id = botIdOf(botId);
+    if (!this.has(id)
+      || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
+      const error = new Error('找不到要修改的机器人。');
+      error.code = 'workspace-bot-not-found';
+      throw error;
+    }
+    if (typeof workspace !== 'string' || !isAbsolute(workspace)) {
+      const error = new Error('工作区必须是绝对路径。');
+      error.code = 'workspace-not-absolute';
+      throw error;
+    }
+    const path = resolve(workspace);
+    const model = validateModelSelection(value);
+    return this.#enqueue(id, async () => {
+      if (!this.has(id)
+        || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
+        const error = new Error('找不到要修改的机器人。');
+        error.code = 'workspace-bot-not-found';
+        throw error;
+      }
+      let perWorkspace = this.#workspaceModels[id];
+      const hadBotEntry = Object.hasOwn(this.#workspaceModels, id);
+      const previous = hadBotEntry ? perWorkspace[path] ?? null : null;
+      if (!perWorkspace) {
+        perWorkspace = Object.create(null);
+        this.#workspaceModels[id] = perWorkspace;
+      }
+      if (model) perWorkspace[path] = model;
+      else delete perWorkspace[path];
+      if (Object.keys(perWorkspace).length === 0) delete this.#workspaceModels[id];
+      try {
+        await this.#persist();
+      } catch (error) {
+        // 回滚到写前的精确形状：bot 条目原本不存在就不该因回滚而出现。
+        if (hadBotEntry) {
+          if (previous) perWorkspace[path] = previous;
+          else delete perWorkspace[path];
+          if (Object.keys(perWorkspace).length > 0) this.#workspaceModels[id] = perWorkspace;
+          else delete this.#workspaceModels[id];
+        } else {
+          delete this.#workspaceModels[id];
+        }
+        throw error;
+      }
+      return model ? { ...model } : null;
+    });
   }
 
   /**
@@ -1800,6 +1917,7 @@ export class BotWorkspaceStore {
       ...Object.keys(this.#workspaces),
       ...Object.keys(this.#agentPresets),
       ...Object.keys(this.#models),
+      ...Object.keys(this.#workspaceModels),
       ...Object.keys(this.#modelOptions),
       ...Object.keys(this.#aliases),
       ...Object.keys(this.#busyMessageModes),
@@ -1870,6 +1988,7 @@ export class BotWorkspaceStore {
     const hadWorkspace = Object.hasOwn(this.#workspaces, id);
     const hadPreset = Object.hasOwn(this.#agentPresets, id);
     const hadModel = Object.hasOwn(this.#models, id);
+    const hadWorkspaceModels = Object.hasOwn(this.#workspaceModels, id);
     const hadModelOptions = Object.hasOwn(this.#modelOptions, id);
     const hadAlias = Object.hasOwn(this.#aliases, id);
     const hadMessageMode = Object.hasOwn(this.#busyMessageModes, id);
@@ -1879,13 +1998,14 @@ export class BotWorkspaceStore {
     const hadAccessPolicy = Object.hasOwn(this.#accessPolicies, id);
     const hadConversationWorkspaces = Object.hasOwn(this.#conversationWorkspaces, id);
     const hadDirectoryRecords = Object.hasOwn(this.#conversationDirectories, id) || Object.hasOwn(this.#sessionDirectories, id);
-    const needsCleanup = hadWorkspace || hadPreset || hadModel || hadModelOptions || hadAlias || hadContextEnhancement
+    const needsCleanup = hadWorkspace || hadPreset || hadModel || hadWorkspaceModels || hadModelOptions || hadAlias || hadContextEnhancement
       || hadDeliveryTargets || hadDsBotBindings || hadAccessPolicy || hadConversationWorkspaces || hadMessageMode
       || hadDirectoryRecords
       || this.#dirtyRemovals.has(id);
     delete this.#workspaces[id];
     delete this.#agentPresets[id];
     delete this.#models[id];
+    delete this.#workspaceModels[id];
     delete this.#modelOptions[id];
     delete this.#aliases[id];
     delete this.#busyMessageModes[id];
@@ -1945,6 +2065,7 @@ export class BotWorkspaceStore {
       conversationWorkspaces,
       agentPresets: this.#agentPresets,
       models: this.#models,
+      workspaceModels: this.#workspaceModels,
       modelOptions: this.#modelOptions,
       contextEnhancement,
       deliveryTargets,
@@ -1964,6 +2085,7 @@ export class BotWorkspaceStore {
     if (Object.keys(this.#workspaces).length > 0
       || Object.keys(this.#agentPresets).length > 0
       || Object.keys(this.#models).length > 0
+      || Object.keys(this.#workspaceModels).length > 0
       || Object.keys(this.#modelOptions).length > 0
       || Object.keys(this.#aliases).length > 0
       || Object.keys(this.#busyMessageModes).length > 0
@@ -2156,6 +2278,21 @@ export function createBotWorkspaceScope(
   const allowedModels = () => (isCurrentScope()
     ? workspaces.modelOptionsFor?.(botId) ?? null
     : null);
+  // 工作区模型记忆的钥匙解析：会话所在工作区（conversationWorkspaceFor 含
+  // 默认工作区回退）；开启 groupByAgentPreset 且选了预设、又没有会话级目录
+  // 覆盖时，新会话实际落在 presets/<id> 分组目录——记忆钥匙必须与之一致，
+  // 否则分组模式下写入的记忆永远读不回来。只算路径，不建目录、不发 RPC。
+  const memoryWorkspaceFor = async (conversationKey) => {
+    const base = workspaces.conversationWorkspaceFor(botId, conversationKey);
+    const agentPreset = workspaces.agentPresetFor(botId);
+    if (workspaces.groupsByAgentPreset?.(botId) && agentPreset
+      && !workspaces.hasConversationWorkspaceOverride(botId, conversationKey)
+      && typeof target.isUngroupedWorkspace === 'function'
+      && await target.isUngroupedWorkspace(base)) {
+      return join(base, 'presets', agentPreset);
+    }
+    return base;
+  };
   const dsBinding = (key) => workspaces.dsBotBindingFor?.(botId, key);
   const assertNoDsBinding = (key) => {
     if (dsBinding(key)) {
@@ -2358,6 +2495,10 @@ export function createBotWorkspaceScope(
         // 场景不会写错对象）。与 Web 管理面板的 updateModel 同一套校验：模型
         // 必须落在实时目录里，reasoningEffort 必须被该模型支持；配置了「可选
         // 模型列表」的机器人还必须落在列表内（服务端强制，不只靠前端过滤）。
+        // 5.8.9 起默认写入「工作区级记忆」：options.conversationKey 存在时按
+        // 「当前机器人 + 该会话所在工作区」记账（conversationWorkspaceFor 已
+        // 内置默认工作区回退），bot 级记忆原样保留作回退、不再被 IM 切换改写；
+        // 不传 conversationKey 的调用（Web 面板共享路径走不到这里）维持 bot 级。
         return async (value, options = {}) => {
           options?.signal?.throwIfAborted();
           assertCurrentBotScope(isCurrentScope);
@@ -2381,9 +2522,37 @@ export function createBotWorkspaceScope(
               throw error;
             }
           }
+          if (typeof options.conversationKey === 'string' && options.conversationKey) {
+            const workspace = await memoryWorkspaceFor(options.conversationKey);
+            await workspaces.setWorkspaceModel(botId, workspace, model, { incarnation });
+            assertCurrentBotScope(isCurrentScope);
+            return workspaces.workspaceModelFor(botId, workspace);
+          }
           await workspaces.setModel(botId, model, { incarnation });
           assertCurrentBotScope(isCurrentScope);
           return workspaces.modelFor(botId);
+        };
+      }
+      if (property === 'rememberedModel') {
+        // 助手中心模型入口的「之前选中的模型」读取：当前会话所在工作区的记忆，
+        // 被可选列表排除时回退 bot 级记忆（同样过滤），再退 null（调用方用
+        // 目录 current 兜底）。只读、绝不抛出——卡片渲染不能被记忆读取打断。
+        return async (options = {}) => {
+          options?.signal?.throwIfAborted();
+          if (!isCurrentScope()) return null;
+          const allowed = allowedModels();
+          const fitsAllowed = (candidate) => candidate && (!allowed
+            || allowed.includes(`${candidate.provider}/${candidate.model}`));
+          const workspace = await memoryWorkspaceFor(
+            typeof options.conversationKey === 'string' && options.conversationKey
+              ? options.conversationKey
+              : null,
+          );
+          const candidates = [
+            workspaces.workspaceModelFor(botId, workspace),
+            workspaces.modelFor(botId),
+          ];
+          return candidates.find(fitsAllowed) ?? null;
         };
       }
       if (property === 'currentBusyMessageMode') {
@@ -2731,13 +2900,25 @@ export function createBotWorkspaceScope(
             ? currentConversationGeneration(conversationKey)
             : null;
           const agentPreset = workspaces.agentPresetFor(botId);
-          const model = inheritBotModel === false ? null : workspaces.modelFor(botId);
           let workspace = workspaces.conversationWorkspaceFor(botId, conversationKey);
           if (agentPreset && workspaces.groupsByAgentPreset?.(botId)
             && !workspaces.hasConversationWorkspaceOverride(botId, conversationKey)) {
             const settings = await presetSettings();
             workspace = await ensurePresetWorkspace(target, workspace, agentPreset, settings.agentPresetCatalog, options);
             assertCurrentBotScope(isCurrentScope);
+          }
+          // 新会话默认模型：该 (bot, workspace) 的工作区记忆 > bot 级记忆 > 默认。
+          // 候选都必须落在「可选模型列表」内（列表可能在其记忆写入后被收紧）：
+          // 工作区记忆被排除时逐级回退，绝不把列表外模型塞给新会话。
+          let model = null;
+          if (inheritBotModel !== false) {
+            const allowed = allowedModels();
+            const candidates = [
+              workspaces.workspaceModelFor(botId, workspace),
+              workspaces.modelFor(botId),
+            ];
+            model = candidates.find((candidate) => candidate && (!allowed
+              || allowed.includes(`${candidate.provider}/${candidate.model}`))) ?? null;
           }
           const sessionId = await target.createSession({
             ...createOptions,

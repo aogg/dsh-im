@@ -123,6 +123,7 @@ import {
   menuCard,
   menuHelpText,
   modelCard,
+  modelCatalogEntries,
   notificationCard,
   noticeCard,
   noticeCardOverheadBytes,
@@ -2338,7 +2339,7 @@ export class FeishuHarnessBridge {
         pendingInteraction: this.#hasPendingInteraction(key),
         busy: this.#queues.has(key),
         control: { owner: this, key },
-        persistBotModel: (selection) => this.#persistBotModel(selection),
+        persistBotModel: (selection, context) => this.#persistBotModel(selection, context),
         enhancement: captureContextEnhancementSource(
           this.#contextEnhancement,
           event.message.chat_type === 'p2p' ? 'direct' : 'group',
@@ -3820,9 +3821,12 @@ export class FeishuHarnessBridge {
       if (menuContext.currentSession && !this.#state.sessionFor(key)) {
         menuContext.currentSession = null;
         // The old menu may show a session-specific model. After unbinding,
-        // refresh the bot default just as opening a fresh menu would.
+        // refresh the bot default just as opening a fresh menu would, still
+        // letting the workspace memory position the dropdown first.
         try {
-          menuContext.modelCatalog = await this.#harness.listModels({ signal: this.#cardDataSignal() });
+          menuContext.modelCatalog = await this.#catalogWithRememberedModel(
+            key, await this.#harness.listModels({ signal: this.#cardDataSignal() }),
+          );
         } catch {
           menuContext.modelCatalog = null;
         }
@@ -4401,6 +4405,10 @@ export class FeishuHarnessBridge {
       await this.#send(chatId, t('这个菜单已过期，请回复 /m 重新打开。'), { replyTo });
       return;
     }
+    // 菜单卡模型下拉的「之前选中的模型」：工作区记忆优先，仅覆盖展示定位。
+    const menuModelCatalog = modelCatalog
+      ? await this.#catalogWithRememberedModel(key, modelCatalog)
+      : null;
     const workspaces = Array.isArray(snapshot.paths) ? snapshot.paths : [];
     const currentWorkspace = snapshot.current ?? null;
     const currentMatch = listedSessions.find((session) => session.sessionId === currentSessionId);
@@ -4431,7 +4439,8 @@ export class FeishuHarnessBridge {
         ? this.#harness.workspaceSwitchAllowed() !== false
         : true,
       currentSession: currentSessionId ? { id: currentSessionId, title: currentSessionTitle } : null,
-      sessions, archiveVisible, presetCatalog, modelCatalog,
+      sessions, archiveVisible, presetCatalog,
+      modelCatalog: menuModelCatalog,
       newSessionAction: { id: randomUUID(), status: 'idle' },
       // provider 未注入时为 undefined：卡片整块不渲染（渲染期即知道有没有数据源）。
       ...(runningSessions === null ? {} : { runningSessions }),
@@ -4522,6 +4531,9 @@ export class FeishuHarnessBridge {
       if (!catalog) {
         catalog = await this.#harness.listModels({ signal });
       }
+      // 定位基准 = 工作区记忆优先（无记忆回退会话当前模型）；窗口居中与 ✓ 标记
+      // 都按覆盖后的 current 走。
+      catalog = await this.#catalogWithRememberedModel(key, catalog);
       const windowStart = resolveModelWindowOffset(catalog, offset);
       await this.#sendCard(
         chatId,
@@ -4794,23 +4806,49 @@ export class FeishuHarnessBridge {
   }
 
   /**
-   * 机器人级持久默认：IM 内切换模型成功后，把同一选择写入 bot workspace
-   * store，后续新会话按 inheritBotModel 继承。写入失败（store 不可用、机器人
-   * 被重绑、模型目录变化等）只降级为会话级生效并 log warn，绝不抛出——
+   * 持久默认写入：IM 内切换模型成功后，把同一选择写入 bot workspace store。
+   * 5.8.9 起写入「工作区级记忆」：context.conversationKey 定位当前会话所在
+   * 工作区（scoped updateModel 经 conversationWorkspaceFor 解析，含默认工作区
+   * 回退），bot 级记忆保留作回退、不再被 IM 切换改写。写入失败（store 不可用、
+   * 机器人被重绑、模型目录变化等）只降级为会话级生效并 log warn，绝不抛出——
    * 确认文案不能被持久化失败阻塞。
    */
-  async #persistBotModel(selection) {
+  async #persistBotModel(selection, context = {}) {
     try {
       if (typeof this.#harness?.updateModel !== 'function') {
         this.#logger.warn?.('[dsh-feishu] bot model default unavailable: scoped harness exposes no bot model store');
         return;
       }
-      await this.#harness.updateModel(selection);
+      await this.#harness.updateModel(selection, {
+        conversationKey: typeof context?.conversationKey === 'string' ? context.conversationKey : undefined,
+      });
     } catch (error) {
       this.#logger.warn?.(
         '[dsh-feishu] bot model default update failed; keeping the session-level model:',
         error?.message ?? error,
       );
+    }
+  }
+
+  /**
+   * 助手中心模型入口的「之前选中的模型」：当前 (bot, 工作区) 的记忆值优先，
+   * 无工作区记忆（或记忆被可选列表排除、已不在目录里）时保持 catalog 现状
+   * （会话当前模型 / 机器人默认）。目录 current 被记忆覆盖后，模型卡与菜单
+   * 下拉都据此定位窗口中部并打 ✓——记忆是「下次默认」，会话实际模型不变。
+   * 只读；任何失败都静默回退，绝不影响卡片渲染。
+   */
+  async #catalogWithRememberedModel(key, catalog) {
+    if (!catalog || typeof this.#harness?.rememberedModel !== 'function') return catalog;
+    try {
+      const remembered = await this.#harness.rememberedModel({ conversationKey: key });
+      if (!remembered?.provider || !remembered?.model) return catalog;
+      const id = `${remembered.provider}/${remembered.model}`;
+      const exists = modelCatalogEntries(catalog).some((entry) => entry.id === id);
+      if (!exists) return catalog;
+      return { ...catalog, current: { ...remembered } };
+    } catch (error) {
+      this.#logger.warn?.('[dsh-feishu] remembered model lookup failed; keeping catalog current:', error?.message ?? error);
+      return catalog;
     }
   }
 
@@ -4821,7 +4859,7 @@ export class FeishuHarnessBridge {
           signal: this.#signal,
           pendingInteraction: this.#hasPendingInteraction(key),
           control: { owner: this, key },
-          persistBotModel: (selection) => this.#persistBotModel(selection),
+          persistBotModel: (selection, context) => this.#persistBotModel(selection, context),
         },
       );
       for (const reply of result?.messages ?? [result?.message]) {
