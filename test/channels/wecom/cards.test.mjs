@@ -273,11 +273,13 @@ test('menu and new-session buttons respond while a question is running', async (
   while (!finish) await new Promise((resolve) => setImmediate(resolve));
   await f.bridge.accept(f.frame());
   await f.click('新会话');
-  assert.equal(f.state.sessionFor(), 'session-old');
-  assert.ok(f.sent.some((entry) => entry.content?.includes('当前任务仍在运行')));
-  assert.equal(f.sent.filter((entry) => entry.type === 'card').length, 2);
+  // 5.8.8「运行中放行 /new」：忙时立即解绑，旧任务不被停止，其结果照常回到
+  // 旧会话；回执前置旧会话继续运行的说明。
+  assert.equal(f.state.sessionFor(), null);
+  assert.ok(f.sent.some((entry) => entry.content?.includes('旧会话的任务仍在继续运行')));
   finish('完成');
   await pending;
+  assert.equal(f.sent.at(-1)?.content, '完成', 'the old turn still delivers into the old session');
 });
 
 test('failed card delivery keeps text commands usable', async () => {

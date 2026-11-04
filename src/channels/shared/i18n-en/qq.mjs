@@ -43,10 +43,6 @@ export default {
   '当前正在批量输入，请先发送 /send 或 /cancel，再打开菜单。': 'Batch input is active. Send /send or /cancel before opening the menu.',
   '菜单命令无效，请发送 /m 重新打开。': 'Invalid menu command. Send /m to reopen the menu.',
   '当前任务仍在运行，请先停止任务或等待任务完成后再执行此操作。': 'A task is still running. Stop it or wait for it to finish before performing this action.',
-  '当前有等待回答的问题或待审批的请求，请先作答或审批；要放弃请发送 /stop 后再发 /new。':
-    'A question or an approval request is waiting for an answer. Reply or approve it first; to abandon it, send /stop and then /new.',
-  '旧会话的任务仍在继续运行，结果会回到旧会话；本聊天的新消息将从新会话开始。':
-    "The previous session's task is still running and its results will return to the previous session; new messages in this chat will start from the new session.",
 
   'QQ 机器人已连接 DeepSeek Harness。':
     'The QQ bot is connected to DeepSeek Harness.',
