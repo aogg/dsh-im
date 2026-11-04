@@ -366,7 +366,7 @@ test('all adapters enable, resolve, and revalidate one private Session target', 
   }
 });
 
-test('the origin question route derives a proactive chat target and defaults the pending key to the chat scope', async () => {
+test('the origin question route derives a proactive chat target and defaults the pending key to the conversation key', async () => {
   const presented = [];
   const workspaces = { has: () => true, dsBotConversationKeys: () => [] };
   const adapter = createDeliveryAdapter({
@@ -396,22 +396,57 @@ test('the origin question route derives a proactive chat target and defaults the
     targetId: '__origin__', conversationKey: 'p2p:ou_user', kind: 'user', route: { openId: 'ou_user' },
   });
 
-  // A thread / managed-topic origin key falls back to its reachable chat scope.
-  for (const [originKey, scopeKey] of [
-    ['group:oc_chat:thread:om_1', 'group:oc_chat'],
-    ['group:oc_chat:managed:om_root', 'group:oc_chat'],
-    ['p2p:ou_user:thread:om_2', 'p2p:ou_user'],
+  // A thread / managed-topic origin key keeps its topic dimension: the send
+  // route still resolves through the chat scope, while the full key doubles as
+  // the default pending key (the message pipeline derives the same key inside
+  // the topic) and `topic` hands the channel the dimension it needs to anchor
+  // reply_in_thread.
+  for (const [originKey, expected] of [
+    ['group:oc_chat:thread:om_1', {
+      targetId: '__origin__', conversationKey: 'group:oc_chat:thread:om_1',
+      kind: 'group', route: { chatId: 'oc_chat' },
+      topic: { kind: 'thread', scope: 'group:oc_chat', id: 'om_1', threadId: 'om_1' },
+    }],
+    ['group:oc_chat:managed:om_root', {
+      targetId: '__origin__', conversationKey: 'group:oc_chat:managed:om_root',
+      kind: 'group', route: { chatId: 'oc_chat' },
+      topic: { kind: 'managed', scope: 'group:oc_chat', id: 'om_root', rootMessageId: 'om_root' },
+    }],
+    ['p2p:ou_user:managed:om_root', {
+      targetId: '__origin__', conversationKey: 'p2p:ou_user:managed:om_root',
+      kind: 'user', route: { openId: 'ou_user' },
+      topic: { kind: 'managed', scope: 'p2p:ou_user', id: 'om_root', rootMessageId: 'om_root' },
+    }],
+    ['p2p:ou_user:thread:om_2', {
+      targetId: '__origin__', conversationKey: 'p2p:ou_user:thread:om_2',
+      kind: 'user', route: { openId: 'ou_user' },
+      topic: { kind: 'thread', scope: 'p2p:ou_user', id: 'om_2', threadId: 'om_2' },
+    }],
   ]) {
     assert.equal(await adapter.presentConversationQuestion('bot-feishu', {
       conversationKey: originKey,
     }, interaction), true, originKey);
-    assert.deepEqual(presented.at(-1)[1], {
-      targetId: '__origin__', conversationKey: scopeKey,
-      kind: scopeKey.startsWith('p2p:') ? 'user' : 'group',
-      route: scopeKey.startsWith('p2p:') ? { openId: 'ou_user' } : { chatId: 'oc_chat' },
-    }, originKey);
-    assert.equal(presented.at(-1)[3].key, scopeKey, originKey);
+    assert.deepEqual(presented.at(-1)[1], expected, originKey);
+    assert.equal(presented.at(-1)[3].key, originKey, originKey);
   }
+
+  // Another channel keeps the historical behaviour: a topic-shaped suffix it
+  // cannot map degrades to the reachable chat scope.
+  const slackAdapter = createDeliveryAdapter({
+    channel: 'slack',
+    workspaces,
+    coreController: {
+      async presentSessionSyncQuestion(...args) { presented.push(args); return true; },
+    },
+    stateFor: async () => ({ snapshot: () => ({ sessions: {} }) }),
+  });
+  assert.equal(await slackAdapter.presentConversationQuestion('bot-slack', {
+    channel: 'slack', conversationKey: 'group:C1:1700000000.000100',
+  }, interaction), true);
+  assert.deepEqual(presented.at(-1)[1], {
+    targetId: '__origin__', conversationKey: 'group:C1:1700000000.000100',
+    kind: 'thread', route: { channelId: 'C1', threadTs: '1700000000.000100' },
+  }, 'slack thread keys map directly through the shared suggestion table');
 
   // An explicit caller key wins over the derived default.
   await adapter.presentConversationQuestion('bot-feishu', {

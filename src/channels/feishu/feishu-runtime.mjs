@@ -730,6 +730,34 @@ export class FeishuRuntime {
     });
   }
 
+  /**
+   * The topic dimension an origin-return target carries, or null. Only the
+   * well-formed shape produced by the delivery adapter (`{ kind: 'managed' |
+   * 'thread', scope, id, ... }`) is accepted; anything else degrades to the
+   * historical chat-level presentation.
+   */
+  #originTopicOf(target) {
+    const topic = target?.topic;
+    if (!topic || typeof topic !== 'object' || Array.isArray(topic)) return null;
+    if (topic.kind !== 'managed' && topic.kind !== 'thread') return null;
+    return topic;
+  }
+
+  /** Topic passthrough fields for the bridge's origin-return anchor arming. */
+  #originTopicContext(target) {
+    const topic = this.#originTopicOf(target);
+    if (!topic || typeof target?.conversationKey !== 'string' || !target.conversationKey) return {};
+    return {
+      topicKey: target.conversationKey,
+      ...(typeof topic.rootMessageId === 'string' && topic.rootMessageId
+        ? { topicRootMessageId: topic.rootMessageId }
+        : {}),
+      ...(typeof topic.threadId === 'string' && topic.threadId
+        ? { topicThreadId: topic.threadId }
+        : {}),
+    };
+  }
+
   async presentSessionSyncApproval(target, interaction, options = {}) {
     if (!this.#status.ready || !this.#bridge) return false;
     const actor = typeof target?.route?.openId === 'string' ? target.route.openId.trim() : '';
@@ -743,13 +771,18 @@ export class FeishuRuntime {
 
   async presentSessionSyncQuestion(target, interaction, options = {}) {
     if (!this.#status.ready || !this.#bridge) return false;
+    const topicContext = this.#originTopicContext(target);
     // DM 目标：保持既有语义——open_id 收件，作答资格沿用 validate 的收件人校验。
+    // 来源档案带托管话题维度（p2p:ou:managed:<root>）时把维度一并交给桥：
+    // 呈现前桥会按它还原 reply_in_thread 意图，提问卡以 reply_in_thread 落进
+    // 话题，而不是在单聊主界面开新消息。
     if (target?.kind === 'user') {
       const actor = nonEmptyString(target.route?.openId);
       if (!actor) return false;
       return this.#bridge.presentSessionSyncQuestion(interaction, {
         key: options.key, actor, validate: options.validate,
         chatId: actor, receiveIdType: 'open_id', requiresMention: false,
+        ...topicContext,
       }, options);
     }
     // 群/话题目标：同样发交互提问卡（chat_id 收件）。此前在这里被
@@ -758,15 +791,18 @@ export class FeishuRuntime {
     if (target?.kind !== 'group') return false;
     const chatId = nonEmptyString(target.route?.chatId);
     if (!chatId) return false;
-    // pending 必须挂在该群 scope key（group:<chatId>）上：消息管线按消息
-    // 推导的 conversation key 命中待答，群成员的文字回复才能路由到这道题；
-    // 按钮作答按 interactionId 关联，与此 key 无关。需要 @ 的群沿用既有
-    // 群消息规则，纯文本兜底提示 @机器人 后作答。
+    // pending key 交给调用方：来源回投由 adapter 缺省给 origin 会话键（话题
+    // 来源时含 :thread:/:managed: 维度，话题内文字作答才能路由回这道题），
+    // 通知目标呈现沿用 notify:<botId>:<targetId>（按钮/引用回复作答，纯文本
+    // 不路由，与既有行为一致）；两者都缺省时回退群 scope key。需要 @ 的群
+    // 沿用既有群消息规则，纯文本兜底提示 @机器人 后作答。话题维度同时交给
+    // 桥：呈现前还原锚点消息并把卡以 reply_in_thread 送回话题。
     return this.#bridge.presentSessionSyncQuestion(interaction, {
-      key: `group:${chatId}`,
+      key: typeof options.key === 'string' && options.key ? options.key : `group:${chatId}`,
       actor: '', group: true, validate: options.validate,
       chatId, receiveIdType: 'chat_id',
       requiresMention: this.#groupResponseMode !== FEISHU_GROUP_RESPONSE_MODES.ALL,
+      ...topicContext,
     }, options);
   }
 

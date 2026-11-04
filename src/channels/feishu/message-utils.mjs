@@ -39,6 +39,32 @@ export function managedTopicRoot(key) {
 }
 
 /**
+ * 话题维度的统一解析：会话键带 `:thread:<threadId>` 或 `:managed:<rootId>`
+ * 时返回 `{ kind, scope, threadId?, rootMessageId? }`，普通键返回 null。
+ * 宿主侧（delivery adapter / service）不 import 本文件的运行时依赖也能用
+ * ——纯字符串解析，渠道名不参与判定（飞书键格式即标记本身）。
+ */
+export function topicDimensionOfKey(key) {
+  if (typeof key !== 'string' || !key) return null;
+  const threadAt = key.lastIndexOf(':thread:');
+  const managedAt = key.lastIndexOf(':managed:');
+  const at = Math.max(threadAt, managedAt);
+  if (at <= 0) return null;
+  const kind = threadAt > managedAt ? 'thread' : 'managed';
+  const marker = kind === 'thread' ? ':thread:' : ':managed:';
+  const id = key.slice(at + marker.length) || null;
+  if (!id) return null;
+  const scope = key.slice(0, at);
+  if (!(scope.startsWith('group:') || scope.startsWith('p2p:'))) return null;
+  return {
+    kind,
+    scope,
+    id,
+    ...(kind === 'thread' ? { threadId: id } : { rootMessageId: id }),
+  };
+}
+
+/**
  * Whether a key denotes a topic-isolated conversation: either a thread the
  * platform created (a topic group, a topic the reader opened, or the topic the
  * bot's own reply opened) or a managed topic the bot rooted at one message.

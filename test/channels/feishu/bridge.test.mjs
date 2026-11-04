@@ -14392,3 +14392,161 @@ test('Feishu declines a notification card when it cannot present one', async () 
   }, {}), null, 'an unusable target keeps the plain-text path');
   assert.equal(sends.length, 0);
 });
+
+/** Host-origin topic question fixture: records card replies and plain sends. */
+function originTopicQuestionFixture({ topics = new Map() } = {}) {
+  const replies = [];
+  const creates = [];
+  const client = {
+    im: { v1: { message: {
+      reply: async (request) => {
+        replies.push(request);
+        return { code: 0, data: { message_id: `om-reply-${replies.length}` } };
+      },
+      create: async (request) => {
+        creates.push(request);
+        return { code: 0, data: { message_id: `om-create-${creates.length}`, chat_id: request.data.receive_id } };
+      },
+    } } },
+  };
+  const seen = new Set();
+  const sessions = new Map();
+  const bridge = new FeishuHarnessBridge({
+    client,
+    channel: {},
+    harness: { ensureRunning: async () => true },
+    state: {
+      hasSeen: (id) => seen.has(id),
+      markSeen: async (id) => seen.add(id),
+      sessionFor: (key) => sessions.get(key) ?? null,
+      setSession: async (key, sessionId) => sessions.set(key, sessionId),
+      clearSession: async (key) => sessions.delete(key),
+      topicRootFor: (threadId) => topics.get(threadId) ?? null,
+      setTopic: async (threadId, root) => topics.set(threadId, root),
+    },
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+    botOpenId: 'ou_bot',
+    logger: { info() {}, warn() {}, error() {} },
+  });
+  const interaction = {
+    kind: 'question',
+    rpcId: 'rpc-origin-1',
+    interactionId: 'interaction-origin-1',
+    sessionId: 'session-origin-1',
+    payload: {
+      questions: [{
+        id: 'q1',
+        question: '继续用哪个方案？',
+        options: [{ label: '方案 A' }, { label: '方案 B' }],
+      }],
+    },
+    respond: async () => {},
+    withdraw: async () => {},
+  };
+  return { bridge, replies, creates, topics, interaction };
+}
+
+const GROUP_MANAGED_TOPIC_CONTEXT = {
+  key: 'group:oc_group:managed:om_root',
+  actor: '', group: true,
+  chatId: 'oc_group', receiveIdType: 'chat_id', requiresMention: false,
+  topicKey: 'group:oc_group:managed:om_root',
+  topicRootMessageId: 'om_root',
+};
+
+test('a host-origin question in a managed topic threads its card into the topic', async () => {
+  const { bridge, replies, creates, interaction } = originTopicQuestionFixture();
+  const presented = await bridge.presentSessionSyncQuestion(interaction, {
+    ...GROUP_MANAGED_TOPIC_CONTEXT,
+  });
+  assert.equal(presented, true, 'the pending question must be registered');
+  assert.equal(replies.length, 1, 'the card must be a reply, not a fresh group message');
+  assert.equal(creates.length, 0);
+  assert.equal(replies[0].path.message_id, 'om_root');
+  assert.equal(replies[0].data.reply_in_thread, true, 'the card must ask Feishu to stay in the topic');
+  await bridge.waitForIdle();
+});
+
+test('a text answer typed inside the managed topic answers the origin question', async () => {
+  const topics = new Map([['omt_live', { rootMessageId: 'om_root', chatId: 'oc_group' }]]);
+  const responses = [];
+  const { bridge, replies, interaction } = originTopicQuestionFixture({ topics });
+  interaction.respond = async (result) => responses.push(result);
+  const presented = await bridge.presentSessionSyncQuestion(interaction, {
+    ...GROUP_MANAGED_TOPIC_CONTEXT,
+  });
+  assert.equal(presented, true);
+  assert.equal(replies.length, 1);
+  // 话题内的文字回复按消息管线推导出同一个托管键，直接命中 pending：
+  // 提问卡落话题后，成员在话题里的普通文本（不引用卡片）也能作答。
+  await bridge.accept(event('om-answer-in-topic', '方案 A', {
+    senderOpenId: 'ou_user',
+    chat_type: 'group',
+    chat_id: 'oc_group',
+    thread_id: 'omt_live',
+    mentions: [],
+  }));
+  await bridge.waitForIdle();
+  assert.equal(responses.length, 1, 'the in-topic answer must reach the origin pending');
+});
+
+test('a host-origin question in a registered thread anchors its card at the recorded root', async () => {
+  const topics = new Map([['omt_reg', { rootMessageId: 'om_reg_root', chatId: 'oc_group' }]]);
+  const { bridge, replies, creates, interaction } = originTopicQuestionFixture({ topics });
+  const presented = await bridge.presentSessionSyncQuestion(interaction, {
+    key: 'group:oc_group:thread:omt_reg',
+    actor: '', group: true,
+    chatId: 'oc_group', receiveIdType: 'chat_id', requiresMention: false,
+    topicKey: 'group:oc_group:thread:omt_reg',
+    topicThreadId: 'omt_reg',
+  });
+  assert.equal(presented, true);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].path.message_id, 'om_reg_root');
+  assert.equal(replies[0].data.reply_in_thread, true);
+  assert.equal(creates.length, 0);
+});
+
+test('a host-origin question without a resolvable topic anchor degrades to the chat feed', async () => {
+  const { bridge, replies, creates, interaction } = originTopicQuestionFixture();
+  const presented = await bridge.presentSessionSyncQuestion(interaction, {
+    key: 'group:oc_group:thread:omt_unknown',
+    actor: '', group: true,
+    chatId: 'oc_group', receiveIdType: 'chat_id', requiresMention: false,
+    topicKey: 'group:oc_group:thread:omt_unknown',
+    topicThreadId: 'omt_unknown',
+  });
+  assert.equal(presented, true);
+  assert.equal(replies.length, 0, 'no anchor, no guess');
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].data.receive_id, 'oc_group');
+});
+
+test('a host-origin question in a p2p managed topic threads its card in the DM', async () => {
+  const { bridge, replies, creates, interaction } = originTopicQuestionFixture();
+  const presented = await bridge.presentSessionSyncQuestion(interaction, {
+    key: 'p2p:ou_user:managed:om_dm_root',
+    actor: 'ou_user',
+    chatId: 'ou_user', receiveIdType: 'open_id', requiresMention: false,
+    topicKey: 'p2p:ou_user:managed:om_dm_root',
+    topicRootMessageId: 'om_dm_root',
+  });
+  assert.equal(presented, true);
+  assert.equal(replies.length, 1, 'the DM card must anchor on the managed root');
+  assert.equal(replies[0].path.message_id, 'om_dm_root');
+  assert.equal(replies[0].data.reply_in_thread, true);
+  assert.equal(creates.length, 0);
+});
+
+test('a plain session-sync DM question still presents without topic anchoring', async () => {
+  const { bridge, replies, creates, interaction } = originTopicQuestionFixture();
+  const presented = await bridge.presentSessionSyncQuestion(interaction, {
+    key: 'p2p:ou_user',
+    actor: 'ou_user',
+    chatId: 'ou_user', receiveIdType: 'open_id', requiresMention: false,
+  });
+  assert.equal(presented, true);
+  assert.equal(replies.length, 0, 'no origin anchor, no threaded reply');
+  assert.equal(creates.length, 1);
+});

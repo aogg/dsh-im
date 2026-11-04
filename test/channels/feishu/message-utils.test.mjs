@@ -13,6 +13,7 @@ import {
   managedTopicKey,
   managedTopicRoot,
   splitText,
+  topicDimensionOfKey,
 } from '../../../src/channels/feishu/message-utils.mjs';
 import { parseNewCommand } from '../../../src/channels/shared/new-command.mjs';
 
@@ -40,6 +41,31 @@ test('conversationScopeOfKey drops the topic dimensions and keeps the chat key',
   assert.equal(conversationScopeOfKey('p2p:ou_a:managed:om_z'), 'p2p:ou_a');
   assert.equal(conversationScopeOfKey(''), null);
   assert.equal(conversationScopeOfKey(undefined), null);
+});
+
+test('topicDimensionOfKey resolves the topic dimension a conversation key carries', () => {
+  assert.deepEqual(topicDimensionOfKey('group:oc_x:thread:omt_y'), {
+    kind: 'thread', scope: 'group:oc_x', id: 'omt_y', threadId: 'omt_y',
+  });
+  assert.deepEqual(topicDimensionOfKey('group:oc_x:managed:om_z'), {
+    kind: 'managed', scope: 'group:oc_x', id: 'om_z', rootMessageId: 'om_z',
+  });
+  assert.deepEqual(topicDimensionOfKey('p2p:ou_a:managed:om_z'), {
+    kind: 'managed', scope: 'p2p:ou_a', id: 'om_z', rootMessageId: 'om_z',
+  });
+  assert.deepEqual(topicDimensionOfKey('p2p:ou_a:thread:omt_y'), {
+    kind: 'thread', scope: 'p2p:ou_a', id: 'omt_y', threadId: 'omt_y',
+  });
+  // 非话题键、缺 id、未知 scope 前缀一律 null：宿主侧按 null 走历史回退。
+  assert.equal(topicDimensionOfKey('group:oc_x'), null);
+  assert.equal(topicDimensionOfKey('p2p:ou_a'), null);
+  assert.equal(topicDimensionOfKey(''), null);
+  assert.equal(topicDimensionOfKey(undefined), null);
+  assert.equal(topicDimensionOfKey(42), null);
+  assert.equal(topicDimensionOfKey('group:oc_x:thread:'), null);
+  assert.equal(topicDimensionOfKey('group:oc_x:managed:'), null);
+  assert.equal(topicDimensionOfKey('direct:ou_a:thread:omt_y'), null);
+  assert.equal(topicDimensionOfKey('chat:oc_x:thread:omt_y'), null);
 });
 
 test('botNamesFor only names this bot, from the mention entries that identify it', () => {

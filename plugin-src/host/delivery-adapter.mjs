@@ -8,6 +8,7 @@ import {
 } from './delivery-suggestions.mjs';
 import { parseConversationKey } from '../../src/channels/shared/conversation/describe.mjs';
 import { withSessionBindingLock } from '../../src/channels/shared/session-binding-lock.mjs';
+import { topicDimensionOfKey } from '../../src/channels/feishu/message-utils.mjs';
 import { dsBotError } from './ds-bot-client.mjs';
 
 const CHANNELS = new Set([
@@ -328,30 +329,47 @@ function sessionSyncView(channel, target, sessions, configured) {
 
 /**
  * Derive a proactive-delivery target from one conversation key, for presenting
- * a question back in the chat that created a Session. Plain private/group keys
- * map through the shared suggestion table; thread / managed-topic keys carry a
- * topic dimension no proactive send can address, so they fall back to their
- * chat scope — the topic root may be gone, but the chat itself stays reachable.
- * The returned `conversationKey` is that chat-scope key, and it doubles as the
- * bridge pending key: the message pipeline derives the same key from every
- * message in the chat, so plain-text answers route back to the pending, and the
- * bridge's one-pending-per-key guard keeps one question card per chat across
- * routes and sessions.
+ * a question back in the conversation that created a Session. Plain private/
+ * group keys map through the shared suggestion table.
+ *
+ * Feishu thread / managed-topic keys keep their topic dimension instead of
+ * degrading to the chat scope: `topicDimensionOfKey` recovers the scope for the
+ * send route and the embedded anchor (`:managed:` carries the root message id;
+ * `:thread:` names the thread the channel resolves to a replyable message), so
+ * the question and later returns land inside the topic with `reply_in_thread`.
+ * The returned `conversationKey` stays the full origin key and doubles as the
+ * bridge pending key: the message pipeline derives that same key for messages
+ * inside the topic, so plain-text answers route back to the pending, and the
+ * bridge's one-pending-per-key guard keeps one question card per conversation
+ * across routes and sessions.
+ *
+ * Keys of other channels that still carry a topic-shaped suffix keep the
+ * historical behaviour: the dimension is stripped and the chat scope is used —
+ * the topic root may be gone, but the chat itself stays reachable.
  */
 function originConversationTarget(channel, conversationKey) {
   const direct = deliverySuggestionFromConversationKey(channel, conversationKey);
   if (direct) return { targetId: '__origin__', conversationKey, ...direct };
   if (typeof conversationKey !== 'string' || !conversationKey) return null;
-  // 与飞书 message-utils 的 conversationScopeOfKey 同语义：去掉最后一段
-  // `:thread:` / `:managed:` 话题维度，只保留聊天 scope。
-  const markers = [conversationKey.lastIndexOf(':thread:'), conversationKey.lastIndexOf(':managed:')]
-    .filter((index) => index > 0);
-  const scope = markers.length
-    ? conversationKey.slice(0, Math.min(...markers))
-    : null;
+  // 飞书话题键：保留完整维度作为回投目标（`topic` 供渠道还原锚点与
+  // reply_in_thread），不再退化到聊天 scope。
+  const topic = channel === 'feishu' ? topicDimensionOfKey(conversationKey) : null;
+  const scope = topic?.scope ?? (() => {
+    // 与飞书 message-utils 的 conversationScopeOfKey 同语义：去掉最后一段
+    // `:thread:` / `:managed:` 话题维度，只保留聊天 scope。
+    const markers = [conversationKey.lastIndexOf(':thread:'), conversationKey.lastIndexOf(':managed:')]
+      .filter((index) => index > 0);
+    return markers.length ? conversationKey.slice(0, Math.min(...markers)) : null;
+  })();
   if (!scope) return null;
   const scoped = deliverySuggestionFromConversationKey(channel, scope);
-  return scoped ? { targetId: '__origin__', conversationKey: scope, ...scoped } : null;
+  if (!scoped) return null;
+  return {
+    targetId: '__origin__',
+    conversationKey: topic ? conversationKey : scope,
+    ...scoped,
+    ...(topic ? { topic } : {}),
+  };
 }
 
 /** Bind one channel's existing workspace store and unwrapped controller to DeliveryService. */
@@ -572,13 +590,14 @@ export function createDeliveryAdapter({
       return coreController.presentSessionSyncQuestion(botId, target, interaction, options);
     },
     /**
-     * Present one Host question back in the chat that owns `conversation`
-     * (the origin chat of a bot-created Session). The target is derived from
-     * the conversation key alone — the chat may no longer be bound to the
-     * Session, which is exactly the case this route exists for; answering is
-     * correlated by interactionId and needs no binding. Channels whose
-     * controller does not implement the capability answer false, and the
-     * caller falls through to the previous delivery steps unchanged.
+     * Present one Host question back in the conversation that owns `conversation`
+     * (the origin chat — or, for a Feishu topic origin, the exact topic — of a
+     * bot-created Session). The target is derived from the conversation key
+     * alone — the chat may no longer be bound to the Session, which is exactly
+     * the case this route exists for; answering is correlated by interactionId
+     * and needs no binding. Channels whose controller does not implement the
+     * capability answer false, and the caller falls through to the previous
+     * delivery steps unchanged.
      */
     async presentConversationQuestion(botId, conversation, interaction, options = {}) {
       const target = originConversationTarget(channel, conversation?.conversationKey);
@@ -589,11 +608,12 @@ export function createDeliveryAdapter({
       if (typeof coreController.presentSessionSyncQuestion !== 'function') return false;
       return coreController.presentSessionSyncQuestion(botId, target, interaction, {
         ...options,
-        // 默认 pending key = 该聊天的会话 scope key（去掉话题维度）：消息管线
-        // 对这个聊天里的每条消息推导出同一个 key，成员/收件人的文字作答才能
-        // 路由回这道题；桥内每 key 单 pending 的守卫也据此保证同一聊天一次
-        // 只有一张提问卡（来源/会话同步/回合提问彼此互斥）。调用方显式传
-        // key 时仍以调用方为准。
+        // 默认 pending key = origin 会话键（含话题维度，如有）：话题来源时，
+        // 消息管线对话题内每条消息推导出同一个带维度的话题键，成员在话题内
+        // 的文字作答才能路由回这道题；普通聊天键维持历史语义（聊天内每条
+        // 消息推导同一个 key）。按钮作答按 interactionId 关联，与此 key 无关。
+        // 桥内每 key 单 pending 的守卫据此保证同一会话一次只有一张提问卡
+        // （来源/会话同步/回合提问彼此互斥）。调用方显式传 key 时仍以调用方为准。
         key: typeof options.key === 'string' && options.key
           ? options.key
           : target.conversationKey,

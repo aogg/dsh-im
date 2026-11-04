@@ -4159,8 +4159,35 @@ export class FeishuHarnessBridge {
     const replyTo = nonEmptyString(options.replyTo);
 
     // Session-sync cards target the user's openId (the synced DM is a user,
-    // not a chat), delivered fresh without topic/thread handling.
+    // not a chat), delivered fresh without topic/thread handling. An origin
+    // return into a p2p managed topic (p2p:ou:managed:<root>) is the one caller
+    // that hands this branch a replyTo: `message.reply` needs no receive id and
+    // works in direct chats, so with a topic-armed anchor the card threads into
+    // the topic instead of opening a new main-feed message. A failed reply
+    // (root recalled/gone) falls back to the fresh open_id send below.
     if (options.receiveIdType === 'open_id') {
+      if (replyTo) {
+        try {
+          const response = await this.#cardRequest('card reply', () => this.#client.im.v1.message.reply({
+            path: { message_id: replyTo },
+            data: {
+              msg_type: 'interactive',
+              content: cardJson,
+              ...(this.#replyInThreadFor(replyTo) ? { reply_in_thread: true } : {}),
+            },
+          }));
+          if (response?.code && response.code !== 0) {
+            throw new Error(`Feishu card reply failed: ${response.msg || response.code}`);
+          }
+          const repliedMessageId = nonEmptyString(response?.data?.message_id);
+          if (repliedMessageId) {
+            this.#rememberCardRoute(repliedMessageId, response?.data?.chat_id ?? chatId, options);
+            return repliedMessageId;
+          }
+        } catch (error) {
+          this.#logger.warn?.('[dsh-feishu] threaded DM card reply failed; sending a plain card:', error?.message ?? String(error));
+        }
+      }
       const response = await this.#cardRequest('card create', () => this.#client.im.v1.message.create({
         params: { receive_id_type: 'open_id' },
         data: {
@@ -7389,6 +7416,37 @@ export class FeishuHarnessBridge {
 
   }
 
+  /**
+   * 话题来源的宿主回投（提问卡等回投路径落话题）：呈现前按 origin 会话键还原
+   * 话题意图，返回可回复的锚点消息 id（无锚点时 null，呈现退化为聊天级新
+   * 消息，即历史行为）。
+   *
+   * - `:managed:` 键自带根消息 id，直接作锚点；
+   * - `:thread:` 键只有线程 id，按「持久托管登记（state.topicRootFor）→
+   *   桥内话题锚点（#topicAnchors，内存）」解析；
+   * - 两条路都解析不出（平台话题群进程重启后无登记）就不锚定——宁可落主
+   *   界面也不猜一个可能把消息送进错误会话的消息 id。
+   *
+   * #anchorTopicReply 是内存表（进程重启/淘汰即失），所以无论哪条路拿到
+   * 锚点，都先重新登记「回复须留在话题」（与 #deliverCompletion 的投递时
+   * 重推导同一模式），#replyInThreadFor 才会在发送时补 reply_in_thread。
+   */
+  #armOriginTopicReply(context) {
+    const topicKey = nonEmptyString(context?.topicKey);
+    if (!isTopicKey(topicKey)) return null;
+    let anchor = nonEmptyString(context?.topicRootMessageId);
+    if (!anchor) {
+      const threadId = nonEmptyString(context?.topicThreadId);
+      anchor = threadId
+        ? nonEmptyString(this.#state?.topicRootFor?.(threadId)?.rootMessageId)
+          ?? nonEmptyString(this.#topicAnchors.get(topicKey)?.rootMessageId)
+        : null;
+    }
+    if (!anchor) return null;
+    this.#rememberTopicReply(anchor, topicKey);
+    return anchor;
+  }
+
   async presentSessionSyncApproval(interaction, context, options = {}) {
     return this.#approvals.handleSessionSyncRequested(interaction, this.#approvalContext(context), {
       ...options, runtimeSignal: this.#signal, accessPolicy: this.#accessPolicy,
@@ -7447,8 +7505,15 @@ export class FeishuHarnessBridge {
     Promise.resolve(completion).then(finish, finish);
     try {
       await validate();
+      // 话题来源的宿主回投：呈现前按 origin 会话键还原话题锚点（见
+      // #armOriginTopicReply）。回合提问自带 replyToMessageId，不受影响。
+      const topicReplyTo = this.#armOriginTopicReply(context);
       await this.#handleInteraction(interaction, {
-        ...context, validate, onClear: cleanup, lifecycle: 'session-sync',
+        ...context,
+        ...(topicReplyTo && !nonEmptyString(context.replyToMessageId)
+          ? { replyToMessageId: topicReplyTo }
+          : {}),
+        validate, onClear: cleanup, lifecycle: 'session-sync',
       });
       if (finished) finish(); // A completion during delivery must not leave a pending behind.
       const available = !finished && this.#pendingInteractions.get(context.key)?.interactionId === interaction.interactionId;
