@@ -153,12 +153,25 @@ function questionNoticeText(interaction) {
   return harnessQuestionText(first, 0, questions.length, { hasButtons: false });
 }
 
+/**
+ * 结构化事件通知（超限分页用）的最小形状校验：noticeId 必须是非空且不含
+ * 冒号的字符串（它会被拼进飞书分页动作值 `notice:<noticeId>:<chatId>:<page>`），
+ * body 必须是字符串；title/header/severity 缺省时由渠道侧兜底。
+ */
+function wellFormedNotice(notice) {
+  if (!notice || typeof notice !== 'object' || Array.isArray(notice)) return false;
+  const noticeId = notice.noticeId;
+  return typeof noticeId === 'string' && noticeId && !noticeId.includes(':')
+    && typeof notice.body === 'string';
+}
+
 export class DeliveryService {
   #adapters = new Map();
   #unavailableSessionSyncChannels;
+  #sessionOriginArchive;
   dsBot;
 
-  constructor({ unavailableSessionSyncChannels = [], dsBot } = {}) {
+  constructor({ unavailableSessionSyncChannels = [], dsBot, sessionOriginArchive = null } = {}) {
     if (!Array.isArray(unavailableSessionSyncChannels)
       || unavailableSessionSyncChannels.some((channel) => (
         typeof channel !== 'string' || !CHANNEL_PATTERN.test(channel)
@@ -665,7 +678,7 @@ export class DeliveryService {
     return matches;
   }
 
-  async sendWorkspaceNotice(botId, target, text, { signal, format = 'plain' } = {}) {
+  async sendWorkspaceNotice(botId, target, text, { signal, format = 'plain', notice = null } = {}) {
     const id = botIdOf(botId);
     if (typeof text !== 'string' || !text.trim()) throw deliveryError('bad-request', 'Invalid notice text');
     cancellation(signal);
@@ -682,6 +695,10 @@ export class DeliveryService {
       const result = await adapter.sendText(id, normalized, text, {
         signal,
         ...(format === 'markdown' ? { format } : {}),
+        // 结构化通知（noticeId/title/header/body/severity）只随 markdown 下发，
+        // 支持的渠道（飞书）据此做超限分页卡；形状不对时按无 notice 处理，
+        // 绝不让坏结构打断原本一定成功的纯文本投递。
+        ...(format === 'markdown' && wellFormedNotice(notice) ? { notice } : {}),
       });
       if (result === false || result?.sent === false) throw deliveryError('delivery-failed');
       return { sent: true };

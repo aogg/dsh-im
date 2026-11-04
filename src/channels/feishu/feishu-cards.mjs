@@ -17,6 +17,7 @@
 import { t } from '../shared/i18n.mjs';
 import { SESSION_CHANNEL_LABELS } from '../shared/session-channel-labels.mjs';
 import { workspaceLabels } from '../shared/workspace-labels.mjs';
+import { chunkMarkdownParts } from '../shared/markdown-chunks.mjs';
 import { normalizeFeishuStepCardPanels } from './step-push-mode.mjs';
 
 export const MENU_PAGE_SIZE = 10;
@@ -1755,4 +1756,161 @@ export function answeredQuestionCard({ interactionId, header, question, detail, 
   elements.push({ tag: 'hr' });
   elements.push({ tag: 'div', text: markdown(t('回答已提交，对话将继续。')) });
   return cardWith(t('✅ 已回答{progress}', { progress }), elements);
+}
+
+// ── Paginated event-notice card (事件通知分页卡) ──────────────────────────
+
+/**
+ * 一张事件通知卡携带的 JSON 字节上限。飞书卡片内容约 30KB 上限，这里沿用
+ * 流式过程卡 `STEP_STREAM_CARD_MAX_BYTES` 的安全预算（24KB）：头部、页码行与
+ * JSON 转义膨胀都留有余量。判定基准是「序列化后的 UTF-8 字节」，不是字符数，
+ * 因此恰好不超限的通知绝不会误分页。
+ */
+export const NOTICE_CARD_MAX_BYTES = STEP_STREAM_CARD_MAX_BYTES;
+
+/** 预算扣除时的安全余量：页码行位数变化、模板差异等零散字节都算在这里。 */
+export const NOTICE_CARD_BUDGET_SAFETY_BYTES = 256;
+
+/** 通知卡 header 模板按 severity 取色；未知 severity 回落 blue。 */
+const NOTICE_HEADER_TEMPLATES = Object.freeze({
+  success: 'green',
+  warning: 'orange',
+  info: 'blue',
+});
+
+/** 事件通知卡整卡 JSON（不含正文分块）的字节数。`totalForButtons` 只用于让
+ *  页码行与 ◀/▶ 按钮参与预算估算（pages 传入占位数组时同样生效）。 */
+export function noticeCardOverheadBytes(state) {
+  const placeholder = { ...state, pages: ['', '', ''] };
+  return Math.max(
+    Buffer.byteLength(noticeCard(placeholder, { page: 0 }), 'utf8'),
+    Buffer.byteLength(noticeCard(placeholder, { page: 1 }), 'utf8'),
+  );
+}
+
+/**
+ * 把通知正文按「嵌入卡片 JSON 后的实际 UTF-8 字节」切成若干页：
+ * 1. 先用 chunkMarkdownParts 做结构安全粗切（代码块、表格保持完整或按结构重排）；
+ * 2. 对仍然超预算的粗块按编码字节二分硬切（沿用 splitStepPostMarkdown 的
+ *    段落优先 + 代理对安全策略）；
+ * 3. 最后按精确字节贪心装箱，保证每一页嵌入整卡后都不超过 `bodyBudget`。
+ * 切分是纯函数：同一正文与预算永远得到同一组分页，翻页重渲染因此无需缓存。
+ */
+export function splitNoticeBodyMarkdown(body, bodyBudget) {
+  const source = typeof body === 'string' ? body : '';
+  if (!source) return [''];
+  const budget = Number.isSafeInteger(bodyBudget) && bodyBudget > 0 ? bodyBudget : 0;
+  // 预算异常（整卡其他元素吃光了预算）时返回原文单块，让发送失败响亮地
+  // 暴露出来，而不是悄悄把内容切碎或丢掉。
+  if (budget < 1_024) return [source];
+  const encodedBytes = (value) => Buffer.byteLength(JSON.stringify(value), 'utf8');
+  if (encodedBytes(source) <= budget) return [source];
+
+  // 1) 结构安全粗切：6 字节/UTF-16 单位是 JSON 转义的最坏膨胀（\u00XX），
+  //    正常中文/ASCII 远低于该值，粗块最终在第 2、3 步按精确字节归位。
+  const roughLimit = Math.max(1, Math.floor(budget / 6));
+  const segments = chunkMarkdownParts(source, roughLimit).map((chunk) => chunk.markdown);
+
+  // 2) 精确字节硬切仍然超预算的粗块。
+  const pieces = [];
+  for (const segment of segments) {
+    if (encodedBytes(segment) <= budget) {
+      pieces.push(segment);
+      continue;
+    }
+    let remaining = segment;
+    while (encodedBytes(remaining) > budget) {
+      let low = 0;
+      let high = remaining.length;
+      while (low < high) {
+        const mid = (low + high + 1) >> 1;
+        if (encodedBytes(remaining.slice(0, mid)) <= budget) low = mid;
+        else high = mid - 1;
+      }
+      let cut = low;
+      // 优先落在段落/行边界（60% 位置之后才算有效软切），保持可读性。
+      const preferFrom = Math.floor(cut * 0.6);
+      const paragraphCut = remaining.lastIndexOf('\n\n', cut);
+      if (paragraphCut >= preferFrom) cut = paragraphCut;
+      else {
+        const lineCut = remaining.lastIndexOf('\n', cut);
+        if (lineCut >= preferFrom) cut = lineCut;
+      }
+      if (cut <= 0) cut = low;
+      // 不在代理对中间下刀，避免一个 emoji 被切成两个替换字符。
+      const before = remaining.charCodeAt(cut - 1);
+      const after = remaining.charCodeAt(cut);
+      if (before >= 0xD800 && before <= 0xDBFF && after >= 0xDC00 && after <= 0xDFFF) cut -= 1;
+      if (cut <= 0) throw new RangeError('Feishu notice card body budget is too small');
+      pieces.push(remaining.slice(0, cut));
+      remaining = remaining.slice(cut);
+    }
+    if (remaining) pieces.push(remaining);
+  }
+
+  // 3) 精确字节贪心装箱：相邻小块合并进同一页，减少页数。
+  const pages = [];
+  let current = null;
+  let currentBytes = 0;
+  for (const piece of pieces) {
+    const pieceBytes = encodedBytes(piece);
+    const joinerBytes = current === null ? 0 : encodedBytes('\n');
+    if (current !== null && currentBytes + joinerBytes + pieceBytes > budget) {
+      pages.push(current);
+      current = null;
+    }
+    if (current === null) {
+      current = piece;
+      currentBytes = pieceBytes;
+    } else {
+      current = `${current}\n${piece}`;
+      currentBytes += joinerBytes + pieceBytes;
+    }
+  }
+  if (current !== null || pages.length === 0) pages.push(current ?? '');
+  return pages;
+}
+
+/**
+ * 一页事件通知卡。`state`：{ storeKey, title, header, pages, totalChars, severity }，
+ * `page` 越界时 clamp 到合法页（末页允许不足一页，◀/▶ 才能走完）。
+ * 第一页保留通知头部字段；之后各页只保留正文与页码行（卡片 header 始终
+ * 展示通知标题，翻到哪页都知道在读哪条通知）。动作值
+ * `notice:<storeKey>:<page>` 由飞书 bridge 路由（见 bridge.presentNoticeCard）。
+ */
+export function noticeCard(state, { page = 0 } = {}) {
+  const pages = Array.isArray(state?.pages) && state.pages.length > 0 ? state.pages : [''];
+  const total = pages.length;
+  const index = Math.min(Math.max(Number.isSafeInteger(page) ? page : 0, 0), total - 1);
+  const storeKey = typeof state?.storeKey === 'string' ? state.storeKey : '';
+  const elements = [];
+  if (index === 0 && typeof state?.header === 'string' && state.header) {
+    elements.push({ tag: 'markdown', content: state.header });
+  }
+  const bodyChunk = pages[index];
+  if (bodyChunk) elements.push({ tag: 'markdown', content: bodyChunk });
+  if (total > 1 && storeKey) {
+    elements.push(
+      { tag: 'hr' },
+      { tag: 'markdown', content: t('第 {page}/{pages} 页 · 共 {total} 字', {
+        page: index + 1,
+        pages: total,
+        total: Number(state?.totalChars) || 0,
+      }) },
+      buttonPair(
+        index > 0 ? t('◀ 上一页') : t('第一页'),
+        `notice:${storeKey}:${Math.max(0, index - 1)}`,
+        index + 1 < total ? t('下一页 ▶') : t('最后一页'),
+        `notice:${storeKey}:${Math.min(total - 1, index + 1)}`,
+      ),
+    );
+  }
+  return JSON.stringify({
+    schema: '2.0',
+    header: {
+      title: plainText(typeof state?.title === 'string' && state.title ? state.title : t('任务通知')),
+      template: NOTICE_HEADER_TEMPLATES[state?.severity] ?? 'blue',
+    },
+    body: { elements },
+  });
 }

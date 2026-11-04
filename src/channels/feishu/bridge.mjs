@@ -99,6 +99,8 @@ import { isSharedLocalCommand } from '../shared/command-permission.mjs';
 import {
   MENU_MORE_SENTINELS,
   MENU_PAGE_SIZE,
+  NOTICE_CARD_BUDGET_SAFETY_BYTES,
+  NOTICE_CARD_MAX_BYTES,
   PRESET_FOLLOW_DEFAULT_SENTINEL,
   REASONING_DEFAULT_SENTINEL,
   RUNNING_SESSION_ROWS,
@@ -110,12 +112,15 @@ import {
   menuCard,
   menuHelpText,
   modelCard,
+  noticeCard,
+  noticeCardOverheadBytes,
   presetCard,
   resolveModelWindowOffset,
   answeredQuestionCard,
   questionCard,
   runningSessionsCard,
   sessionListCard,
+  splitNoticeBodyMarkdown,
   splitStepStreamCardBlocks,
   statusCard,
   stepStreamCard,
@@ -233,6 +238,13 @@ const MIRROR_CHECK_MS = 30_000;
 /** Retire orphan snapshots outside Feishu's message update window. */
 const MIRROR_STALE_MS = 14 * 24 * 60 * 60_000;
 const MIRROR_RECOVERY_MAX_FAILURES = 20;
+/**
+ * 事件通知分页卡进程内状态的容量上限与 TTL。条数上限防止超长通知无限堆积，
+ * TTL 到期后的翻页点击会得到「已过期」提示而不是静默失败；进程重启后状态
+ * 整体消失（内存态），旧卡上的按钮同样按「已过期」处理。
+ */
+const MAX_NOTICE_CARDS = 64;
+const NOTICE_CARD_TTL_MS = 24 * 60 * 60_000;
 
 function mirrorErrorText(error) {
   return [error?.response?.data?.msg, error?.msg, error?.message]
@@ -743,6 +755,12 @@ export class FeishuHarnessBridge {
   #menus = new Map();
   /** Interactive-card message id → route context for button callbacks. */
   #cardKeys = new Map();
+  /**
+   * 事件通知分页卡进程内状态：storeKey（noticeId:chatId）→ { title, header,
+   * pages, totalChars, severity, chatId, key, createdAt }。容量与 TTL 见
+   * MAX_NOTICE_CARDS / NOTICE_CARD_TTL_MS；进程重启即消失。
+   */
+  #noticeCards = new Map();
   /** The global event-mux watcher (one per bridge). */
   #eventWatcher = null;
   #deferred;
@@ -2691,7 +2709,49 @@ export class FeishuHarnessBridge {
     const modelOffset = route?.modelOffset ?? null;
     const presetPage = route?.presetPage ?? 0;
     const workspacePage = route?.workspacePage ?? 0;
+    // 事件通知分页卡的动作值 notice:<storeKey>:<page>（解析见 #parseNoticeAction）。
+    const noticeAction = action.startsWith('notice:') ? this.#parseNoticeAction(action) : null;
     if (!route) {
+      // 通知分页卡先于路由兜底：#cardKeys 容量淘汰可能先于通知状态发生，
+      // 此时分页状态仍在，按通知自带的会话类型评估同一套访问策略后照常翻页；
+      // 状态也没了（重启/TTL 过期）时，无统一策略明确回复「已过期」，有策略
+      // 则维持 fail-closed 静默——无法证明这张卡来自本机器人，不能回应它。
+      if (noticeAction) {
+        const noticeState = this.#liveNoticeCard(noticeAction.storeKey);
+        if (noticeState) {
+          const noticeType = noticeState.key.startsWith('p2p:') ? 'direct' : 'group';
+          let noticeAllowed = true;
+          if (this.#accessPolicy) {
+            const noticeAccess = evaluateInboundAccess(this.#accessPolicy, {
+              conversationType: noticeType,
+              senderIds: operatorOpenId,
+              // 翻页是只读导航，与审批/提问按钮同类，不走命令权限。
+              isCommand: false,
+            });
+            noticeAllowed = noticeAccess.allowed;
+            if (!noticeAllowed) this.#logAccessDenied(noticeType, noticeAccess.reason);
+          }
+          if (noticeAllowed) {
+            return this.#flipNoticeCard({
+              storeKey: noticeAction.storeKey,
+              page: noticeAction.page,
+              chatId: noticeState.chatId,
+              reply: (text) => this.#send(noticeState.chatId, text, { replyTo: messageId }),
+            }).catch(() => undefined);
+          }
+          return Promise.resolve();
+        }
+        if (!this.#accessPolicy) {
+          const chatId = nonEmptyString(event?.context?.open_chat_id)
+            ?? nonEmptyString(event?.open_chat_id)
+            ?? nonEmptyString(event?.chat_id);
+          if (chatId) {
+            this.#send(chatId, t('这条通知已过期或不存在，无法翻页。'), { replyTo: messageId })
+              .catch(() => undefined);
+          }
+        }
+        return Promise.resolve();
+      }
       // A route is also the trusted direct/group scope for the unified policy.
       // Without it, fail closed instead of producing an unauthorised side effect.
       if (this.#accessPolicy) return Promise.resolve();
@@ -2711,7 +2771,9 @@ export class FeishuHarnessBridge {
       : route.key.startsWith('group:') ? 'group' : null;
     const isInteractionResponse = resolvedAction.startsWith('approve:')
       || resolvedAction.startsWith('reject:')
-      || resolvedAction.startsWith('answer:');
+      || resolvedAction.startsWith('answer:')
+      // 通知翻页是只读导航：凡能看到通知的人都可以翻页，不走命令权限。
+      || resolvedAction.startsWith('notice:');
     const access = evaluateInboundAccess(this.#accessPolicy, {
       conversationType,
       senderIds: operatorOpenId,
@@ -2954,6 +3016,19 @@ export class FeishuHarnessBridge {
     // card's message so they land inside the same Feishu topic.
     this.#rememberTopicReply(messageId, key);
     const reply = (text) => this.#send(chatId, text, { replyTo: messageId });
+    // 事件通知分页卡翻页：notice:<storeKey>:<page>。storeKey 在通知发出时
+    // 登记进 #noticeCards（bridge 进程内，有界 + TTL）；翻页 = patch 原卡。
+    // 过期/缺失/patch 失败都由 #flipNoticeCard 给出明确提示，不静默。
+    if (action.startsWith('notice:')) {
+      const parsed = this.#parseNoticeAction(action);
+      await this.#flipNoticeCard({
+        storeKey: parsed?.storeKey ?? '',
+        page: parsed?.page ?? 0,
+        chatId,
+        reply,
+      });
+      return;
+    }
     // Approval card buttons: approve:<approvalId> / reject:<approvalId>
     if (action.startsWith('approve:') || action.startsWith('reject:')) {
       const sep = action.indexOf(':');
@@ -3724,6 +3799,102 @@ export class FeishuHarnessBridge {
     }
     const messageId = nonEmptyString(response?.data?.message_id);
     this.#rememberCardRoute(messageId, chatId, options);
+    return messageId;
+  }
+
+  /**
+   * 解析 notice 分页动作值 `notice:<storeKey>:<page>`。storeKey = `<noticeId>:<chatId>`
+   * （noticeId 由宿主生成、不含冒号），返回 null 表示动作值本身不合法。
+   */
+  #parseNoticeAction(action) {
+    const rest = action.slice('notice:'.length);
+    const pageSeparator = rest.lastIndexOf(':');
+    if (pageSeparator <= 0) return null;
+    const storeKey = rest.slice(0, pageSeparator);
+    const pageText = rest.slice(pageSeparator + 1);
+    if (!storeKey || !/^\d+$/u.test(pageText)) return null;
+    return { storeKey, page: Number(pageText) };
+  }
+
+  /** 未超期且合法的通知分页状态；过期条目在此顺带清除。 */
+  #liveNoticeCard(storeKey) {
+    const state = this.#noticeCards.get(storeKey);
+    if (!state) return null;
+    if (Date.now() - state.createdAt > NOTICE_CARD_TTL_MS) {
+      this.#noticeCards.delete(storeKey);
+      return null;
+    }
+    return state;
+  }
+
+  /**
+   * ◀/▶ 原地翻页（im.message.patch 整卡替换）。成功返回 true；状态缺失/过期
+   * 或 patch 失败时回复明确提示，绝不静默。
+   */
+  async #flipNoticeCard({ storeKey, page, chatId, reply }) {
+    const state = this.#liveNoticeCard(storeKey);
+    if (!state) {
+      await reply(t('这条通知已过期或不存在，无法翻页。')).catch(() => undefined);
+      return false;
+    }
+    const target = Math.min(Math.max(page, 0), state.pages.length - 1);
+    const patched = await this.#patchCardMessage(chatId, state.messageId, noticeCard(state, { page: target }));
+    if (!patched) {
+      await reply(t('翻页失败：通知卡片可能已过期，无法原地更新。')).catch(() => undefined);
+      return false;
+    }
+    // patch 成功后把卡片路由挪到最新访问位置，延迟 #cardKeys 的容量淘汰。
+    if (this.#cardKeys.has(state.messageId)) {
+      const route = this.#cardKeys.get(state.messageId);
+      this.#cardKeys.delete(state.messageId);
+      this.#cardKeys.set(state.messageId, route);
+    }
+    return true;
+  }
+
+  /**
+   * 发送一页式超长事件通知卡（host 通知 completed/failed 正文超过单卡字节
+   * 预算时由 FeishuRuntime 调用）。正文按编码字节预算切页，首页保留通知头部
+   * 字段，页码行 + ◀/▶ 按钮与模型列表卡同范式；分页状态保存在本 bridge 进程
+   * 内（有界 + TTL，重启后视为过期）。返回卡片 messageId 供回执使用。
+   * 失败时抛错——调用方按投递失败告警，不做静默降级。
+   */
+  async presentNoticeCard(notice, { chatId, receiveIdType = 'chat_id' } = {}) {
+    if (typeof chatId !== 'string' || !chatId) {
+      throw new Error('Feishu notice card requires a chat id');
+    }
+    const noticeId = typeof notice?.noticeId === 'string' ? notice.noticeId : '';
+    // storeKey 直接拼进动作值，noticeId 不允许出现冒号。
+    if (!noticeId || noticeId.includes(':')) {
+      throw new Error('Feishu notice card requires a colon-free noticeId');
+    }
+    const storeKey = `${noticeId}:${chatId}`;
+    const title = typeof notice.title === 'string' && notice.title ? notice.title : t('任务通知');
+    const header = typeof notice.header === 'string' ? notice.header : '';
+    const body = typeof notice.body === 'string' ? notice.body : '';
+    const severity = typeof notice.severity === 'string' ? notice.severity : null;
+    const key = receiveIdType === 'open_id' ? `p2p:${chatId}` : `group:${chatId}`;
+    const base = {
+      storeKey, title, header, severity, chatId, key,
+      totalChars: [...body].length,
+    };
+    // 正文预算 = 整卡上限 − 页码行/按钮等固定元素的最大开销 − 安全余量。
+    const budget = NOTICE_CARD_MAX_BYTES
+      - noticeCardOverheadBytes(base)
+      - NOTICE_CARD_BUDGET_SAFETY_BYTES;
+    const pages = splitNoticeBodyMarkdown(body, budget);
+    const state = { ...base, pages, createdAt: Date.now() };
+    // 卡片路由由 #sendCard 内部登记进 #cardKeys，回调侧据此走统一访问策略；
+    // messageId 回填进状态，翻页 patch 用它定位原卡。
+    const messageId = await this.#sendCard(chatId, noticeCard(state, { page: 0 }), { key });
+    state.messageId = messageId;
+    this.#noticeCards.delete(storeKey);
+    this.#noticeCards.set(storeKey, state);
+    while (this.#noticeCards.size > MAX_NOTICE_CARDS) {
+      const oldest = this.#noticeCards.keys().next().value;
+      if (oldest === undefined) break;
+      this.#noticeCards.delete(oldest);
+    }
     return messageId;
   }
 

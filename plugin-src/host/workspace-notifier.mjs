@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 
 import {
@@ -8,9 +9,15 @@ import {
 import { normalizeBindingPath } from '../../src/channels/shared/workspace-binding.mjs';
 import { createNotificationGuard } from './notification-guards.mjs';
 
-const MAX_BODY_LENGTH = 3_000;
 const MAX_PROMPT_LENGTH = 120;
-const MAX_SUMMARY_LENGTH = 600;
+/**
+ * 通知正文（最终回复 / 错误详情）不再为「单条消息装得下」而截断：内容是否
+ * 会被截断由渠道发送层按编码字节判定，超限时飞书转分页卡、其余渠道分段
+ * 发送。这里只保留一个防失控的硬上限（异常巨大的回复也受界），触顶时用
+ * 显式标记行声明截断，不做静默丢弃。
+ */
+const MAX_NOTICE_BODY_CHARS = 100_000;
+const NOTICE_BODY_CEILING_MARKER = `……（正文超过 ${MAX_NOTICE_BODY_CHARS} 字上限，其余部分未收录）`;
 /** Session id → first prompt, process-local; a restart simply shows 「—」. */
 const MAX_FIRST_PROMPTS = 500;
 /** A host boot counts only while the process is younger than this. */
@@ -41,18 +48,23 @@ function inputOrigin(scope, event) {
   return peekDshImInputOrigin(scope, source.rpcId) ? 'im' : 'dsh';
 }
 
-function truncate(value) {
-  const text = typeof value === 'string' ? value.trim() : '';
-  if (text.length <= MAX_BODY_LENGTH) return text;
-  return `${text.slice(0, MAX_BODY_LENGTH)}…`;
-}
-
 /** One field of the notification body; missing values render as 「—」. */
 function clip(value, max) {
   const text = typeof value === 'string' ? value.trim() : '';
   if (!text) return '—';
   if (text.length <= max) return text;
   return `${text.slice(0, max)}…`;
+}
+
+/**
+ * 通知正文的防失控上限：超过硬上限时保留前段并追加显式标记行。与旧的
+ * 3000/600 字符截断不同，这只在异常巨大的正文下才会触发，正常长回复
+ * 完整进入分页链路。
+ */
+function ceiling(value) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  if (text.length <= MAX_NOTICE_BODY_CHARS) return text;
+  return `${text.slice(0, MAX_NOTICE_BODY_CHARS)}\n${NOTICE_BODY_CEILING_MARKER}`;
 }
 
 /** User prompt text carried by a user/message append event, pre-clipped. */
@@ -133,9 +145,18 @@ function workspaceLabel(workspace, entries) {
   return `${title}（${workspace}）`;
 }
 
-function completedText({ label, title, sessionId, firstPrompt, prompt, startedAt, body }) {
+/**
+ * 组装一条 turn-end 通知的结构化文案。返回：
+ * - `title`：severity 头部行（✅[完成] / ⚠️[异常] / ℹ️[信息] …），飞书分页卡用作卡片标题；
+ * - `header`：工作区/会话/Session ID/首条提示词/本条提示词/时间/耗时 字段块，
+ *   飞书分页卡第一页保留；
+ * - `body`：完整正文（最终回复或原因+详情），不再预截断；
+ * - `text`：扁平全文，即短通知与无结构化能力渠道收到的形态，行序与历史一致。
+ * 本文件的中文文案沿用既有通知样式（不经 t()）：通知正文与 severity 头部
+ * 是渠道无关的宿主文案，历史上未接入 i18n，本次保持原样。
+ */
+function noticeContextLines({ label, title, sessionId, firstPrompt, prompt, startedAt }) {
   return [
-    COMPLETED_HEADER,
     `工作区：${label}`,
     `会话：${title ?? '—'}`,
     `Session ID：${sessionId ?? '—'}`,
@@ -143,27 +164,32 @@ function completedText({ label, title, sessionId, firstPrompt, prompt, startedAt
     `本条提示词：${prompt ?? '—'}`,
     `时间：${formatLocalTime(Date.now())}`,
     `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
-    '',
-    `最终回复：${body ?? '—'}`,
-  ].join('\n');
+  ];
 }
 
-function failureText({ label, title, sessionId, firstPrompt, prompt, startedAt, reason, severity = 'warning' }) {
+function completedNotice({ label, title, sessionId, firstPrompt, prompt, startedAt, body }) {
+  const header = noticeContextLines({ label, title, sessionId, firstPrompt, prompt, startedAt });
+  const fullBody = `最终回复：${body ?? '—'}`;
+  return {
+    title: COMPLETED_HEADER,
+    header: header.join('\n'),
+    body: fullBody,
+    text: [COMPLETED_HEADER, ...header, '', fullBody].join('\n'),
+  };
+}
+
+function failureNotice({ label, title, sessionId, firstPrompt, prompt, startedAt, reason, severity = 'warning' }) {
   const kind = failureLabel(reason);
-  const detail = clip(reason?.error?.message, MAX_SUMMARY_LENGTH);
-  return [
-    FAILURE_HEADERS[severity] ?? FAILURE_HEADERS.warning,
-    `工作区：${label}`,
-    `会话：${title ?? '—'}`,
-    `Session ID：${sessionId ?? '—'}`,
-    `首条提示词：${firstPrompt ?? '—'}`,
-    `本条提示词：${prompt ?? '—'}`,
-    `时间：${formatLocalTime(Date.now())}`,
-    `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
-    '',
-    `原因：${kind}`,
-    ...(detail === '—' ? [] : [detail]),
-  ].join('\n');
+  const detail = ceiling(reason?.error?.message);
+  const header = noticeContextLines({ label, title, sessionId, firstPrompt, prompt, startedAt });
+  const headerTitle = FAILURE_HEADERS[severity] ?? FAILURE_HEADERS.warning;
+  const bodyLines = [`原因：${kind}`, ...(detail ? [detail] : [])];
+  return {
+    title: headerTitle,
+    header: header.join('\n'),
+    body: bodyLines.join('\n'),
+    text: [headerTitle, ...header, '', ...bodyLines].join('\n'),
+  };
 }
 
 /** The startup notice body; same text style as the workspace notices. */
@@ -311,7 +337,7 @@ export function createWorkspaceNotifier({
     )));
   };
 
-  const notify = async (session, state, event, text, { severity = 'success', error = null } = {}) => {
+  const notify = async (session, state, event, text, { severity = 'success', error = null, notice = null } = {}) => {
     const workspace = state.workspace;
     if (!workspace) return;
     const key = `${state.sessionId}:${state.turn}:${event}`;
@@ -341,7 +367,12 @@ export function createWorkspaceNotifier({
       return;
     }
     const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
-      match.botId, match.target, text, { format: 'markdown' },
+      match.botId, match.target, text, {
+        format: 'markdown',
+        // 结构化 notice 只在 markdown 短路失败（渠道侧判超限）时被用到；
+        // delivery-service 会对形状做 fail-closed 校验。
+        ...(notice ? { notice } : {}),
+      },
     )));
     const failed = results.filter((result) => result.status === 'rejected');
     if (failed.length > 0) {
@@ -411,17 +442,38 @@ export function createWorkspaceNotifier({
     };
     const outcome = turnOutcome(reason);
     if (!outcome) return;
+    // 通知实例 id：同一事件的多个投递目标共用一个 noticeId，飞书 bridge 侧
+    // 再按 chatId 派生各自的状态键（见 presentNoticeCard）。
+    const noticeId = randomUUID();
     if (outcome.family === 'completed') {
-      await notify(state.session, state, 'completed', completedText({
+      const notice = completedNotice({
         ...context,
-        body: clip(state.assistant.text, MAX_SUMMARY_LENGTH),
-      }), { severity: outcome.severity });
+        body: ceiling(state.assistant.text) || null,
+      });
+      await notify(state.session, state, 'completed', notice.text, {
+        severity: outcome.severity,
+        notice: {
+          noticeId,
+          title: notice.title,
+          header: notice.header,
+          body: notice.body,
+          severity: outcome.severity,
+        },
+      });
       return;
     }
-    await notify(state.session, state, 'failed', failureText({
+    const notice = failureNotice({
       ...context, reason, severity: outcome.severity,
-    }), {
+    });
+    await notify(state.session, state, 'failed', notice.text, {
       severity: outcome.severity,
+      notice: {
+        noticeId,
+        title: notice.title,
+        header: notice.header,
+        body: notice.body,
+        severity: outcome.severity,
+      },
       // Warning and info notices merge on kind + message head; the guard
       // decides whether this exact failure was already reported recently.
       error: {

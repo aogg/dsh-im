@@ -2,7 +2,11 @@ import { createConnectionDiagnostics, atConnectionStage } from '../shared/connec
 import { readExternalHistory } from './history-reader.mjs';
 import { randomUUID } from 'node:crypto';
 import { FeishuHarnessBridge } from './bridge.mjs';
-import { cardActionProbeCard } from './feishu-cards.mjs';
+import {
+  NOTICE_CARD_MAX_BYTES,
+  cardActionProbeCard,
+  splitNoticeBodyMarkdown,
+} from './feishu-cards.mjs';
 import { VerifiedFeishuChannel, waitForFeishuOperation } from './feishu-channel.mjs';
 import { normalizeFeishuGroupResponseMode } from './group-response-mode.mjs';
 import { normalizeFeishuStepPushMode, normalizeFeishuStepCardPanels } from './step-push-mode.mjs';
@@ -755,26 +759,36 @@ export class FeishuRuntime {
     if (typeof receipt !== 'boolean' || (receipt && target.kind !== 'group'))
       throw Object.assign(new Error('capability-unavailable'), { code: 'capability-unavailable' });
     signal?.throwIfAborted();
-    // Use the same native Markdown element as chat, without opening a stream
-    // or retrying as plain text after a possibly accepted delivery.
-    const content = format === 'markdown'
-      ? { schema: '2.0', body: { elements: [{ tag: 'markdown', content: text }] } }
-      : { text };
     const activeSignal = signal
       ? AbortSignal.any([signal, this.#abortController.signal])
       : this.#abortController.signal;
-    const response = await waitForFeishuOperation(() => this.#client.im.v1.message.create({
+    if (format === 'markdown') {
+      return this.#sendProactiveMarkdown({ receiveIdType, receiveId, text, notice, receipt, activeSignal });
+    }
+    const response = await this.#createProactiveMessage(
+      receiveIdType, receiveId, 'text', JSON.stringify({ text }), activeSignal,
+    );
+    return this.#proactiveSendResult(response, receiveId, receipt);
+  }
+
+  /** 一条主动消息的 im.message.create 调用（卡片/文本共用）。 */
+  #createProactiveMessage(receiveIdType, receiveId, msgType, content, activeSignal) {
+    return waitForFeishuOperation(() => this.#client.im.v1.message.create({
       params: { receive_id_type: receiveIdType },
       data: {
         receive_id: receiveId,
-        msg_type: format === 'markdown' ? 'interactive' : 'text',
-        content: JSON.stringify(content),
+        msg_type: msgType,
+        content,
       },
     }), {
       signal: activeSignal,
       timeoutMs: this.#requestTimeoutMs,
       stage: `proactive text send (${this.#requestTimeoutMs}ms)`,
     });
+  }
+
+  /** 主动消息的统一结果：错误码映射 + 可选回执校验。 */
+  #proactiveSendResult(response, receiveId, receipt) {
     if (response?.code && response.code !== 0) {
       const error = new Error(`Feishu proactive delivery failed: ${response.msg || response.code}`);
       error.code = 'target-rejected';
@@ -786,6 +800,62 @@ export class FeishuRuntime {
     if (typeof messageId !== 'string' || !messageId || messageId.length > 512 || conversationId !== receiveId)
       throw Object.assign(new Error('send-result-unknown'), { code: 'send-result-unknown' });
     return { sent: true, receipt: { version: 1, messageId, conversationId } };
+  }
+
+  /**
+   * markdown 主动消息（事件通知走这里）。截断判定基准是这张单元素卡
+   * 序列化后的实际 UTF-8 字节数（NOTICE_CARD_MAX_BYTES，与流式过程卡同一
+   * 安全预算）：恰好不超限的通知发出的字节与今天完全一致，绝不误分页；
+   * 超限时交给分页链路，内容一字不丢。
+   */
+  async #sendProactiveMarkdown({ receiveIdType, receiveId, text, notice, receipt, activeSignal }) {
+    const singleCard = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: text }] },
+    });
+    if (Buffer.byteLength(singleCard, 'utf8') <= NOTICE_CARD_MAX_BYTES) {
+      const response = await this.#createProactiveMessage(receiveIdType, receiveId, 'interactive', singleCard, activeSignal);
+      return this.#proactiveSendResult(response, receiveId, receipt);
+    }
+    return this.#sendPaginatedNotice({ receiveIdType, receiveId, text, notice, receipt, activeSignal });
+  }
+
+  /**
+   * 超限通知的两条出路：
+   * 1. 宿主带了结构化 notice 且 bridge 进程在（同进程宿主插件）：发一页式
+   *    交互翻页卡，◀/▶ 由 bridge 保存的分页状态原地 patch（presentNoticeCard）。
+   * 2. 无 bridge（external-consumer）或无结构化 notice：按字节预算顺序分段
+   *    发送，每段显式标注页码（第 x/y 页 · 共 n 字），内容一字不丢，只是
+   *    没有翻页按钮。回执以最后一段为准。
+   */
+  async #sendPaginatedNotice({ receiveIdType, receiveId, text, notice, receipt, activeSignal }) {
+    if (notice && typeof notice.noticeId === 'string' && notice.noticeId && this.#bridge) {
+      const messageId = await this.#bridge.presentNoticeCard(notice, {
+        chatId: receiveId, receiveIdType,
+      });
+      if (!receipt) return { sent: true };
+      if (typeof messageId !== 'string' || !messageId || messageId.length > 512) {
+        throw Object.assign(new Error('send-result-unknown'), { code: 'send-result-unknown' });
+      }
+      return { sent: true, receipt: { version: 1, messageId, conversationId: receiveId } };
+    }
+    const totalChars = [...text].length;
+    // 页码行 + 卡片 JSON 包装的开销统一按 1KB 预留。
+    const pages = splitNoticeBodyMarkdown(text, NOTICE_CARD_MAX_BYTES - 1_024);
+    let lastResponse = null;
+    for (const [index, page] of pages.entries()) {
+      activeSignal?.throwIfAborted();
+      const label = pages.length > 1
+        ? `${t('第 {page}/{pages} 页 · 共 {total} 字', {
+          page: index + 1, pages: pages.length, total: totalChars,
+        })}\n\n`
+        : '';
+      lastResponse = await this.#createProactiveMessage(receiveIdType, receiveId, 'interactive', JSON.stringify({
+        schema: '2.0',
+        body: { elements: [{ tag: 'markdown', content: `${label}${page}` }] },
+      }), activeSignal);
+    }
+    return this.#proactiveSendResult(lastResponse, receiveId, receipt);
   }
 
   async historyChecked(identity, route, query, { signal } = {}) {

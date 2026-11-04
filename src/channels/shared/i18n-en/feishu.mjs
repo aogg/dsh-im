@@ -447,4 +447,10 @@ export default {
   // feishu/bridge.mjs — thinking status heartbeat
   '⏳ 正在思考中…（已运行 {elapsed}）': '⏳ Thinking… (elapsed {elapsed})',
   '⏳ 正在思考中…': '⏳ Thinking…',
+  // feishu/feishu-cards.mjs + feishu-runtime.mjs — paginated event-notice card
+  '第 {page}/{pages} 页 · 共 {total} 字': 'Page {page}/{pages} · {total} chars',
+  '任务通知': 'Task notice',
+  // feishu/bridge.mjs — notice page flip on an expired / missing notice card
+  '这条通知已过期或不存在，无法翻页。': 'This notice has expired or no longer exists; its pages can no longer be turned.',
+  '翻页失败：通知卡片可能已过期，无法原地更新。': 'Page turn failed: the notice card may have expired and cannot be updated in place.',
 };
