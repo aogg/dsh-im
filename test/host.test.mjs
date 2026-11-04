@@ -223,6 +223,11 @@ test('#65 activates a real Cordis consumer without crossing the Connection RPC',
     createDeliveryService: () => deliveryService,
     installUpdateRpc: () => async () => {},
     installDeliveryRpc: () => async () => {},
+    // 本用例跑真实 cordis Context（有 ctx.on），且不覆写 dshHome：真实
+    // installHostLifecycle 会往真实 DSH_HOME 写/删心跳与退出标记。心跳修复
+    // 后它真的会落盘，测试残留会让下次真实重启误发 ❌[致命]——通知不是本
+    // 用例主题，这里桩掉。
+    installHostLifecycle: () => ({}),
   });
 
   const host = ctx.plugin(createImHostPlugin(internals));
@@ -300,6 +305,9 @@ test('Host installs channel prefixes through the real Cordis sessions dependency
     // locally cannot leak into this assertion.
     installHostLanguage: () => ({ ready: Promise.resolve() }),
     installHostLanguageRpc: () => {},
+    // 真实 cordis Context 会激活通知块；不覆写 dshHome 时真实 installHostLifecycle
+    // 会写/删真实 DSH_HOME 的心跳文件，这里桩掉（本用例与通知无关）。
+    installHostLifecycle: () => ({}),
   });
   const host = ctx.plugin(createImHostPlugin(internals));
   t.after(() => host.dispose());
@@ -328,7 +336,12 @@ test('Session title injection returns a valid Cordis startup effect', async () =
     },
   };
   const internals = Object.fromEntries(CHANNELS.map(([, applyName]) => [applyName, async () => {}]));
-  Object.assign(internals, { installSessionSyncCoordinator: () => {} });
+  Object.assign(internals, {
+    installSessionSyncCoordinator: () => {},
+    // ctx 带 on/effect 会激活通知块；不覆写 dshHome 时真实 installHostLifecycle
+    // 会写真实 DSH_HOME 的心跳文件，这里桩掉（本用例只验证 title 注入效果）。
+    installHostLifecycle: () => ({}),
+  });
   await createImHostPlugin(internals).apply(ctx);
   assert.equal(installed, true);
   for (const dispose of effects.reverse()) dispose?.();

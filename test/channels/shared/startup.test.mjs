@@ -212,6 +212,11 @@ test('the composed host serves other real channels while Feishu is loading and a
     'installUpdateRpc', 'installInboundTtlRpc', 'installDeliveryRpc', 'installDeliveryHttp',
     'installBotSessionsRpc', 'installSessionSyncCoordinator', 'installHostLanguage',
     'installHostLanguageRpc',
+    // 真实 cordis Context 会激活通知块；本用例不覆写 dshHome，真实
+    // installHostLifecycle 启动的心跳会写真实 DSH_HOME、启动对账还会把真实
+    // 心跳当「上次崩溃证据」删掉——心跳修复后确实会发生。通知不是本用例
+    // 主题，桩掉。
+    'installHostLifecycle',
   ].map(name => [name, () => {}]));
   const fiber = f.start(createImHostPlugin(internals).apply, config);
   try {

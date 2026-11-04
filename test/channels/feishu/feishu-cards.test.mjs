@@ -17,6 +17,8 @@ import {
   menuCard,
   menuHelpText,
   modelCard,
+  notificationCard,
+  noticeCard,
   presetCard,
   questionCard,
   resolveModelWindowOffset,
@@ -1035,4 +1037,74 @@ test('workspace list cards skip pagination while all workspaces fit one page', (
   const workspaceButtons = buttons(card).filter((element) => element.behaviors[0].value.action.startsWith('workspace:'));
   assert.deepEqual(workspaceButtons.map((element) => element.text.content),
     paths.map((path, index) => `${index + 1}. ws-${index + 1}${index === 2 ? '（当前）' : ''}`));
+});
+
+test('notification cards lay buttons out two per row and degrade to a body-only card', () => {
+  const buttons = [
+    { label: '继续', style: 'primary', kind: 'command', data: 'nx1|n1|continue' },
+    { label: '状态', style: 'secondary', kind: 'command', data: 'nx1|n1|status' },
+    { label: '查看日志', style: 'secondary', kind: 'url', url: 'https://ci.example.com/j/42' },
+    { label: '重跑构建', style: 'danger', kind: 'callback', data: 'nx1|n1|rerun' },
+  ];
+  const card = JSON.parse(notificationCard({ text: '✅ 任务完成', buttons }));
+  assert.equal(card.schema, '2.0');
+  assert.deepEqual(card.body.elements[0], { tag: 'markdown', content: '✅ 任务完成' });
+  const rows = card.body.elements.filter((element) => element.tag === 'column_set');
+  assert.equal(rows.length, 2, 'four buttons become two rows');
+  assert.deepEqual(rows.map((row) => row.columns.length), [2, 2]);
+  const rendered = rows.flatMap((row) => row.columns.map((column) => column.elements[0]));
+  assert.deepEqual(rendered.map((button) => button.text.content), ['继续', '状态', '查看日志', '重跑构建']);
+  assert.deepEqual(rendered.map((button) => button.type), ['primary', 'default', 'default', 'danger']);
+  assert.deepEqual(rendered[0].behaviors, [{ type: 'callback', value: { action: 'nx1|n1|continue' } }]);
+  assert.deepEqual(rendered[2].behaviors, [{
+    type: 'open_url', default_url: 'https://ci.example.com/j/42',
+  }]);
+  // Empty buttons is exactly the body-only card a retired keyboard reuses.
+  const retired = JSON.parse(notificationCard({ text: '✅ 任务完成', buttons: [] }));
+  assert.deepEqual(retired.body.elements, [{ tag: 'markdown', content: '✅ 任务完成' }]);
+  assert.deepEqual(JSON.parse(notificationCard({ text: '✅ 任务完成' })).body.elements.length, 1);
+});
+
+test('a severity notice card can carry notification buttons while keeping its style', () => {
+  const notice = {
+    title: '⚠️[异常] 任务异常结束',
+    severity: 'warning',
+    header: '工作区：dsh-im',
+    body: '原因：error',
+    banner: '**⚠️[异常] 任务异常结束**\n原因：error',
+  };
+  const plain = JSON.parse(noticeCard(notice));
+  assert.equal(plain.header.template, 'red');
+  assert.equal(plain.body.elements[0].tag, 'column_set');
+  assert.equal(plain.body.elements[0].background_style, 'red', 'the exception banner stays first');
+
+  const withButtons = JSON.parse(noticeCard(notice, { buttons: [
+    { label: '重试任务', style: 'primary', kind: 'command', data: 'nx1|n1|retry' },
+    { label: '状态', style: 'secondary', kind: 'command', data: 'nx1|n1|status' },
+  ] }));
+  assert.equal(withButtons.header.template, 'red', 'severity styling is not lost');
+  assert.deepEqual(withButtons.body.elements[0], plain.body.elements[0], 'the red banner is unchanged');
+  // Everything before the button area is exactly the plain style card.
+  assert.deepEqual(
+    withButtons.body.elements.slice(0, plain.body.elements.length + 1),
+    [...plain.body.elements, { tag: 'hr' }],
+  );
+  const buttonRows = withButtons.body.elements
+    .filter((element) => element.tag === 'column_set' && element.background_style === undefined);
+  assert.equal(buttonRows.length, 1);
+  assert.deepEqual(
+    buttonRows[0].columns.map((column) => column.elements[0].text.content),
+    ['重试任务', '状态'],
+  );
+
+  // A non-exception notice keeps its template colour and gains the same button area.
+  const success = JSON.parse(noticeCard({
+    title: '✅[完成] 任务完成', severity: 'success', header: '工作区：dsh-im', body: '最终回复：做完了',
+  }, { buttons: [{ label: '继续', style: 'primary', kind: 'command', data: 'nx1|n2|continue' }] }));
+  assert.equal(success.header.template, 'green');
+  assert.equal(success.body.elements.some((element) => element.background_style), false);
+  assert.equal(success.body.elements.at(-1).tag, 'column_set');
+
+  // No buttons: the output is byte-identical to the pre-actions style card.
+  assert.equal(noticeCard(notice, { buttons: [] }), noticeCard(notice));
 });

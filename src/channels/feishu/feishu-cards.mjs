@@ -1758,7 +1758,7 @@ export function answeredQuestionCard({ interactionId, header, question, detail, 
   return cardWith(t('✅ 已回答{progress}', { progress }), elements);
 }
 
-// ── Paginated event-notice card (事件通知分页卡) ──────────────────────────
+// ── Event-notice card：severity 视觉区分 × 字节分页 × 通知操作按钮 ────────
 
 /**
  * 一张事件通知卡携带的 JSON 字节上限。飞书卡片内容约 30KB 上限，这里沿用
@@ -1771,12 +1771,24 @@ export const NOTICE_CARD_MAX_BYTES = STEP_STREAM_CARD_MAX_BYTES;
 /** 预算扣除时的安全余量：页码行位数变化、模板差异等零散字节都算在这里。 */
 export const NOTICE_CARD_BUDGET_SAFETY_BYTES = 256;
 
-/** 通知卡 header 模板按 severity 取色；未知 severity 回落 blue。 */
+/**
+ * severity → 卡片 header 的模板色。取值来自官方「卡片 JSON 2.0 结构」文档：
+ * blue|wathet|turquoise|green|yellow|orange|red|carmine|violet|purple|indigo|grey|default。
+ * 完成绿、异常红、致命 carmine（更重的红）、信息蓝、停止灰；未知 severity 回落 blue。
+ */
 const NOTICE_HEADER_TEMPLATES = Object.freeze({
-  success: 'green',
-  warning: 'orange',
-  info: 'blue',
+  success: 'green', // 任务完成
+  warning: 'red', // 任务异常结束
+  fatal: 'carmine', // 宿主异常退出
+  info: 'blue', // 信息 / 非用户中断
+  stop: 'grey', // 宿主停止
 });
+
+/** 异常组 severity：warning=任务异常、fatal=宿主异常退出；其余都算非异常组。 */
+const NOTICE_EXCEPTION_SEVERITIES = new Set(['warning', 'fatal']);
+
+/** 结构化通知允许的 severity；与上面的模板色映射保持一致。 */
+const NOTICE_VALID_SEVERITIES = new Set(['success', 'warning', 'info', 'stop', 'fatal']);
 
 /** 事件通知卡整卡 JSON（不含正文分块）的字节数。`totalForButtons` 只用于让
  *  页码行与 ◀/▶ 按钮参与预算估算（pages 传入占位数组时同样生效）。 */
@@ -1872,20 +1884,35 @@ export function splitNoticeBodyMarkdown(body, bodyBudget) {
 }
 
 /**
- * 一页事件通知卡。`state`：{ storeKey, title, header, pages, totalChars, severity }，
- * `page` 越界时 clamp 到合法页（末页允许不足一页，◀/▶ 才能走完）。
- * 第一页保留通知头部字段；之后各页只保留正文与页码行（卡片 header 始终
- * 展示通知标题，翻到哪页都知道在读哪条通知）。动作值
- * `notice:<storeKey>:<page>` 由飞书 bridge 路由（见 bridge.presentNoticeCard）。
+ * 一条事件通知的卡片 JSON（schema 2.0），纯函数。合线后统一承载三个能力：
+ * 1. severity 视觉区分：warning/fatal 渲染整宽红色横幅，header 按模板取色；
+ * 2. 字节分页：`notice.pages`（数组）存在时按页渲染，页码行 + ◀/▶ 翻页，
+ *    动作值 `notice:<storeKey>:<page>` 由飞书 bridge 路由（presentNoticeCard）；
+ *    `page` 越界时 clamp 到合法页（末页允许不足一页，◀/▶ 才能走完）；
+ * 3. 通知操作按钮：可选 `{ buttons }` 让卡片携带动作按钮（按钮区与正文之间补
+ *    hr）；不传按钮时与纯样式卡完全一致。
+ * 只传 `{ title, severity, header, body, banner }`（无 pages）时等价单页卡，
+ * 与 5.8.6/5.8.8 线的调用方保持兼容；传 pages 时即 main 线的字节分页卡。
  */
-export function noticeCard(state, { page = 0 } = {}) {
-  const pages = Array.isArray(state?.pages) && state.pages.length > 0 ? state.pages : [''];
+export function noticeCard(notice, { page = 0, buttons = [] } = {}) {
+  const pages = Array.isArray(notice?.pages) && notice.pages.length > 0
+    ? notice.pages
+    : [typeof notice?.body === 'string' ? notice.body : ''];
   const total = pages.length;
   const index = Math.min(Math.max(Number.isSafeInteger(page) ? page : 0, 0), total - 1);
-  const storeKey = typeof state?.storeKey === 'string' ? state.storeKey : '';
+  const storeKey = typeof notice?.storeKey === 'string' ? notice.storeKey : '';
+  // 防御性兜底：宿主侧已做形状校验，这里只保证不会把 undefined 渲染进卡片
+  const title = typeof notice?.title === 'string' && notice.title.trim()
+    ? notice.title.trim()
+    : t('任务通知');
+  const header = typeof notice?.header === 'string' ? notice.header : '';
+  const banner = typeof notice?.banner === 'string' ? notice.banner : '';
   const elements = [];
-  if (index === 0 && typeof state?.header === 'string' && state.header) {
-    elements.push({ tag: 'markdown', content: state.header });
+  if (index === 0) {
+    // 异常组：整宽红色横幅紧贴 header 下方，先红后字段，视觉上一片红
+    if (isExceptionSeverity(notice?.severity) && banner) elements.push(exceptionBanner(banner));
+    if (header || banner) elements.push({ tag: 'hr' });
+    if (header) elements.push({ tag: 'markdown', content: header });
   }
   const bodyChunk = pages[index];
   if (bodyChunk) elements.push({ tag: 'markdown', content: bodyChunk });
@@ -1895,7 +1922,7 @@ export function noticeCard(state, { page = 0 } = {}) {
       { tag: 'markdown', content: t('第 {page}/{pages} 页 · 共 {total} 字', {
         page: index + 1,
         pages: total,
-        total: Number(state?.totalChars) || 0,
+        total: Number(notice?.totalChars) || 0,
       }) },
       buttonPair(
         index > 0 ? t('◀ 上一页') : t('第一页'),
@@ -1905,12 +1932,137 @@ export function noticeCard(state, { page = 0 } = {}) {
       ),
     );
   }
+  // 通知操作按钮：与正文之间补一条 hr 分隔；无按钮时与纯样式卡逐字节一致。
+  const actionable = (Array.isArray(buttons) ? buttons : [])
+    .filter((button) => button && typeof button.label === 'string' && button.label);
+  if (actionable.length > 0) {
+    if (elements.length > 0) elements.push({ tag: 'hr' });
+    for (let row = 0; row < actionable.length; row += 2) {
+      elements.push(notificationButtonRow(actionable.slice(row, row + 2)));
+    }
+  }
   return JSON.stringify({
     schema: '2.0',
     header: {
-      title: plainText(typeof state?.title === 'string' && state.title ? state.title : t('任务通知')),
-      template: NOTICE_HEADER_TEMPLATES[state?.severity] ?? 'blue',
+      title: plainText(title),
+      template: noticeHeaderTemplate(notice?.severity),
     },
     body: { elements },
   });
+}
+
+/**
+ * 判断一条结构化通知是否可用于渲染样式卡：必须是对象，title 为非空字符串、
+ * severity 命中枚举、header/body 为字符串、banner 缺省或字符串。任何一项
+ * 不满足都当「没有 notice」处理，调用方继续走历史裸 markdown 卡。
+ * 渠道层（发送样式卡）与卡片层（发送带按钮的样式卡）共用同一判据。
+ */
+export function validNotice(notice) {
+  if (!notice || typeof notice !== 'object' || Array.isArray(notice)) return false;
+  if (typeof notice.title !== 'string' || !notice.title.trim()) return false;
+  if (!NOTICE_VALID_SEVERITIES.has(notice.severity)) return false;
+  if (typeof notice.header !== 'string' || typeof notice.body !== 'string') return false;
+  return notice.banner === undefined || notice.banner === null || typeof notice.banner === 'string';
+}
+
+/** severity 对应的 header 模板色；未知/缺失回落 blue。 */
+export function noticeHeaderTemplate(severity) {
+  return NOTICE_HEADER_TEMPLATES[severity] ?? 'blue';
+}
+
+/** 该 severity 是否属于异常组（决定是否渲染整宽红色横幅）。 */
+export function isExceptionSeverity(severity) {
+  return NOTICE_EXCEPTION_SEVERITIES.has(severity);
+}
+
+/**
+ * 异常组横幅：整宽单列 column_set + `background_style: red`（官方 JSON 2.0
+ * 分栏属性，颜色枚举含 red），列内只放一条 markdown，内容就是宿主侧拼好的
+ * banner（粗体标题 + 原因 + 错误详情首行）。这是异常通知「大片红」的主体。
+ */
+function exceptionBanner(banner) {
+  return {
+    tag: 'column_set',
+    flex_mode: 'none',
+    // 官方颜色枚举值：红底，随客户端浅/深色主题自适应
+    background_style: 'red',
+    horizontal_spacing: 'default',
+    columns: [{
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      elements: [{ tag: 'markdown', content: banner }],
+    }],
+  };
+}
+
+// ── Notification action cards ─────────────────────────────────────────────
+
+/**
+ * 主动通知卡的最大正文字符数。超过它就不发带按钮的卡，交回既有 markdown
+ * 主动投递路径（按钮丢失、正文照发），与本仓库流式卡 28 000 字符的上限
+ * 保持同一量级并留出余量。飞书对卡片 JSON 的体积上限属平台侧参数〔待确认〕，
+ * 这里取的是保守值：短通知不受影响，超长正文宁可丢掉按钮也不能抛错。
+ */
+export const FEISHU_NOTIFICATION_CARD_MAX_CHARS = 20_000;
+
+/**
+ * 通知卡按钮的样式映射：通知动作描述符只表达语义
+ * （primary / secondary / danger），飞书按钮类型在这里翻译。
+ */
+const NOTIFICATION_BUTTON_TYPES = Object.freeze({
+  primary: 'primary',
+  secondary: 'default',
+  danger: 'danger',
+});
+
+/**
+ * 一个通知动作按钮。`data` 是已经编码好的 `nx1|<nonce>|<actionId>`
+ * 回调值（编码与校验在渠道层完成，本构件不接触 nonce）；`kind: 'url'`
+ * 的按钮用 open_url 行为直接打开外部链接。
+ */
+function notificationButton(button) {
+  const behavior = button.kind === 'url'
+    ? { type: 'open_url', default_url: String(button.url) }
+    : { type: 'callback', value: { action: String(button.data) } };
+  return {
+    tag: 'button',
+    text: plainText(String(button.label)),
+    type: NOTIFICATION_BUTTON_TYPES[button.style] ?? 'default',
+    width: 'fill',
+    behaviors: [behavior],
+  };
+}
+
+/**
+ * One row of notification buttons inside a `column_set`. Two per row keeps the
+ * labels readable on a phone while the shared budget still allows four.
+ */
+function notificationButtonRow(buttons) {
+  return {
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: buttons.map((button) => ({
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      elements: [notificationButton(button)],
+    })),
+  };
+}
+
+/**
+ * 通知动作卡：正文 markdown 元素 + 按钮区（column_set 包 button）。返回
+ * `im.message.create` 在 `msg_type: 'interactive'` 下需要的 JSON 字符串，
+ * 与既有主动 markdown 卡同一 schema 2.0 / 无 header 形态，只多了按钮区。
+ * `buttons` 为空时就是一张纯正文卡——通知卡退役键盘时复用它。
+ */
+export function notificationCard({ text, buttons = [] } = {}) {
+  const elements = [{ tag: 'markdown', content: String(text ?? '') }];
+  const actionable = (Array.isArray(buttons) ? buttons : [])
+    .filter((button) => button && typeof button.label === 'string' && button.label);
+  for (let index = 0; index < actionable.length; index += 2) {
+    elements.push(notificationButtonRow(actionable.slice(index, index + 2)));
+  }
+  return JSON.stringify({ schema: '2.0', body: { elements } });
 }

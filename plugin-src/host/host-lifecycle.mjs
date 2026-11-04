@@ -1,12 +1,13 @@
+/*! dsh-im host lifecycle: heartbeat + exit-notice effects use cordis setup-returns-teardown semantics (fixed in 5.8.4) */
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 
 import {
-  crashNoticeText,
+  crashNotice,
   sendHostEventNotice,
-  shutdownNoticeText,
+  shutdownNotice,
 } from './workspace-notifier.mjs';
 
 export const HEARTBEAT_INTERVAL_MS = 30_000;
@@ -32,9 +33,12 @@ export function hostLifecyclePaths(config = {}) {
 /**
  * Periodically prove this boot is alive: one JSON document with the boot id,
  * rewritten every `intervalMs`. The timer is unref'd — the heartbeat never
- * keeps the event loop alive — and `dispose()` stops it. The first write is
- * delayed by one interval so the crash reconciliation always reads the
- * PREVIOUS boot's beat before this boot overwrites it.
+ * keeps the event loop alive — and `dispose()` stops it. The FIRST write is
+ * immediate (`tick()` before the interval starts), so a fresh boot leaves its
+ * first beat on disk within seconds; callers that must preserve a previous
+ * boot's beat (crash reconciliation) are ordered before this function, which
+ * `installHostLifecycle` guarantees by awaiting `reconcileHostCrashNotice`
+ * before starting the heartbeat.
  */
 export function startHostHeartbeat({
   file,
@@ -73,6 +77,9 @@ export function startHostHeartbeat({
       logger.warn?.(`[dsh-im] host heartbeat write failed [${error?.code ?? error?.name}]`);
     });
   };
+  // The first beat lands immediately (seconds, verifiable), then the unref'd
+  // interval keeps rewriting it.
+  tick();
   const timer = setTimer(tick, intervalMs);
   timer?.unref?.();
   return Object.freeze({
@@ -157,6 +164,7 @@ export async function reconcileHostCrashNotice(deliveryService, {
   cleanExitFile,
   bootId,
   guard = null,
+  actionProviders = null,
   readFileImpl = readFile,
   unlinkImpl = unlink,
   now = Date.now,
@@ -176,7 +184,14 @@ export async function reconcileHostCrashNotice(deliveryService, {
       logger.warn?.(`[dsh-im] stale heartbeat removal failed [${error?.code ?? error?.name}]`);
     }
   }
-  await sendHostEventNotice(deliveryService, 'crash', crashNoticeText(now()), { logger, guard });
+  // 崩溃通知：纯文本按历史文案发送，同时带上结构化 notice（fatal，飞书渲染
+  // ❌[致命] 红色卡片；其它渠道只读 text，内容逐字不变），并把动作提供者注册表
+  // 交给收集器（宿主事件跳过 provider resolve，仅用于按钮校验）。
+  const crash = crashNotice(now());
+  await sendHostEventNotice(deliveryService, 'crash', crash.text, {
+    logger, guard, notice: crash.notice, actionProviders,
+
+  });
   return true;
 }
 
@@ -227,7 +242,11 @@ export function installHostExitNotice(ctx, deliveryService, {
         logger.warn?.(`[dsh-im] clean-exit marker write failed [${error?.code ?? error?.name}]`);
       }
       try {
-        await sendHostEventNotice(deliveryService, 'shutdown', shutdownNoticeText(), { logger, guard });
+        // 停止通知：text 保持历史文案，notice（stop）让飞书渲染灰色停止卡
+        const shutdown = shutdownNotice();
+        await sendHostEventNotice(deliveryService, 'shutdown', shutdown.text, {
+          logger, guard, notice: shutdown.notice,
+        });
       } catch (error) {
         logger.warn?.(`[dsh-im] shutdown notification failed [${error?.code ?? error?.name}]`);
       }
@@ -247,7 +266,15 @@ export function installHostExitNotice(ctx, deliveryService, {
     for (const name of signals) processLike.removeListener(name, handler);
   };
   if (typeof ctx?.effect === 'function') {
-    ctx.effect(dispose, 'dsh-im: Host exit notice');
+    ctx.effect(() => {
+      // cordis effect (fiber.effect) semantics: the callback is the SETUP and
+      // runs immediately; the function it returns is the teardown that runs
+      // when the fiber disposes. Returning `dispose` here (instead of passing
+      // it directly as the callback) is what keeps the signal handlers alive —
+      // `ctx.effect(dispose)` would call dispose() right here and silently
+      // remove the listeners we just installed.
+      return dispose;
+    }, 'dsh-im: Host exit notice');
   }
   return Object.freeze({ dispose, handler });
 }
@@ -263,6 +290,7 @@ export function installHostLifecycle(ctx, deliveryService, {
   logger = console,
   config = {},
   guard = null,
+  actionProviders = null,
   bootId = randomUUID(),
   heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
   deadlineMs = EXIT_NOTICE_DEADLINE_MS,
@@ -290,14 +318,19 @@ export function installHostLifecycle(ctx, deliveryService, {
       mkdirImpl,
     });
   };
-  // Order matters: reconciliation reads the previous boot's beat before this
-  // boot writes its own (the first heartbeat write waits one interval).
+  // Order matters: reconciliation reads the previous boot's beat BEFORE this
+  // boot writes its own (the heartbeat only starts after reconciliation has
+  // settled, so the heartbeat's immediate first write cannot race that read).
   const reconciliation = reconcileHostCrashNotice(deliveryService, {
     logger,
     heartbeatFile: paths.heartbeatFile,
     cleanExitFile: paths.cleanExitFile,
     bootId,
     guard,
+    // The crash notice goes through the same collector as turn notices; host
+    // events still skip provider resolve (§4.3), so this only supplies the
+    // collector's registry argument.
+    actionProviders,
     readFileImpl,
     unlinkImpl,
   }).then(
@@ -324,8 +357,16 @@ export function installHostLifecycle(ctx, deliveryService, {
   });
   if (typeof ctx?.effect === 'function') {
     ctx.effect(() => {
-      disposed = true;
-      heartbeat?.dispose();
+      // cordis effect semantics: this callback is the SETUP and runs
+      // immediately at install time — the function it returns is the teardown
+      // that runs when the fiber disposes. Writing the teardown logic inline
+      // in the setup body (the 5.8.2/5.8.3 shape) set `disposed = true` the
+      // moment the plugin installed, so the heartbeat timer spun forever
+      // without ever writing host-heartbeat.json.
+      return () => {           // cordis: 返回值才是 dispose 回调
+        disposed = true;
+        heartbeat?.dispose();
+      };
     }, 'dsh-im: Host heartbeat');
   }
   return Object.freeze({ bootId, paths, reconciliation, heartbeatRef: () => heartbeat, exitNotice });

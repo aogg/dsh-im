@@ -39,7 +39,7 @@ import {
 } from '../shared/preset-command.mjs';
 import { conversationSessionWorkspace, runWorkspaceCommand, workspacePathSnapshot } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
-import { parseNewCommand, resetSessionForNewCommand } from '../shared/new-command.mjs';
+import { parseNewCommand, resetSessionForNewCommand, runNewCommand } from '../shared/new-command.mjs';
 import {
   captureContextEnhancement,
   captureContextEnhancementSource,
@@ -906,16 +906,16 @@ export class WecomHarnessBridge {
       await this.#harness.ensureRunning(options);
       return { message: t('企业微信机器人与 DeepSeek Harness 连接正常。') };
     }
+    // /new no longer waits for idle: a running task or queued messages do not
+    // block it — only a pending question or approval still refuses.
+    const newResult = await runNewCommand(text, this.#harness, this.#state, key, {
+      pendingInteraction: this.#pendingInteractions.has(key) || this.#approvals.hasPending(key),
+      busy: this.#queues.has(key),
+    });
+    if (newResult) return newResult;
     if (this.#queues.has(key) || this.#pendingInteractions.has(key) || this.#approvals.hasPending(key)
       || this.#batchInputs.status(key).phase !== 'idle') {
       return { message: t('当前任务仍在运行，请先停止任务或等待任务完成后再开启新会话。') };
-    }
-    const newCommand = parseNewCommand(text);
-    if (newCommand.matched) {
-      return { message: await resetSessionForNewCommand({
-        state: this.#state, key, title: newCommand.title,
-        receipt: t('已开启新会话。请发送你的问题。'),
-      }) };
     }
     return await runWorkspaceCommand(text, this.#harness, key)
       ?? await runClearCommand(text, this.#harness, this.#state, key, options)

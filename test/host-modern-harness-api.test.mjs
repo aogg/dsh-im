@@ -1547,3 +1547,252 @@ test('modern workspace adapter forwards rename without activating a session', as
   assert.equal(result.workspace.title, 'Research');
   assert.equal(calls.length, 1);
 });
+
+const chainQuestions = [{
+  id: 'environment',
+  question: 'Choose an environment',
+  options: [{ label: 'Test' }, { label: 'Production' }],
+}];
+const chainAnswer = { answers: [{ id: 'environment', selected: ['Test'] }] };
+
+async function waitUntil(predicate, message = 'chain step did not settle in time') {
+  const deadline = Date.now() + 2_000;
+  while (!predicate()) {
+    if (Date.now() > deadline) assert.fail(message);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+// One question on the non-owner waterfall: the Session exposes events but no IM
+// consumer owns its turn, so the serial delivery chain decides where the
+// interactive card goes. `next` is the host's own answerer.
+//
+// The notification-target promise is created eagerly by the host (pre-existing
+// competitive delivery): `presentQuestion` is invoked on the next microtask —
+// its card may render while the sync step is still pending — but its *result*
+// is only consulted after the serial decision chain (sync → origin) answered
+// false. `calls` therefore records invocation order, and the tests pin the
+// decision order with result gates instead of call positions.
+function questionDeliveryFixture({
+  sync = false,
+  origin = false,
+  notify = false,
+  deferOrigin = false,
+  deferNotify = false,
+  next = () => new Promise(() => {}),
+} = {}) {
+  const fixture = fakeContext({ invoke() {}, stream() {} });
+  const calls = [];
+  const offered = { sync: null, origin: null, notify: null };
+  let resolveCompletion;
+  const completion = new Promise((resolve) => { resolveCompletion = resolve; });
+  const results = { sync, origin, notify };
+  const syncGate = Promise.withResolvers();
+  const originGate = deferOrigin ? Promise.withResolvers() : null;
+  const notifyGate = deferNotify ? Promise.withResolvers() : null;
+  modernHarnessApi(fixture.ctx, { deliveryService: {
+    async presentSessionSyncQuestion(sessionId, interaction, options) {
+      calls.push('sync');
+      offered.sync = { sessionId, interaction, options };
+      resolveCompletion(offered.sync);
+      return syncGate.promise.then(() => results.sync);
+    },
+    async presentConversationQuestion(sessionId, interaction, options) {
+      calls.push('origin');
+      offered.origin = { sessionId, interaction, options };
+      return (originGate ? originGate.promise : Promise.resolve()).then(() => results.origin);
+    },
+    workspaceQuestions: {
+      async presentQuestion(sessionId, workspace, interaction, options) {
+        calls.push('notify');
+        offered.notify = { sessionId, workspace, interaction, options };
+        return (notifyGate ? notifyGate.promise : Promise.resolve()).then(() => results.notify);
+      },
+    },
+  } });
+  const session = {
+    id: 'origin-session',
+    snapshotEvents: () => [],
+    header: { cwd: '/workspace' },
+  };
+  const turn = new AbortController();
+  const request = {
+    agent: { id: 'origin-session', session },
+    questions: chainQuestions,
+    signal: turn.signal,
+  };
+  const result = fixture.waterfall('user-questions/request', request, next);
+  return {
+    fixture, calls, offered, completion, result, turn, request,
+    resolveSync(value) { results.sync = value; syncGate.resolve(); },
+    resolveOrigin(value) { results.origin = value; originGate?.resolve(); },
+    resolveNotify(value) { results.notify = value; notifyGate?.resolve(); },
+  };
+}
+
+test('a session-sync presentation ends the chain before origin and notification targets', async () => {
+  const f = questionDeliveryFixture({ sync: true, notify: true, deferNotify: true });
+  const { interaction, options, sessionId } = await f.completion;
+  assert.equal(sessionId, 'origin-session');
+  assert.equal(options.completion, f.result, 'each step observes the shared question completion');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(f.calls, ['notify', 'sync'], 'the notification card is rendered eagerly, the origin chat starts only after the sync step answers false');
+  f.resolveSync(true);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(f.calls, ['notify', 'sync'], 'a successful sync presentation never starts the origin chat');
+
+  const receipt = await interaction.respond({
+    ok: true,
+    value: { sessionId: 'origin-session', answer: chainAnswer },
+  });
+  assert.deepEqual(receipt, { accepted: true });
+  assert.deepEqual(await f.result, chainAnswer, 'the question stays answerable through the sync route');
+  f.resolveNotify(true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(await f.result, chainAnswer, 'the notification result stays ignored once sync answered');
+});
+
+test('a false sync hands the question to the origin chat before any notification target', async () => {
+  const f = questionDeliveryFixture({ sync: false, origin: true, notify: true, deferNotify: true });
+  await f.completion;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(f.calls, ['notify', 'sync'], 'the origin step waits for the sync step to settle (strictly serial)');
+  f.resolveSync(false);
+  await waitUntil(() => f.calls.length === 3);
+  assert.deepEqual(f.calls, ['notify', 'sync', 'origin']);
+  assert.equal(f.offered.origin.options.completion, f.result, 'the origin step observes the shared question completion');
+  assert.deepEqual(f.offered.origin.sessionId, 'origin-session');
+
+  const receipt = await f.offered.origin.interaction.respond({
+    ok: true,
+    value: { sessionId: 'origin-session', answer: chainAnswer },
+  });
+  assert.deepEqual(receipt, { accepted: true });
+  assert.deepEqual(await f.result, chainAnswer, 'the origin chat keeps the question answerable');
+  f.resolveNotify(true);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(await f.result, chainAnswer, 'a successful origin presentation never falls through to the notification result');
+});
+
+test('a false origin routes the question to the workspace notification target', async () => {
+  const f = questionDeliveryFixture({ sync: false, origin: false, notify: true, deferOrigin: true });
+  f.resolveSync(false);
+  await waitUntil(() => f.calls.length === 3);
+  assert.deepEqual(f.calls, ['notify', 'sync', 'origin']);
+  assert.equal(f.offered.notify.sessionId, 'origin-session');
+  assert.equal(f.offered.notify.workspace, '/workspace');
+
+  const receipt = await f.offered.notify.interaction.respond({
+    ok: true,
+    value: { sessionId: 'origin-session', answer: chainAnswer },
+  });
+  assert.deepEqual(receipt, { accepted: true });
+  assert.deepEqual(await f.result, chainAnswer, 'the notification target keeps the question answerable, so nothing withdraws');
+  f.resolveOrigin(false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(await f.result, chainAnswer, 'answering stays settled no matter how the parked chain resumes');
+});
+
+test('with every route false the question withdraws and the native error survives', async () => {
+  const f = questionDeliveryFixture({
+    deferOrigin: true,
+    deferNotify: true,
+    next: async () => { throw Object.assign(new Error('no desktop'), { code: 'NO_PROVIDER' }); },
+  });
+  f.resolveSync(false);
+  await waitUntil(() => f.calls.length === 3);
+  assert.deepEqual(f.calls, ['notify', 'sync', 'origin']);
+  let rejected = false;
+  f.result.catch(() => { rejected = true; });
+  for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(rejected, false, 'withdrawal waits for the pending origin step');
+  f.resolveOrigin(false);
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(rejected, false, 'withdrawal also waits for the notification result');
+  f.resolveNotify(false);
+  await assert.rejects(f.result, { code: 'NO_PROVIDER' });
+  for (const route of ['sync', 'origin', 'notify']) {
+    assert.equal(typeof f.offered[route].interaction.withdraw, 'function', route);
+  }
+});
+
+test('an IM-owned question never reaches sync, origin or notification targets', async () => {
+  const calls = [];
+  const { events, session } = sessionFixture('snapshotEvents');
+  const eventRecord = (event) => ({ type: 'event', event });
+  let fixture;
+  let turnTask;
+  const append = (event) => {
+    events.push(event);
+    fixture.emit('session/event', session, event);
+  };
+  const gateway = {
+    async invoke(request) {
+      const endpoint = `${request.namespace}/${request.method}`;
+      if (endpoint === 'session/page') {
+        return { records: events.map(eventRecord), hasMore: false };
+      }
+      if (endpoint === 'session/prompt') {
+        const rpcId = request.args.request.requestId;
+        turnTask = (async () => {
+          append({ type: 'turn/start', seq: 0, time: 0, data: { turn: 1 } });
+          append({
+            type: 'user/message', seq: 1, time: 1,
+            data: { turn: 1, source: { kind: 'user', rpcId }, message: { content: [] } },
+          });
+          const answer = await fixture.waterfall('user-questions/request', {
+            agent: { id: 'session', session },
+            questions: chainQuestions,
+          }, () => Promise.resolve(chainAnswer));
+          assert.deepEqual(answer, chainAnswer);
+          append({
+            type: 'assistant/message', seq: 2, time: 2,
+            data: { turn: 1, message: { content: [{ type: 'text', text: 'answered by the host' }] } },
+          });
+          append({
+            type: 'turn/end', seq: 3, time: 3,
+            data: { turn: 1, reason: { kind: 'completed' } },
+          });
+        })();
+        return { accepted: true };
+      }
+      throw new Error(`unexpected invoke ${endpoint}`);
+    },
+    async stream(request) {
+      if (`${request.namespace}/${request.method}` === 'workspace/follow') {
+        return asyncValues({ type: 'baseline', value: { items: [], archivedSessionIds: [] } });
+      }
+      if (`${request.namespace}/${request.method}` !== 'session/follow') {
+        throw new Error(`unexpected stream ${request.namespace}/${request.method}`);
+      }
+      return asyncValues({
+        type: 'snapshot', cursor: -1, records: [], hasMore: false,
+        projections: { asOfSeq: -1, values: {} },
+      });
+    },
+  };
+  fixture = fakeContext(gateway);
+  modernHarnessApi(fixture.ctx, { deliveryService: {
+    presentSessionSyncQuestion: async () => { calls.push('sync'); return false; },
+    presentConversationQuestion: async () => { calls.push('origin'); return false; },
+    workspaceQuestions: { presentQuestion: async () => { calls.push('notify'); return false; } },
+  } });
+  const client = new HarnessClient({
+    ...harnessConnection(fixture.ctx),
+    workspace: '/workspace',
+    rpcIdPrefix: 'modern-owner-targets-test',
+    logPrefix: 'modern-owner-targets-test',
+  });
+  const interactions = [];
+  const answer = await client.ask('session', 'ask a question', {
+    timeoutMs: 5_000,
+    onInteraction: async (interaction) => { interactions.push(interaction); },
+  });
+  await turnTask;
+
+  assert.equal(answer, 'answered by the host');
+  assert.equal(interactions.length, 1, 'the IM-owned session renders its own question card');
+  assert.deepEqual(calls, [], 'the !owner gate keeps sync, origin and notification targets out of it');
+});

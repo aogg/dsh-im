@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createDeliveryAdapter } from '../plugin-src/host/delivery-adapter.mjs';
+import { t } from '../src/channels/shared/i18n.mjs';
+import { createNotificationActionProviders } from '../plugin-src/host/notification-action-providers.mjs';
 import { createDeliveryService } from '../plugin-src/host/delivery-service.mjs';
 
 function memoryAdapter({ channel = 'telegram', botId = 'bot_one' } = {}) {
@@ -556,4 +558,467 @@ test('an unresolved second binding cannot make the first chat look unique', asyn
     completion: new Promise(() => {}),
   }), false);
   assert.equal(first.offers.length + second.offers.length, 0);
+});
+
+// ── 无按钮渠道的文字降级（方案 §4.7 / 附录 C-2） ──────────────────────────
+
+const NOTICE_TEXT = '✅[完成] 任务完成\n工作区：dsh-im\nSession ID：session-1';
+
+/** A normalized action bag with the three built-in style command buttons. */
+function noticeActions(overrides = {}) {
+  return {
+    notificationId: 'notice-1',
+    sessionId: 'session-1',
+    buttons: [
+      { id: 'continue', label: '继续', kind: 'command', command: 'continue' },
+      { id: 'open-session', label: '打开会话', kind: 'command', command: 'open-session' },
+      { id: 'status', label: '状态', kind: 'command', command: 'status' },
+    ],
+    ...overrides,
+  };
+}
+
+const TARGET = Object.freeze({ targetId: 'daily-report', kind: 'chat', route: { chatId: '123' } });
+
+function noticeFixture() {
+  const service = createDeliveryService({ actionProviders: createNotificationActionProviders() });
+  const adapter = memoryAdapter();
+  service.registerAdapter(adapter);
+  return { service, adapter };
+}
+
+test('a channel without cards receives the exact notice plus one shared action line', async () => {
+  const plain = noticeFixture();
+  await plain.service.createTarget('bot_one', TARGET);
+  await plain.service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, { format: 'markdown' });
+  assert.equal(plain.adapter.sends.length, 1);
+  const [plainBot, plainTarget, plainBody, plainOptions] = plain.adapter.sends[0];
+  assert.equal(plainBody, NOTICE_TEXT, 'without actions the body is byte-identical');
+
+  const degraded = noticeFixture();
+  await degraded.service.createTarget('bot_one', TARGET);
+  await degraded.service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    format: 'markdown', actions: noticeActions(),
+  });
+  assert.equal(degraded.adapter.sends.length, 1);
+  const [bot, target, body, options] = degraded.adapter.sends[0];
+
+  assert.equal(bot, plainBot);
+  assert.deepEqual(target, plainTarget);
+  assert.deepEqual(options, plainOptions, 'the adapter call shape is unchanged');
+  assert.deepEqual(
+    body,
+    `${NOTICE_TEXT}\n\n${t('操作：{actions}', {
+      actions: '/steer 继续 ｜ /session session-1 ｜ /status',
+    })}\n${t('也可以直接回复「继续」或「重试」。')}`,
+    'the notice keeps its bytes and only gains the appended action line',
+  );
+  assert.ok(body.startsWith(`${NOTICE_TEXT}\n\n`));
+});
+
+test('a callback-only keyboard degrades to nothing, so the body stays byte-identical', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  service.actionProviders.register({
+    id: 'ci-pipeline',
+    handle: async () => ({ ok: true }),
+  });
+  await service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    actions: {
+      notificationId: 'notice-2',
+      buttons: [{ id: 'rerun', label: '重跑构建', kind: 'callback', owner: 'ci-pipeline' }],
+    },
+  });
+  assert.equal(adapter.sends[0][2], NOTICE_TEXT);
+});
+
+test('url buttons degrade to a bare link line', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  await service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    actions: {
+      notificationId: 'notice-3',
+      buttons: [{ id: 'log', label: '查看日志', kind: 'url', url: 'https://ci.example.com/j/42' }],
+    },
+  });
+  assert.equal(adapter.sends[0][2], `${NOTICE_TEXT}\n\nhttps://ci.example.com/j/42`);
+});
+
+test('actions are validated before anything is sent', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  await assert.rejects(service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    actions: noticeActions({
+      buttons: [{ id: 'Bad Id', label: '坏的', kind: 'command', command: 'status' }],
+    }),
+  }), { code: 'action-invalid' });
+  assert.equal(adapter.sends.length, 0, 'a rejected button never reaches the channel as plain text');
+});
+
+test('a card-capable channel keeps the body on the card and skips the text path', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  const cards = [];
+  adapter.sendProactiveCard = async (botId, target, payload, options) => {
+    cards.push({ botId, target, payload, options });
+    return { sent: true, messageId: '77' };
+  };
+  const actions = noticeActions();
+  await service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, { format: 'markdown', actions });
+
+  assert.equal(adapter.sends.length, 0, 'the plain-text fallback is not used');
+  assert.equal(adapter.sends.length + cards.length, 1);
+  assert.equal(cards[0].payload.text, NOTICE_TEXT, 'the card body never carries the degraded line');
+  assert.equal(cards[0].payload.notificationId, 'notice-1');
+  assert.equal(cards[0].payload.sessionId, 'session-1');
+  assert.deepEqual(cards[0].payload.actions.buttons.map((entry) => entry.id), [
+    'continue', 'open-session', 'status',
+  ]);
+  assert.equal(cards[0].payload.actions.buttons[0].once, false);
+  assert.deepEqual(cards[0].options, { signal: undefined, format: 'markdown' });
+});
+
+test('a structured notice rides through the card path together with the buttons', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  const cards = [];
+  adapter.sendProactiveCard = async (botId, target, payload, options) => {
+    cards.push({ payload, options });
+    return { sent: true, messageId: '88' };
+  };
+  const notice = {
+    title: '⚠️[异常] 任务异常结束',
+    severity: 'warning',
+    header: '工作区：dsh-im',
+    body: '原因：error',
+    banner: '**⚠️[异常] 任务异常结束**\n原因：error',
+  };
+  await service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    format: 'markdown', actions: noticeActions(), notice,
+  });
+
+  assert.equal(adapter.sends.length, 0, 'the card path wins over the plain-text fallback');
+  assert.deepEqual(cards[0].payload.notice, notice, 'the card carries the severity notice');
+  assert.deepEqual(cards[0].options.notice, notice, 'and the adapter options carry it too');
+  assert.deepEqual(
+    cards[0].payload.actions.buttons.map((entry) => entry.id),
+    ['continue', 'open-session', 'status'],
+  );
+});
+
+test('an invalid notice with actions still delivers the text and the action line', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  await service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    format: 'markdown', actions: noticeActions(), notice: { title: '', severity: 'nope' },
+  });
+  assert.equal(adapter.sends.length, 1);
+  assert.equal(Object.hasOwn(adapter.sends[0][3], 'notice'), false, 'a malformed notice is dropped, not thrown');
+  assert.match(adapter.sends[0][2], /^✅\[完成\] 任务完成/u);
+  assert.match(adapter.sends[0][2], /操作：/u);
+});
+
+test('a card-capable channel that declines the card still degrades to the text line', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  adapter.sendProactiveCard = async () => null;
+  await service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    format: 'markdown', actions: noticeActions({ buttons: [
+      { id: 'status', label: '状态', kind: 'command', command: 'status' },
+    ] }),
+  });
+  assert.equal(adapter.sends.length, 1);
+  assert.equal(
+    adapter.sends[0][2],
+    `${NOTICE_TEXT}\n\n${t('操作：{actions}', { actions: '/status' })}\n${t('也可以直接回复「继续」或「重试」。')}`,
+  );
+});
+
+test('ctx.dshIm.send and sendChecked inherit the same degraded action line', async () => {
+  const fx = noticeFixture();
+  await fx.service.createTarget('bot_one', TARGET);
+  await fx.service.send('bot_one', 'daily-report', NOTICE_TEXT, {
+    format: 'markdown', actions: noticeActions(),
+  });
+  assert.equal(fx.adapter.sends.length, 1);
+  assert.equal(
+    fx.adapter.sends[0][2],
+    `${NOTICE_TEXT}\n\n${t('操作：{actions}', {
+      actions: '/steer 继续 ｜ /session session-1 ｜ /status',
+    })}\n${t('也可以直接回复「继续」或「重试」。')}`,
+  );
+
+  const checked = checkedFixture();
+  checked.service.registerAdapter(checked.adapter);
+  const digest = await checkedTarget(checked);
+  await checked.service.sendChecked('bot_one', 'self', NOTICE_TEXT, {
+    expectedFingerprint: checked.fingerprint,
+    expectedTargetDigest: digest,
+    actions: noticeActions(),
+  });
+  assert.equal(checked.adapter.sends.length, 1);
+  assert.equal(
+    checked.adapter.sends[0][2],
+    `${NOTICE_TEXT}\n\n${t('操作：{actions}', {
+      actions: '/steer 继续 ｜ /session session-1 ｜ /status',
+    })}\n${t('也可以直接回复「继续」或「重试」。')}`,
+  );
+});
+
+test('without actions the plain-text path is unchanged for send() and sendChecked()', async () => {
+  const fx = noticeFixture();
+  await fx.service.createTarget('bot_one', TARGET);
+  await fx.service.send('bot_one', 'daily-report', NOTICE_TEXT, { format: 'markdown' });
+  assert.equal(fx.adapter.sends[0][2], NOTICE_TEXT);
+
+  const checked = checkedFixture();
+  checked.service.registerAdapter(checked.adapter);
+  const digest = await checkedTarget(checked);
+  await checked.service.sendChecked('bot_one', 'self', NOTICE_TEXT, {
+    expectedFingerprint: checked.fingerprint,
+    expectedTargetDigest: digest,
+  });
+  assert.equal(checked.adapter.sends[0][2], NOTICE_TEXT);
+});
+function originQuestionAdapter({
+  described = null,
+  describeThrows = false,
+  synced = [],
+  presentResult = true,
+  presentThrows = null,
+  withCapability = true,
+} = {}) {
+  const adapter = memoryAdapter({ channel: 'feishu' });
+  const calls = { described: 0, syncTargets: 0, presented: [] };
+  adapter.describeConversationBySession = async (sessionId) => {
+    calls.described += 1;
+    if (describeThrows) throw new Error('binding lookup failed');
+    return described;
+  };
+  adapter.setSessionSync = () => {};
+  adapter.listSessionSyncTargets = async (sessionId) => {
+    calls.syncTargets += 1;
+    assert.equal(typeof sessionId, 'string');
+    return synced;
+  };
+  adapter.sendSessionSyncText = async () => {};
+  if (withCapability) {
+    adapter.presentConversationQuestion = async (...args) => {
+      calls.presented.push(args);
+      if (presentThrows) throw presentThrows;
+      return presentResult;
+    };
+  }
+  return { adapter, calls };
+}
+
+const ORIGIN_DESCRIPTION = {
+  channel: 'feishu',
+  botId: 'bot_one',
+  botName: 'DSH Assistant',
+  conversationKey: 'group:oc_live',
+  chatType: 'group',
+  chatId: 'oc_live',
+  threadId: null,
+  senderId: null,
+};
+
+test('a live binding presents the conversation question through its adapter', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({ described: ORIGIN_DESCRIPTION });
+  service.registerAdapter(adapter);
+  const interaction = { kind: 'question', interactionId: 'i-live' };
+  const signal = new AbortController().signal;
+
+  assert.equal(await service.presentConversationQuestion('session-live', interaction, { signal }), true);
+  assert.equal(calls.described, 1);
+  assert.equal(calls.syncTargets, 1, 'the letting-go check still runs once per live binding');
+  assert.deepEqual(calls.presented, [[
+    'bot_one',
+    {
+      channel: 'feishu',
+      botId: 'bot_one',
+      conversationKey: 'group:oc_live',
+      chatType: 'group',
+      chatId: 'oc_live',
+      threadId: null,
+    },
+    interaction,
+    { signal },
+  ]]);
+});
+
+test('a live binding covered by a same-bot session sync target yields without presenting', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({
+    described: ORIGIN_DESCRIPTION,
+    synced: [{ botId: 'bot_one', targetId: 'direct' }],
+  });
+  service.registerAdapter(adapter);
+
+  assert.equal(await service.presentConversationQuestion('session-live', { kind: 'question' }), false);
+  assert.equal(calls.presented.length, 0, 'the same chat must not receive a second card');
+  assert.equal(calls.described, 1);
+});
+
+test('a session sync target of another bot does not make the origin chat yield', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({
+    described: ORIGIN_DESCRIPTION,
+    synced: [{ botId: 'bot_two', targetId: 'direct' }],
+  });
+  service.registerAdapter(adapter);
+
+  assert.equal(await service.presentConversationQuestion('session-live', { kind: 'question' }), true);
+  assert.equal(calls.presented.length, 1);
+});
+
+test('a missing live binding falls back to the archived conversation origin', async () => {
+  const service = createDeliveryService();
+  const archive = {
+    originOf: (sessionId) => (sessionId === 'session-archived'
+      ? { channel: 'feishu', botId: 'bot_one', conversationKey: 'p2p:ou_old' }
+      : null),
+  };
+  service.attachSessionOriginArchive(archive);
+  const { adapter, calls } = originQuestionAdapter({ described: null });
+  service.registerAdapter(adapter);
+  const interaction = { kind: 'question', interactionId: 'i-archived' };
+
+  assert.equal(await service.presentConversationQuestion('session-archived', interaction), true);
+  assert.deepEqual(calls.presented, [[
+    'bot_one',
+    {
+      channel: 'feishu',
+      botId: 'bot_one',
+      conversationKey: 'p2p:ou_old',
+    },
+    interaction,
+    {},
+  ]], 'an archived origin carries no live chatType/chatId/threadId dimensions');
+  // A failed binding lookup falls through to the archive as well.
+  const failing = createDeliveryService();
+  failing.attachSessionOriginArchive(archive);
+  const failingAdapter = originQuestionAdapter({ describeThrows: true });
+  failing.registerAdapter(failingAdapter.adapter);
+  assert.equal(await failing.presentConversationQuestion('session-archived', interaction), true);
+  assert.equal(failingAdapter.calls.presented.length, 1);
+});
+
+test('a failed same-bot sync lookup does not hide the archived origin fallback', async () => {
+  const service = createDeliveryService();
+  service.attachSessionOriginArchive({
+    originOf: () => ({ channel: 'feishu', botId: 'bot_one', conversationKey: 'p2p:ou_old' }),
+  });
+  const { adapter, calls } = originQuestionAdapter({ described: null });
+  adapter.listSessionSyncTargets = async () => { throw new Error('sync registry unavailable'); };
+  service.registerAdapter(adapter);
+
+  assert.equal(await service.presentConversationQuestion('session-archived', { kind: 'question' }), true);
+  assert.equal(calls.presented.length, 1);
+});
+
+test('no live binding and no archived origin answers false without presenting', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({ described: null });
+  service.registerAdapter(adapter);
+  service.attachSessionOriginArchive({ originOf: () => null });
+
+  assert.equal(await service.presentConversationQuestion('session-unknown', { kind: 'question' }), false);
+  assert.equal(calls.presented.length, 0);
+  // Without any attached archive the behavior is identical.
+  const bare = createDeliveryService();
+  const bareAdapter = originQuestionAdapter({ described: null });
+  bare.registerAdapter(bareAdapter.adapter);
+  assert.equal(await bare.presentConversationQuestion('session-unknown', { kind: 'question' }), false);
+  assert.equal(bareAdapter.calls.presented.length, 0);
+  assert.equal(bareAdapter.calls.described, 1);
+});
+
+test('an adapter without the conversation question capability answers false', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({ described: ORIGIN_DESCRIPTION, withCapability: false });
+  service.registerAdapter(adapter);
+
+  assert.equal(await service.presentConversationQuestion('session-live', { kind: 'question' }), false);
+  assert.equal(calls.described, 1, 'the lookup ran, the channel just cannot present');
+  assert.equal(calls.presented.length, 0);
+});
+
+test('a throwing presentation is reported as false instead of failing the caller', async () => {
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args);
+  try {
+    const service = createDeliveryService();
+    const { adapter, calls } = originQuestionAdapter({
+      described: ORIGIN_DESCRIPTION,
+      presentThrows: Object.assign(new Error('channel offline'), { code: 'channel-offline' }),
+    });
+    service.registerAdapter(adapter);
+    assert.equal(await service.presentConversationQuestion('session-live', { kind: 'question' }), false);
+    assert.equal(calls.presented.length, 1);
+    assert.ok(warnings.some(([message]) => String(message).includes('conversation question delivery unavailable')));
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test('an aborted or empty request never starts a conversation question lookup', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({ described: ORIGIN_DESCRIPTION });
+  service.registerAdapter(adapter);
+  const aborted = new AbortController();
+  aborted.abort();
+
+  assert.equal(await service.presentConversationQuestion('session-live', { kind: 'question' }, {
+    signal: aborted.signal,
+  }), false);
+  assert.equal(await service.presentConversationQuestion('', { kind: 'question' }), false);
+  assert.equal(await service.presentConversationQuestion(undefined, { kind: 'question' }), false);
+  assert.deepEqual(calls, { described: 0, syncTargets: 0, presented: [] });
+});
+
+test('rememberConversationSession archives the origin through the attached registry', async () => {
+  const recorded = [];
+  const service = createDeliveryService();
+  service.attachSessionOriginArchive({
+    record: (sessionId, channel, origin) => {
+      recorded.push([sessionId, channel, origin]);
+      return true;
+    },
+  });
+  assert.equal(service.rememberConversationSession('bot_one', 'feishu', 'p2p:ou_user', 'session-1'), true);
+  assert.deepEqual(recorded, [['session-1', 'feishu', { botId: 'bot_one', conversationKey: 'p2p:ou_user' }]]);
+
+  for (const args of [
+    [undefined, 'feishu', 'p2p:ou_user', 'session-1'],
+    ['bot_one', undefined, 'p2p:ou_user', 'session-1'],
+    ['bot_one', 'feishu', '', 'session-1'],
+    ['bot_one', 'feishu', 'p2p:ou_user', ''],
+    [42, 'feishu', 'p2p:ou_user', 'session-1'],
+  ]) {
+    assert.equal(service.rememberConversationSession(...args), false, `expected refusal for ${JSON.stringify(args)}`);
+  }
+  assert.equal(recorded.length, 1);
+
+  const throwing = createDeliveryService();
+  throwing.attachSessionOriginArchive({ record: () => { throw new Error('disk full'); } });
+  assert.equal(throwing.rememberConversationSession('bot_one', 'feishu', 'p2p:ou_user', 'session-1'), false);
+
+  const bare = createDeliveryService();
+  assert.equal(bare.rememberConversationSession('bot_one', 'feishu', 'p2p:ou_user', 'session-1'), false);
+  const archivelessRecord = createDeliveryService();
+  archivelessRecord.attachSessionOriginArchive({});
+  assert.equal(archivelessRecord.rememberConversationSession('bot_one', 'feishu', 'p2p:ou_user', 'session-1'), false);
+});
+
+test('a non-object archive attachment behaves like no archive', async () => {
+  const service = createDeliveryService();
+  service.attachSessionOriginArchive('not-an-archive');
+  const { adapter, calls } = originQuestionAdapter({ described: null });
+  service.registerAdapter(adapter);
+  assert.equal(await service.presentConversationQuestion('session-unknown', { kind: 'question' }), false);
+  assert.equal(service.rememberConversationSession('bot_one', 'feishu', 'p2p:ou_user', 'session-1'), false);
+  assert.equal(calls.presented.length, 0);
 });

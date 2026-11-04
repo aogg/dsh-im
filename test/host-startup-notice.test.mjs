@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createImHostPlugin } from '../plugin-src/host/index.mjs';
+import { createNotificationActionProviders } from '../plugin-src/host/notification-action-providers.mjs';
 
 const CHANNELS = [
   ['feishu', 'applyFeishu'],
@@ -45,13 +46,16 @@ function quietInternals(overrides = {}) {
 
 function activation(internals) {
   const channels = [];
-  const deliveryService = { listDsBotSessions: async () => [] };
+  const provided = {};
+  const actionProviders = createNotificationActionProviders();
+  const deliveryService = { listDsBotSessions: async () => [], actionProviders };
   const logger = { info() {}, warn() {}, error() {} };
   const errors = [];
   logger.error = (...args) => errors.push(args);
   const ctx = {
     logger,
     on: () => () => {},
+    provide: (name, value) => { provided[name] = value; },
   };
   const plugin = createImHostPlugin({
     ...channelStubs(channels),
@@ -62,10 +66,12 @@ function activation(internals) {
   });
   return {
     deliveryService,
+    actionProviders,
+    provided,
     logger,
     errors,
     channels,
-    apply: () => plugin.apply(ctx, {}),
+    apply: (config = {}) => plugin.apply(ctx, config),
   };
 }
 
@@ -156,7 +162,7 @@ test('a failing host lifecycle installation cannot break activation either', asy
   assert.deepEqual(fixture.channels, CHANNELS.map(([channel]) => channel),
     '生命周期安装失败时通道照常激活');
   assert.equal(fixture.errors.length, 1);
-  assert.match(fixture.errors[0][0], /failed to activate Session sync/u);
+  assert.match(fixture.errors[0][0], /failed to activate notifications before channel startup/u);
   assert.equal(fixture.errors[0][1]?.message, 'lifecycle exploded');
   assert.equal(startupNotices.length, 0,
     '同一安装点已失败，启动通知不应再被排定');
@@ -177,7 +183,7 @@ test('a failing notifier installation cannot break activation or reach the start
   assert.deepEqual(fixture.channels, CHANNELS.map(([channel]) => channel),
     'notifier 安装失败时通道照常激活');
   assert.equal(fixture.errors.length, 1);
-  assert.match(fixture.errors[0][0], /failed to activate Session sync/u);
+  assert.match(fixture.errors[0][0], /failed to activate notifications before channel startup/u);
   assert.equal(fixture.errors[0][1]?.message, 'notifier exploded');
   assert.equal(startupNotices.length, 0,
     '安装点已失败，启动通知不应再被排定');
@@ -196,6 +202,86 @@ test('a synchronous scheduleStartupNotice failure cannot break activation either
 
   assert.deepEqual(fixture.channels, CHANNELS.map(([channel]) => channel));
   assert.equal(fixture.errors.length, 1);
-  assert.match(fixture.errors[0][0], /failed to activate Session sync/u);
+  assert.match(fixture.errors[0][0], /failed to activate notifications before channel startup/u);
   assert.equal(fixture.errors[0][1]?.message, 'startup scheduling exploded');
+});
+
+// ── 通知操作按钮的宿主接线（方案 §4.2/§7 阶段 2） ────────────────────────────
+
+test('Host activation hands one provider registry to notifier, lifecycle and startup notice', async () => {
+  const notifierInstalls = [];
+  const lifecycleInstalls = [];
+  const startupOptions = [];
+  const fixture = activation({
+    installSessionSyncCoordinator: () => {},
+    installWorkspaceNotifier: (_ctx, _service, options) => {
+      notifierInstalls.push(options);
+      return { close() {} };
+    },
+    installHostLifecycle: (_ctx, _service, options) => {
+      lifecycleInstalls.push(options);
+      return {};
+    },
+    scheduleStartupNotice: (_service, options) => {
+      startupOptions.push(options);
+      return Promise.resolve(null);
+    },
+  });
+
+  await fixture.apply();
+
+  const registry = fixture.deliveryService.actionProviders;
+  assert.ok(registry, 'the delivery service owns the process-wide registry');
+  assert.equal(notifierInstalls[0].actionProviders, registry, 'turn notices collect from it');
+  assert.equal(lifecycleInstalls[0].actionProviders, registry, 'the crash notice uses the same collector');
+  assert.equal(startupOptions[0].actionProviders, registry, 'the startup notice uses the same collector');
+});
+
+test('the dshIm service exposes actionVersion 1 and the provider registration entry points', async () => {
+  const fixture = activation({
+    installSessionSyncCoordinator: () => {},
+    installWorkspaceNotifier: () => ({ close() {} }),
+    installHostLifecycle: () => ({}),
+    scheduleStartupNotice: () => Promise.resolve(null),
+  });
+
+  await fixture.apply();
+
+  const service = fixture.provided.dshIm;
+  assert.ok(service, 'ctx.provide("dshIm") happened');
+  assert.equal(service.actionVersion, 1);
+  assert.equal(service.contractVersion, 1, 'the additive marker leaves the contract version alone');
+  assert.equal(typeof service.registerActionProvider, 'function');
+  assert.equal(typeof service.listActionProviders, 'function');
+
+  const dispose = service.registerActionProvider({
+    id: 'ci-pipeline',
+    handle: async () => ({ ok: true }),
+  });
+  assert.deepEqual(service.listActionProviders().map((entry) => entry.id), ['ci-pipeline']);
+  assert.equal(dispose(), true);
+  assert.deepEqual(service.listActionProviders(), []);
+});
+
+test('the notificationActions config reaches the notifier as the resolve budget override', async () => {
+  const notifierInstalls = [];
+  const lifecycleInstalls = [];
+  const fixture = activation({
+    installSessionSyncCoordinator: () => {},
+    installWorkspaceNotifier: (_ctx, _service, options) => {
+      notifierInstalls.push(options);
+      return { close() {} };
+    },
+    installHostLifecycle: (_ctx, _service, options) => {
+      lifecycleInstalls.push(options);
+      return {};
+    },
+    scheduleStartupNotice: () => Promise.resolve(null),
+  });
+
+  const config = { notificationActions: { resolveTimeoutMs: 150 } };
+  await fixture.apply(config);
+
+  assert.deepEqual(notifierInstalls[0].notificationActions, config.notificationActions);
+  assert.deepEqual(lifecycleInstalls[0].config, config, 'the lifecycle keeps receiving the whole config');
 });

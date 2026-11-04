@@ -11,6 +11,7 @@ import {
   newSessionTitleNotice,
   parseNewCommand,
   resetSessionForNewCommand,
+  runNewCommand,
   startNewConversation,
 } from '../../../src/channels/shared/new-command.mjs';
 import { askInWorkspaceSession } from '../../../src/channels/shared/workspace-session.mjs';
@@ -89,6 +90,43 @@ test('resetSessionForNewCommand composes the inline receipt around the channel t
   const titled = await resetSessionForNewCommand({ state: store, key: KEY, title: 'T', receipt: 'bare' });
   assert.equal(titled, `bare\n${newSessionTitleNotice('T')}`);
   assert.equal(store.pendingSessionTitle(KEY), 'T');
+});
+
+test('runNewCommand answers non-commands and media with null so the chain falls through', async (t) => {
+  const { store } = await stateFixture(t);
+  assert.equal(await runNewCommand('普通问题', {}, store, KEY), null);
+  assert.equal(await runNewCommand('/newxxx', {}, store, KEY), null);
+  assert.equal(await runNewCommand('/new 标题', {}, store, KEY, { hasImages: true }), null);
+  assert.equal(await runNewCommand('/new 标题', {}, store, KEY, { hasFiles: true }), null);
+  assert.equal(store.sessionFor(KEY), null);
+  assert.equal(store.pendingSessionTitle(KEY), null);
+});
+
+test('runNewCommand refuses while a question or approval waits and keeps the binding', async (t) => {
+  const { store } = await stateFixture(t);
+  await store.setSession(KEY, 'session-live');
+  const result = await runNewCommand('/new 标题', {}, store, KEY, { pendingInteraction: true });
+  assert.deepEqual(result, {
+    message: '当前有等待回答的问题或待审批的请求，请先作答或审批；要放弃请发送 /stop 后再发 /new。',
+  });
+  assert.equal(store.sessionFor(KEY), 'session-live');
+  assert.equal(store.pendingSessionTitle(KEY), null);
+});
+
+test('runNewCommand unbinds at once and appends the busy note only while busy', async (t) => {
+  const { store } = await stateFixture(t);
+  await store.setSession(KEY, 'session-live');
+
+  const busy = await runNewCommand('/NEW 修复登录页', {}, store, KEY, { busy: true });
+  assert.equal(store.sessionFor(KEY), null);
+  assert.equal(store.pendingSessionTitle(KEY), '修复登录页');
+  assert.equal(busy.message,
+    `旧会话的任务仍在继续运行，结果会回到旧会话；本聊天的新消息将从新会话开始。\n已开启新会话。请发送你的问题。\n${newSessionTitleNotice('修复登录页')}`);
+
+  const idle = await runNewCommand('/new', {}, store, KEY);
+  assert.equal(idle.message, '已开启新会话。请发送你的问题。');
+  // A bare /new stages nothing and leaves an earlier staged title untouched.
+  assert.equal(store.pendingSessionTitle(KEY), '修复登录页');
 });
 
 function askFixture() {

@@ -32,7 +32,7 @@ import {
 } from '../shared/preset-command.mjs';
 import { conversationSessionWorkspace, runWorkspaceCommand } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
-import { parseNewCommand, resetSessionForNewCommand } from '../shared/new-command.mjs';
+import { parseNewCommand, resetSessionForNewCommand, runNewCommand } from '../shared/new-command.mjs';
 import {
   captureContextEnhancement,
   captureContextEnhancementSource,
@@ -725,6 +725,7 @@ export class DingtalkHarnessBridge {
       : isHistoryCommand(commandText) ? runHistoryCommand
       : hasInboundFiles(promptMessage) ? null : isControlCommand(commandText)
       ? runControlCommand
+      : !hasInboundImages(promptMessage) && parseNewCommand(commandText).matched ? runNewCommand
       : (isModelCommand(commandText)
           ? runModelCommand
           : (isPresetCommand(commandText) ? runPresetCommand : null));

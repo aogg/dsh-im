@@ -5760,6 +5760,7 @@ test('numeric new-session clears an idle binding without starting a turn', async
   assert.equal(fixture.state.sessionFor('p2p:ou_user'), null);
   assert.equal(askCalls, 0);
   const replies = sent.filter(({ msgType }) => msgType === 'text').map(({ content }) => JSON.parse(content).text);
+  console.log('DEBUG-REPLIES', JSON.stringify(replies));
   assert.ok(replies.includes('已开启全新 Harness 会话。'));
   assert.equal(replies.some((text) => text.includes('当前任务仍在运行')), false);
 });
@@ -14199,4 +14200,195 @@ test('the /wsnew menu action mirrors the text command and stays gated without a 
   const gatedReply = JSON.parse(sent.findLast((outgoing) => outgoing.msgType === 'text').content).text;
   assert.match(gatedReply, /当前机器人未绑定工作区，暂不能切换。/u);
   assert.equal(gatedReply.includes('用法：/wsnew'), false);
+});
+
+// ── 通知操作按钮：飞书通知卡 nx1 认领（方案 §7 阶段 2 验收①③） ──────────────
+
+function notificationBridge({ sends, patches, handled }) {
+  return new FeishuHarnessBridge({
+    client: cardClient(
+      async (outgoing) => sends.push(outgoing),
+      async (request) => patches.push(request),
+    ),
+    channel: {},
+    harness: {},
+    state: stateFixture().state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    botId: 'bot_feishu_1',
+    resolveNotificationProvider: (owner) => (
+      owner === 'ci-pipeline' ? { handle: async (press) => { handled.push(press); return { ok: true, text: '已重新排队' }; } } : null
+    ),
+  });
+}
+
+const FEISHU_NOTICE_TARGET = Object.freeze({ kind: 'user', route: { openId: 'ou_user' } });
+
+function feishuNoticeActions() {
+  return {
+    notificationId: 'notice-feishu-1',
+    sessionId: 'session-1',
+    buttons: [
+      { id: 'status', label: '状态', style: 'secondary', kind: 'command', once: false, command: 'status' },
+      { id: 'log', label: '查看日志', style: 'secondary', kind: 'url', once: false, url: 'https://ci.example.com/j/42' },
+      { id: 'rerun', label: '重跑构建', style: 'primary', kind: 'callback', once: true, owner: 'ci-pipeline', payload: { jobId: 42 } },
+    ],
+  };
+}
+
+test('Feishu renders a notification card with nx1 button values and remembers its message id', async () => {
+  const sends = [];
+  const patches = [];
+  const handled = [];
+  const bridge = notificationBridge({ sends, patches, handled });
+
+  const result = await bridge.sendProactiveCard(FEISHU_NOTICE_TARGET, {
+    text: '✅ 任务完成\nSession ID：session-1',
+    actions: feishuNoticeActions(),
+  }, {});
+
+  assert.equal(result.sent, true);
+  assert.equal(result.messageId, 'om_card_1');
+  assert.deepEqual(result.cardRef, { nonce: result.cardRef.nonce, notificationId: 'notice-feishu-1', messageId: 'om_card_1' });
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].chatId, 'ou_user');
+  assert.equal(sends[0].msgType, 'interactive');
+  const content = sends[0].content;
+  assert.equal(content.schema, '2.0');
+  assert.match(JSON.stringify(content.body.elements[0]), /✅ 任务完成/u);
+  const buttons = buttonsFromCard(content);
+  assert.deepEqual(buttons.map((button) => button.text.content), ['状态', '查看日志', '重跑构建']);
+  assert.deepEqual(buttons.map((button) => button.type), ['default', 'default', 'primary']);
+  // Command/callback buttons carry the versioned nx1 value; url buttons open the link.
+  for (const button of buttons.slice(0, 1).concat(buttons.slice(2))) {
+    assert.match(callbackAction(button), /^nx1\|[A-Za-z0-9_-]{1,32}\|(?:status|rerun)$/u);
+  }
+  assert.equal(buttons[1].behaviors[0].type, 'open_url');
+  assert.equal(buttons[1].behaviors[0].default_url, 'https://ci.example.com/j/42');
+  assert.equal(callbackAction(buttons[1]), undefined);
+});
+
+test('a Feishu notification card press reaches the provider once and patches the receipt', async () => {
+  const sends = [];
+  const patches = [];
+  const handled = [];
+  const bridge = notificationBridge({ sends, patches, handled });
+  await bridge.sendProactiveCard(FEISHU_NOTICE_TARGET, {
+    text: '✅ 任务完成', actions: feishuNoticeActions(),
+  }, {});
+  const content = sends[0].content;
+
+  const encoded = callbackAction(
+    buttonsFromCard(content).find((button) => callbackAction(button)?.endsWith('|rerun')),
+  );
+  assert.ok(encoded, 'the callback button is rendered');
+  const response = await bridge.onCardAction(cardActionEvent('om_card_1', encoded, 'ou_owner', content));
+
+  assert.deepEqual(response, { toast: { type: 'info', content: '已重新排队' } });
+  assert.equal(handled.length, 1);
+  assert.equal(handled[0].notificationId, 'notice-feishu-1');
+  assert.equal(handled[0].actionId, 'rerun');
+  assert.deepEqual(handled[0].payload, { jobId: 42 });
+  assert.equal(handled[0].actor, 'ou_owner');
+  assert.equal(patches.length, 1);
+  const patched = JSON.parse(patches[0].data.content);
+  assert.match(JSON.stringify(patched.body.elements[0]), /已重新排队/u);
+  assert.deepEqual(buttonsFromCard(patched), [], 'the keyboard is retired after the receipt');
+
+  // The second press is answered with the unified terminal notice and never
+  // reaches the provider again.
+  const second = await bridge.onCardAction(cardActionEvent('om_card_1', encoded, 'ou_owner', content));
+  assert.match(second?.toast?.content ?? '', /无需重复操作/u);
+  assert.equal(handled.length, 1);
+});
+
+test('a Feishu notification card press from an unallowed sender is ignored before the claim', async () => {
+  const sends = [];
+  const patches = [];
+  const handled = [];
+  const bridge = notificationBridge({ sends, patches, handled });
+  await bridge.sendProactiveCard(FEISHU_NOTICE_TARGET, {
+    text: '✅ 任务完成', actions: feishuNoticeActions(),
+  }, {});
+  const content = sends[0].content;
+  const encoded = callbackAction(
+    buttonsFromCard(content).find((button) => callbackAction(button)?.endsWith('|rerun')),
+  );
+
+  // Without a unified access policy the bridge's legacy allowlist answers
+  // nothing at all; either way the callback is refused before the claim.
+  const response = await bridge.onCardAction(cardActionEvent('om_card_1', encoded, 'ou_stranger', content));
+  assert.equal(response, undefined);
+  assert.equal(handled.length, 0, 'the stranger press is refused before the claim');
+
+  // The owner press still gets the single allowed execution.
+  const owner = await bridge.onCardAction(cardActionEvent('om_card_1', encoded, 'ou_owner', content));
+  assert.deepEqual(owner, { toast: { type: 'info', content: '已重新排队' } });
+  assert.equal(handled.length, 1);
+});
+
+test('a severity notice and its action buttons share one Feishu card', async () => {
+  const sends = [];
+  const patches = [];
+  const handled = [];
+  const bridge = notificationBridge({ sends, patches, handled });
+  const notice = {
+    title: '⚠️[异常] 任务异常结束',
+    severity: 'warning',
+    header: '工作区：dsh-im',
+    body: '原因：error',
+    banner: '**⚠️[异常] 任务异常结束**\n原因：error',
+  };
+
+  const result = await bridge.sendProactiveCard(FEISHU_NOTICE_TARGET, {
+    text: '⚠️[异常] 任务异常结束\n工作区：dsh-im',
+    actions: feishuNoticeActions(),
+    notice,
+  }, {});
+
+  assert.equal(result.sent, true);
+  const content = sends[0].content;
+  // severity 样式卡 + 按钮同一张卡：header 配色、红色横幅、按钮区都在。
+  assert.equal(content.header.template, 'red');
+  assert.equal(content.body.elements[0].tag, 'column_set');
+  assert.equal(content.body.elements[0].background_style, 'red');
+  assert.deepEqual(buttonsFromCard(content).map((button) => button.text.content), ['状态', '查看日志', '重跑构建']);
+
+  // 退役键盘/回执改写沿用同一张样式卡，不退化成裸正文卡。
+  assert.deepEqual(await bridge.editProactiveCard(result.cardRef, { retireKeyboard: true }), { updated: true });
+  const patched = JSON.parse(patches[0].data.content);
+  assert.equal(patched.header.template, 'red');
+  assert.equal(patched.body.elements[0].background_style, 'red');
+  assert.deepEqual(buttonsFromCard(patched), []);
+});
+
+test('an invalid notice falls back to the plain notification card', async () => {
+  const sends = [];
+  const bridge = notificationBridge({ sends, patches: [], handled: [] });
+  await bridge.sendProactiveCard(FEISHU_NOTICE_TARGET, {
+    text: '✅ 任务完成',
+    actions: feishuNoticeActions(),
+    notice: { title: '', severity: 'warning', header: '', body: '' },
+  }, {});
+  const content = sends[0].content;
+  assert.equal(content.header, undefined, 'no style header without a valid notice');
+  assert.equal(content.body.elements[0].tag, 'markdown');
+  assert.deepEqual(buttonsFromCard(content).length, 3);
+});
+
+test('Feishu declines a notification card when it cannot present one', async () => {
+  const sends = [];
+  const patches = [];
+  const handled = [];
+  const bridge = notificationBridge({ sends, patches, handled });
+  assert.equal(await bridge.sendProactiveCard(FEISHU_NOTICE_TARGET, {
+    text: '', actions: feishuNoticeActions(),
+  }, {}), null, 'no body, no card');
+  assert.equal(await bridge.sendProactiveCard(FEISHU_NOTICE_TARGET, {
+    text: '✅', actions: { notificationId: 'n', buttons: [] },
+  }, {}), null, 'no buttons, no card');
+  assert.equal(await bridge.sendProactiveCard({ kind: 'unknown', route: {} }, {
+    text: '✅', actions: feishuNoticeActions(),
+  }, {}), null, 'an unusable target keeps the plain-text path');
+  assert.equal(sends.length, 0);
 });

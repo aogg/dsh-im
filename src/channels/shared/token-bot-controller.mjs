@@ -247,6 +247,48 @@ export class TokenBotController {
     });
   }
 
+  /**
+   * Deliver one notification as the runtime's native card. Like
+   * `sendProactiveText`, but optional: a runtime without card support answers
+   * null instead of throwing, so the delivery adapter keeps falling back to
+   * plain text. Only a disconnected bot raises, because that failure is not a
+   * capability question.
+   */
+  async sendProactiveCard(botId, target, payload, options = {}) {
+    const config = this.#configStore.get(botId);
+    if (!config) throw new Error(`Unknown ${this.#descriptor.label} bot`);
+    return this.#withBotTransition(botId, async () => {
+      const runtime = this.#runtimes.get(botId);
+      if (!runtime?.status?.ready) {
+        const error = new Error(t('{label}机器人尚未连接', {
+          label: this.#descriptor.label,
+        }));
+        error.code = 'bot-not-connected';
+        throw error;
+      }
+      if (typeof runtime.sendProactiveCard !== 'function') return null;
+      return runtime.sendProactiveCard(target, payload, options);
+    });
+  }
+
+  /** Rewrite or retire one previously delivered notification card. */
+  async editProactiveCard(botId, target, cardRef, payload = {}, options = {}) {
+    const config = this.#configStore.get(botId);
+    if (!config) throw new Error(`Unknown ${this.#descriptor.label} bot`);
+    return this.#withBotTransition(botId, async () => {
+      const runtime = this.#runtimes.get(botId);
+      if (!runtime?.status?.ready) {
+        const error = new Error(t('{label}机器人尚未连接', {
+          label: this.#descriptor.label,
+        }));
+        error.code = 'bot-not-connected';
+        throw error;
+      }
+      if (typeof runtime.editProactiveCard !== 'function') return null;
+      return runtime.editProactiveCard(target, cardRef, payload, options);
+    });
+  }
+
   async presentSessionSyncApproval(botId, target, interaction, options = {}) {
     const config = this.#configStore.get(botId);
     if (!config) throw new Error(`Unknown ${this.#descriptor.label} bot`);

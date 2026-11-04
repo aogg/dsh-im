@@ -5,6 +5,10 @@ import { t } from '../../src/channels/shared/i18n.mjs';
 import { validateModelOptions } from '../../src/channels/shared/model-setting.mjs';
 import { workspaceMatchesBinding } from '../../src/channels/shared/workspace-binding.mjs';
 import { harnessQuestionText } from '../../src/channels/shared/harness-question.mjs';
+import {
+  normalizeNotificationActions,
+  notificationActionFallbackLine,
+} from '../../src/channels/shared/notification-actions.mjs';
 
 const BOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const TARGET_ID_PATTERN = /^[A-Za-z0-9._:@-]{1,128}$/;
@@ -55,6 +59,12 @@ const DELIVERY_ERROR_CODES = new Set([
   'history-unavailable',
   'thread-unavailable',
   'untrusted-source',
+  // Notification action buttons: a descriptor that failed validation, a
+  // callback button whose owner never registered, or a duplicate registration.
+  'action-provider-unknown',
+  'action-provider-exists',
+  'action-invalid',
+  'action-unsupported',
 ]);
 
 const SESSION_SYNC_METHODS = Object.freeze([
@@ -115,6 +125,27 @@ function cancellation(signal) {
   if (signal?.aborted) throw deliveryError('cancelled', 'Request cancelled');
 }
 
+/** 结构化通知允许的 severity；与卡片模板色一一对应。 */
+const NOTICE_SEVERITIES = new Set(['success', 'warning', 'info', 'stop', 'fatal']);
+
+/**
+ * 校验并规范化一条结构化通知（形状见 workspace-notifier 的 composeNotice）：
+ * `{ title, severity, header, body, banner? }` 全字符串，severity 必须命中枚举。
+ * 形状不合法返回 null——调用方据此按「没有 notice」投递纯文本，绝不让样式
+ * 问题把原本能成功的通知打失败（fail-closed 到历史行为）。
+ */
+function sanitizeNotice(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const { title, severity, header = '', body = '', banner } = value;
+  if (typeof title !== 'string' || !title.trim()) return null;
+  if (!NOTICE_SEVERITIES.has(severity)) return null;
+  if (typeof header !== 'string' || typeof body !== 'string') return null;
+  if (banner !== undefined && banner !== null && typeof banner !== 'string') return null;
+  const notice = { title, severity, header, body };
+  if (typeof banner === 'string' && banner) notice.banner = banner;
+  return notice;
+}
+
 function publicOperationError(error, fallback = 'delivery-failed') {
   if (error?.code === 'workspace-bot-not-found') {
     return deliveryError('unknown-bot', 'Unknown bot', { cause: error });
@@ -154,15 +185,22 @@ function questionNoticeText(interaction) {
 }
 
 /**
- * 结构化事件通知（超限分页用）的最小形状校验：noticeId 必须是非空且不含
- * 冒号的字符串（它会被拼进飞书分页动作值 `notice:<noticeId>:<chatId>:<page>`），
- * body 必须是字符串；title/header/severity 缺省时由渠道侧兜底。
+ * The plain-text body of a notification that could not be delivered as a card
+ * because the channel has no notification-card capability: the caller's text,
+ * byte-identical, plus the one uniform degraded action line (§4.7 of the
+ * notification-actions plan). Every degraded channel gets the same line from
+ * here, so the nine channels without keyboards cannot drift apart.
+ *
+ * Without actions — or when the buttons degrade to nothing (callback buttons
+ * have no text equivalent) — the text is returned untouched, which keeps a
+ * no-button notification byte-identical to the pre-actions send.
  */
-function wellFormedNotice(notice) {
-  if (!notice || typeof notice !== 'object' || Array.isArray(notice)) return false;
-  const noticeId = notice.noticeId;
-  return typeof noticeId === 'string' && noticeId && !noticeId.includes(':')
-    && typeof notice.body === 'string';
+function textWithActionFallback(text, actions) {
+  if (!actions) return text;
+  const line = notificationActionFallbackLine(actions.buttons, {
+    sessionId: typeof actions.sessionId === 'string' ? actions.sessionId : null,
+  });
+  return line === null ? text : `${text}\n\n${line}`;
 }
 
 export class DeliveryService {
@@ -170,8 +208,14 @@ export class DeliveryService {
   #unavailableSessionSyncChannels;
   #sessionOriginArchive;
   dsBot;
+  /**
+   * The process-wide notification action provider registry. Public on purpose:
+   * the channel controllers read it from `config.deliveryService` to dispatch
+   * presses back to the owning plugin, exactly like `dsBot` above.
+   */
+  actionProviders;
 
-  constructor({ unavailableSessionSyncChannels = [], dsBot, sessionOriginArchive = null } = {}) {
+  constructor({ unavailableSessionSyncChannels = [], dsBot, actionProviders = null, sessionOriginArchive = null } = {}) {
     if (!Array.isArray(unavailableSessionSyncChannels)
       || unavailableSessionSyncChannels.some((channel) => (
         typeof channel !== 'string' || !CHANNEL_PATTERN.test(channel)
@@ -180,9 +224,20 @@ export class DeliveryService {
     }
     this.#unavailableSessionSyncChannels = new Set(unavailableSessionSyncChannels);
     this.dsBot = dsBot;
+    this.actionProviders = actionProviders;
     // 会话来源档案（bot-session-registry）：聊天切走、活绑定消失后的反查兜底。
     // 缺省 null 只丢「按来源回投提问」这一增强，其余行为完全不变。
     this.#sessionOriginArchive = sessionOriginArchive;
+  }
+
+  /**
+   * Attach the durable session-origin archive (bot-session-registry) after
+   * construction. The Host installs the registry on the channel activation
+   * context, which runs after the delivery service exists; until the archive
+   * is attached the service behaves exactly as if none were configured.
+   */
+  attachSessionOriginArchive(archive) {
+    this.#sessionOriginArchive = archive && typeof archive === 'object' ? archive : null;
   }
 
   async listDsBotSessions() {
@@ -681,7 +736,19 @@ export class DeliveryService {
     return matches;
   }
 
-  async sendWorkspaceNotice(botId, target, text, { signal, format = 'plain', notice = null } = {}) {
+  /**
+   * Send one workspace notice as a proactive message. `text` is always the flat
+   * notification (every channel receives it verbatim), while the optional
+   * structured `notice` rides along in the adapter options so a channel that
+   * can render severity styling (Feishu) uses it; a valid `noticeId` travels
+   * inside the notice so the same channel can turn an oversized body into its
+   * interactive pagination card. The optional `actions` list lets a
+   * card-capable channel carry buttons; both travel in the same send.
+   * An invalid shape is ignored rather than failing the delivery.
+   */
+  async sendWorkspaceNotice(botId, target, text, {
+    signal, format = 'plain', notice = null, actions,
+  } = {}) {
     const id = botIdOf(botId);
     if (typeof text !== 'string' || !text.trim()) throw deliveryError('bad-request', 'Invalid notice text');
     cancellation(signal);
@@ -694,14 +761,37 @@ export class DeliveryService {
       route: structuredClone(target?.route),
     });
     this.#assertRegistered(registration);
+    const styledNotice = sanitizeNotice(notice);
+    // 分页需要 noticeId（拼进飞书翻页动作值）：形状合法才透传，绝不打断
+    // 原本一定成功的纯文本/样式卡投递；无合法 noticeId 时样式卡仍是单页卡。
+    if (styledNotice && typeof notice?.noticeId === 'string'
+      && notice.noticeId && !notice.noticeId.includes(':')) {
+      styledNotice.noticeId = notice.noticeId;
+    }
+    // Actions are validated before anything is sent, so a caller never learns
+    // about a rejected button after its notice already went out as plain text.
+    const normalizedActions = this.#normalizeActions(actions);
+
     try {
-      const result = await adapter.sendText(id, normalized, text, {
+      if (normalizedActions) {
+        // notice 与 actions 同一张卡：飞书据此渲染「样式卡 + 按钮」。
+        const card = await this.#sendProactiveCardVia(registration.adapter, id, normalized, text, {
+          signal, format, actions: normalizedActions, notice: styledNotice,
+        });
+        if (card) return { sent: true };
+      }
+      // No card on this channel (or the card declined): the text keeps the
+      // caller's bytes and gains the shared degraded action line. A card send
+      // failure that throws is not retried here — the channel already retired
+      // its nonce and the existing error path stays exactly as it was.
+      const body = textWithActionFallback(text, normalizedActions);
+      const result = await adapter.sendText(id, normalized, body, {
         signal,
         ...(format === 'markdown' ? { format } : {}),
-        // 结构化通知（noticeId/title/header/body/severity）只随 markdown 下发，
-        // 支持的渠道（飞书）据此做超限分页卡；形状不对时按无 notice 处理，
-        // 绝不让坏结构打断原本一定成功的纯文本投递。
-        ...(format === 'markdown' && wellFormedNotice(notice) ? { notice } : {}),
+        // 结构化通知（noticeId/title/header/body/severity/banner）只随
+        // markdown 下发，支持的渠道（飞书）据此渲染样式卡与超限分页卡；
+        // 形状不对时按无 notice 处理。
+        ...(styledNotice ? { notice: styledNotice } : {}),
       });
       if (result === false || result?.sent === false) throw deliveryError('delivery-failed');
       return { sent: true };
@@ -770,6 +860,21 @@ export class DeliveryService {
       described = await this.describeConversation(sessionId);
     } catch {
       described = null;
+    }
+    // 1.5) 同步目标已覆盖即让位：这条会话的活绑定聊天就是一个已开启会话同步
+    //      的私聊时，同步步骤刚刚在同一聊天尝试过呈现（无论成败）。来源回投
+    //      只会把同一张卡对这个聊天再发一遍（同步卡与来源卡的 key 不同，桥
+    //      内的每 key 单 pending 去重拦不住它），所以这里直接 false，把去重
+    //      收敛在投递编排层——同一聊天始终只有一次呈现机会。
+    if (described) {
+      let synced = [];
+      try {
+        synced = await this.listSessionSyncTargets(sessionId);
+      } catch {
+        synced = [];
+      }
+      if (signal?.aborted) return false;
+      if (synced.some((target) => target.botId === described.botId)) return false;
     }
     // 2) 档案反查：聊天已切走（活绑定消失）时回退到绑定/采纳成功时记下的
     //    来源档案。档案只是「曾经绑定在这里」的记忆，可能已过期——渠道层会
@@ -948,7 +1053,7 @@ export class DeliveryService {
     catch (error) { throw publicOperationError(error); }
   }
 
-  async sendChecked(botId, targetId, text, { expectedFingerprint, expectedTargetDigest, signal, format = 'plain', receipt = false } = {}) {
+  async sendChecked(botId, targetId, text, { expectedFingerprint, expectedTargetDigest, signal, format = 'plain', receipt = false, actions } = {}) {
     const id = botIdOf(botId);
     const key = targetIdOf(targetId);
     if (typeof text !== 'string' || !text.trim() || !['plain', 'markdown'].includes(format) || typeof receipt !== 'boolean'
@@ -960,6 +1065,7 @@ export class DeliveryService {
     const { adapter } = registration;
     if (typeof adapter.describeAccount !== 'function') throw deliveryError('capability-unavailable');
     this.#assertRegistered(registration);
+    const normalizedActions = this.#normalizeActions(actions);
     try {
       const candidates = await adapter.listTargets(id);
       const saved = candidates.find((target) => target?.targetId === key);
@@ -982,7 +1088,22 @@ export class DeliveryService {
         this.#assertRegistered(registration);
       };
       beforeSend();
-      const result = await adapter.sendText(id, target, text, { signal, expectedFingerprint, beforeSend,
+      if (normalizedActions) {
+        const card = await this.#sendProactiveCardVia(adapter, id, target, text, {
+          signal, format, actions: normalizedActions,
+        });
+        if (card) {
+          if (!receipt) return { sent: true };
+          // The receipt's messageId is the card message's id (§5.1); without
+          // one the send is acknowledged but its result stays unknown.
+          if (!card.receipt) throw deliveryError('send-result-unknown');
+          return { sent: true, receipt: card.receipt };
+        }
+        // No card capability on this channel: fall through to the plain-text
+        // path below, which appends the shared degraded action line.
+      }
+      const body = textWithActionFallback(text, normalizedActions);
+      const result = await adapter.sendText(id, target, body, { signal, expectedFingerprint, beforeSend,
         ...(receipt ? { receipt: true } : {}),
         ...(format === 'markdown' ? { format } : {}) });
       if (!receipt) return { sent: true };
@@ -994,7 +1115,7 @@ export class DeliveryService {
     } catch (error) { throw publicOperationError(error); }
   }
 
-  async send(botId, targetIdOrDraft, text, { signal, format = 'plain' } = {}) {
+  async send(botId, targetIdOrDraft, text, { signal, format = 'plain', actions } = {}) {
     const id = botIdOf(botId);
     const targetKey = typeof targetIdOrDraft === 'string'
       ? targetIdOf(targetIdOrDraft)
@@ -1008,6 +1129,7 @@ export class DeliveryService {
     }
     cancellation(signal);
     const adapter = await this.#adapterFor(id);
+    const normalizedActions = this.#normalizeActions(actions);
     try {
       let target;
       if (draft) {
@@ -1019,7 +1141,13 @@ export class DeliveryService {
         if (!target) throw deliveryError('unknown-target', 'Unknown target');
       }
       cancellation(signal);
-      await adapter.sendText(id, target, text, {
+      if (normalizedActions) {
+        const card = await this.#sendProactiveCardVia(adapter, id, target, text, {
+          signal, format, actions: normalizedActions,
+        });
+        if (card) return { sent: true };
+      }
+      await adapter.sendText(id, target, textWithActionFallback(text, normalizedActions), {
         signal,
         ...(format === 'markdown' ? { format } : {}),
       });
@@ -1030,6 +1158,52 @@ export class DeliveryService {
       }
       throw publicOperationError(error);
     }
+  }
+
+  /** Validate an `actions` option; undefined/null means "no buttons". */
+  #normalizeActions(actions) {
+    if (actions === undefined || actions === null) return null;
+    return normalizeNotificationActions(actions, {
+      hasProvider: (owner) => this.actionProviders?.has(owner) === true,
+    });
+  }
+
+  /**
+   * Send one notification as a native card through the adapter's optional
+   * `sendProactiveCard`. Returns null — never throws — when the channel
+   * cannot carry a card, so the caller falls back to the exact plain-text
+   * path it used before actions existed.
+   */
+  async #sendProactiveCardVia(adapter, botId, target, text, {
+    signal, format, actions, notice = null,
+  }) {
+    if (typeof adapter.sendProactiveCard !== 'function') return null;
+    const result = await adapter.sendProactiveCard(botId, target, {
+      text,
+      actions,
+      notificationId: actions.notificationId,
+      sessionId: actions.sessionId ?? null,
+      conversationKey: null,
+      // 结构化通知与按钮同卡：渠道有样式能力时渲染 severity 样式卡 + 按钮，
+      // 没有样式能力时仍按按钮卡渲染（notice 被忽略）。
+      ...(notice ? { notice } : {}),
+    }, {
+      signal,
+      ...(format === 'markdown' ? { format } : {}),
+      ...(notice ? { notice } : {}),
+    });
+    if (!result || result.sent !== true) return null;
+    const messageId = typeof result.messageId === 'string' || typeof result.messageId === 'number'
+      ? String(result.messageId) : null;
+    const conversationId = typeof target?.route === 'object' && target.route !== null
+      ? Object.values(target.route).find((value) => typeof value === 'string' && value) ?? null
+      : null;
+    return {
+      sent: true,
+      ...(messageId && conversationId ? {
+        receipt: { version: 1, messageId, conversationId },
+      } : {}),
+    };
   }
 
   async #checkedRegistrationFor(botId) {

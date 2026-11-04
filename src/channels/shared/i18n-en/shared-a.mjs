@@ -241,6 +241,10 @@ export default {
     'The {label} connection is not ready. The plugin will retry automatically',
   '{label}连接当前离线': 'The {label} connection is currently offline',
   '已开启新会话。请发送你的问题。': 'A new session has started. Please send your question.',
+  '当前有等待回答的问题或待审批的请求，请先作答或审批；要放弃请发送 /stop 后再发 /new。':
+    'A question or an approval request is waiting for an answer. Reply or approve it first; to abandon it, send /stop and then /new.',
+  '旧会话的任务仍在继续运行，结果会回到旧会话；本聊天的新消息将从新会话开始。':
+    "The previous session's task is still running and its results will return to the previous session; new messages in this chat will start from the new session.",
   '正在使用{name}…': 'Using {name}…',
   '已停止。': 'Stopped.',
   '请用文字回答当前问题。': 'Please answer the current question with text.',

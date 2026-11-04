@@ -398,6 +398,12 @@ export async function createProductionController(ctx, config = {}, internals = {
         voice: voiceSource,
         sessionSyncTargetsFor: sessionSyncTargetsFor,
         runningSessionsFor: runningSessionsFor,
+        // Notification action presses resolve their owner through the one
+        // process-wide provider registry the Host plugin created. Without a
+        // registry the press answers "provider unknown" instead of guessing.
+        resolveNotificationProvider: (owner) => (
+          config.deliveryService?.actionProviders?.get?.(owner) ?? null
+        ),
         ownerOpenIds: botConfig.ownerOpenIds ?? [botConfig.ownerOpenId],
         harness: workspaceScope.harness,
         state: workspaceScope.state,

@@ -332,10 +332,15 @@ function sessionSyncView(channel, target, sessions, configured) {
  * map through the shared suggestion table; thread / managed-topic keys carry a
  * topic dimension no proactive send can address, so they fall back to their
  * chat scope — the topic root may be gone, but the chat itself stays reachable.
+ * The returned `conversationKey` is that chat-scope key, and it doubles as the
+ * bridge pending key: the message pipeline derives the same key from every
+ * message in the chat, so plain-text answers route back to the pending, and the
+ * bridge's one-pending-per-key guard keeps one question card per chat across
+ * routes and sessions.
  */
 function originConversationTarget(channel, conversationKey) {
   const direct = deliverySuggestionFromConversationKey(channel, conversationKey);
-  if (direct) return { targetId: '__origin__', ...direct };
+  if (direct) return { targetId: '__origin__', conversationKey, ...direct };
   if (typeof conversationKey !== 'string' || !conversationKey) return null;
   // 与飞书 message-utils 的 conversationScopeOfKey 同语义：去掉最后一段
   // `:thread:` / `:managed:` 话题维度，只保留聊天 scope。
@@ -346,7 +351,7 @@ function originConversationTarget(channel, conversationKey) {
     : null;
   if (!scope) return null;
   const scoped = deliverySuggestionFromConversationKey(channel, scope);
-  return scoped ? { targetId: '__origin__', ...scoped } : null;
+  return scoped ? { targetId: '__origin__', conversationKey: scope, ...scoped } : null;
 }
 
 /** Bind one channel's existing workspace store and unwrapped controller to DeliveryService. */
@@ -584,9 +589,14 @@ export function createDeliveryAdapter({
       if (typeof coreController.presentSessionSyncQuestion !== 'function') return false;
       return coreController.presentSessionSyncQuestion(botId, target, interaction, {
         ...options,
+        // 默认 pending key = 该聊天的会话 scope key（去掉话题维度）：消息管线
+        // 对这个聊天里的每条消息推导出同一个 key，成员/收件人的文字作答才能
+        // 路由回这道题；桥内每 key 单 pending 的守卫也据此保证同一聊天一次
+        // 只有一张提问卡（来源/会话同步/回合提问彼此互斥）。调用方显式传
+        // key 时仍以调用方为准。
         key: typeof options.key === 'string' && options.key
           ? options.key
-          : `origin:${conversation.conversationKey}`,
+          : target.conversationKey,
       });
     },
     createTarget: (botId, target) => workspaces.createDeliveryTarget(
@@ -598,6 +608,26 @@ export function createDeliveryAdapter({
       normalizeDeliveryTarget(channel, replacement, { targetIdRequired: false }),
     ),
     deleteTarget: (botId, targetId) => workspaces.deleteDeliveryTarget(botId, targetId),
+    /**
+     * Forward a proactive text to the channel controller. `options` is passed
+     * through untranslated: `format` selects Markdown, an optional structured
+     * `notice` ({ title, severity, header, body, banner? }) lets a capable
+     * channel (Feishu) render severity styling, and an optional `actions`
+     * list rides along for channels that can carry buttons; channels that do
+     * not know either receive the same flat `text` as before.
+     */
+    async sendProactiveCard(botId, target, payload, options = {}) {
+      if (typeof coreController.sendProactiveCard !== 'function') return null;
+      const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
+      return coreController.sendProactiveCard(botId, normalized, payload, options);
+    },
+    /** Rewrite or retire one previously delivered notification card. */
+    async editProactiveCard(botId, target, cardRef, payload = {}, options = {}) {
+      if (typeof coreController.editProactiveCard !== 'function') return null;
+      const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
+      return coreController.editProactiveCard(botId, normalized, cardRef, payload, options);
+    },
+
     async sendText(botId, target, text, options = {}) {
       const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
       if (typeof coreController.sendProactiveText !== 'function') {
