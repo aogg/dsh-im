@@ -441,7 +441,20 @@ export function menuCard(ctx) {
     // Keep the compact menu within Feishu select limits; hidden models stay
     // reachable via the trailing "more" sentinel that opens the dedicated
     // model card with the complete catalog.
-    const { options: windowModels, hidden: hiddenModels } = selectWindow(flat);
+    let { options: windowModels, hidden: hiddenModels } = selectWindow(flat);
+    // 当前（记忆）模型落在窗口外时把它置顶，收起态才能显示默认选中项（与会话/
+    // 工作区下拉同一保位思路）：线上目录第一个 provider 就可能挂几十个模型，
+    // select 只保留前 FEISHU_SELECT_MAX_OPTIONS-1+哨兵项，不置顶则
+    // initial_index 落空、下拉只剩「切换模型」占位文本。目录 id 组成是
+    // `${group.id}/${model.id}`，而目录的 group.id 就是 provider id，所以
+    // 命中失败只有「窗口裁剪」一种原因。已在窗口内时保持原序不动。
+    if (curModelId && flat.some((opt) => opt.id === curModelId)
+      && !windowModels.some((opt) => opt.id === curModelId)) {
+      ({ options: windowModels, hidden: hiddenModels } = selectWindow([
+        flat.find((opt) => opt.id === curModelId),
+        ...flat.filter((opt) => opt.id !== curModelId),
+      ]));
+    }
     const setModelOptions = windowModels.map((opt) => ({
       text: { tag: 'plain_text', content: `${opt.id === curModelId ? '✓ ' : ''}${opt.name}` },
       value: opt.id,
