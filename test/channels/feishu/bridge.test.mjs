@@ -169,7 +169,7 @@ test('English Feishu status responses contain no bridge-level Chinese fallbacks'
   }
 });
 
-test('text new-session waits until the active turn is finished before clearing the binding', async () => {
+test('busy /new unbinds at once while the old turn keeps delivering into the old session', async () => {
   const fixture = stateFixture([['p2p:ou_owner', 'session-active']]);
   const started = deferred();
   const release = deferred();
@@ -193,12 +193,19 @@ test('text new-session waits until the active turn is finished before clearing t
     senderOpenId: 'ou_owner',
   }));
   await started.promise;
+  // 5.8.8「运行中放行 /new」：忙时立即解绑并暂存待用标题，旧任务不被停止，
+  // 其结果照常回到旧会话；回执前置旧会话继续运行的说明。
   await bridge.accept(event('new-while-active', '/new', { senderOpenId: 'ou_owner' }));
-  assert.equal(fixture.sessions.get('p2p:ou_owner'), 'session-active');
-  assert.match(sent.at(-1), /当前任务仍在运行/);
+  assert.equal(fixture.sessions.has('p2p:ou_owner'), false, 'the binding clears immediately');
+  assert.ok(
+    sent.some((text) => typeof text === 'string' && text.includes('旧会话的任务仍在继续运行')),
+    'the receipt explains the old session keeps running',
+  );
 
   release.resolve();
   await turn;
+  assert.equal(sent.at(-1), 'task finished', 'the old turn still delivers into the old session');
+
   await bridge.accept(event('new-after-active', '/new', { senderOpenId: 'ou_owner' }));
   assert.equal(fixture.sessions.has('p2p:ou_owner'), false);
 });
@@ -5760,7 +5767,6 @@ test('numeric new-session clears an idle binding without starting a turn', async
   assert.equal(fixture.state.sessionFor('p2p:ou_user'), null);
   assert.equal(askCalls, 0);
   const replies = sent.filter(({ msgType }) => msgType === 'text').map(({ content }) => JSON.parse(content).text);
-  console.log('DEBUG-REPLIES', JSON.stringify(replies));
   assert.ok(replies.includes('已开启全新 Harness 会话。'));
   assert.equal(replies.some((text) => text.includes('当前任务仍在运行')), false);
 });
@@ -6035,7 +6041,7 @@ test('new menu feedback reflects an unbound session after a persistence failure'
   assert.doesNotMatch(JSON.stringify(failed), /private-persistence-detail|已执行：新会话|新会话未开启/);
 });
 
-test('new menu action does not reset a task that starts while processing feedback is delayed', async () => {
+test('new menu action unbinds at once even when a task started while processing feedback is delayed', async () => {
   const fixture = stateFixture([['p2p:ou_owner', 'session-active']]);
   const sent = [];
   const patches = [];
@@ -6044,7 +6050,10 @@ test('new menu action does not reset a task that starts while processing feedbac
   const taskReady = deferred();
   const releaseTask = deferred();
   let clearCalls = 0;
-  fixture.state.clearSession = async () => { clearCalls += 1; };
+  fixture.state.clearSession = async () => {
+    clearCalls += 1;
+    fixture.sessions.delete('p2p:ou_owner');
+  };
   const bridge = new FeishuHarnessBridge({
     client: cardClient(async (outgoing) => sent.push(outgoing), async (request) => {
       patches.push(request);
@@ -6071,9 +6080,14 @@ test('new menu action does not reset a task that starts while processing feedbac
     await taskReady.promise;
     releasePatch.resolve();
     await click;
-    assert.equal(clearCalls, 0);
-    assert.equal(fixture.state.sessionFor('p2p:ou_owner'), 'session-active');
-    assert.match(patches.at(-1).data.content, /当前任务仍在运行/);
+    // 5.8.8「运行中放行 /new」：菜单「新会话」忙时同样立即解绑，旧任务不被
+    // 重置，其结果照常回到旧会话；回执前置旧会话继续运行的说明。
+    assert.equal(clearCalls, 1, 'the reset lands immediately even with a running task');
+    assert.equal(fixture.state.sessionFor('p2p:ou_owner'), null);
+    assert.match(
+      String(sent.at(-1)?.content ?? ''),
+      /旧会话的任务仍在继续运行/,
+    );
   } finally {
     releasePatch.resolve();
     releaseTask.resolve();
@@ -14459,7 +14473,7 @@ test('a host-origin question in a managed topic threads its card into the topic'
   const { bridge, replies, creates, interaction } = originTopicQuestionFixture();
   const presented = await bridge.presentSessionSyncQuestion(interaction, {
     ...GROUP_MANAGED_TOPIC_CONTEXT,
-  });
+  }, { completion: new Promise(() => {}) });
   assert.equal(presented, true, 'the pending question must be registered');
   assert.equal(replies.length, 1, 'the card must be a reply, not a fresh group message');
   assert.equal(creates.length, 0);
@@ -14475,7 +14489,7 @@ test('a text answer typed inside the managed topic answers the origin question',
   interaction.respond = async (result) => responses.push(result);
   const presented = await bridge.presentSessionSyncQuestion(interaction, {
     ...GROUP_MANAGED_TOPIC_CONTEXT,
-  });
+  }, { completion: new Promise(() => {}) });
   assert.equal(presented, true);
   assert.equal(replies.length, 1);
   // 话题内的文字回复按消息管线推导出同一个托管键，直接命中 pending：
@@ -14500,7 +14514,7 @@ test('a host-origin question in a registered thread anchors its card at the reco
     chatId: 'oc_group', receiveIdType: 'chat_id', requiresMention: false,
     topicKey: 'group:oc_group:thread:omt_reg',
     topicThreadId: 'omt_reg',
-  });
+  }, { completion: new Promise(() => {}) });
   assert.equal(presented, true);
   assert.equal(replies.length, 1);
   assert.equal(replies[0].path.message_id, 'om_reg_root');
@@ -14516,7 +14530,7 @@ test('a host-origin question without a resolvable topic anchor degrades to the c
     chatId: 'oc_group', receiveIdType: 'chat_id', requiresMention: false,
     topicKey: 'group:oc_group:thread:omt_unknown',
     topicThreadId: 'omt_unknown',
-  });
+  }, { completion: new Promise(() => {}) });
   assert.equal(presented, true);
   assert.equal(replies.length, 0, 'no anchor, no guess');
   assert.equal(creates.length, 1);
@@ -14531,7 +14545,7 @@ test('a host-origin question in a p2p managed topic threads its card in the DM',
     chatId: 'ou_user', receiveIdType: 'open_id', requiresMention: false,
     topicKey: 'p2p:ou_user:managed:om_dm_root',
     topicRootMessageId: 'om_dm_root',
-  });
+  }, { completion: new Promise(() => {}) });
   assert.equal(presented, true);
   assert.equal(replies.length, 1, 'the DM card must anchor on the managed root');
   assert.equal(replies[0].path.message_id, 'om_dm_root');
@@ -14545,7 +14559,7 @@ test('a plain session-sync DM question still presents without topic anchoring', 
     key: 'p2p:ou_user',
     actor: 'ou_user',
     chatId: 'ou_user', receiveIdType: 'open_id', requiresMention: false,
-  });
+  }, { completion: new Promise(() => {}) });
   assert.equal(presented, true);
   assert.equal(replies.length, 0, 'no origin anchor, no threaded reply');
   assert.equal(creates.length, 1);
