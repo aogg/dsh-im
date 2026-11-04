@@ -4,7 +4,10 @@ import { COMPETITIVE_APPROVAL_CHANNELS } from '../../src/channels/shared/harness
 import { t } from '../../src/channels/shared/i18n.mjs';
 import { workspaceMatchesBinding } from '../../src/channels/shared/workspace-binding.mjs';
 import { harnessQuestionText } from '../../src/channels/shared/harness-question.mjs';
-import { normalizeNotificationActions } from '../../src/channels/shared/notification-actions.mjs';
+import {
+  normalizeNotificationActions,
+  notificationActionFallbackLine,
+} from '../../src/channels/shared/notification-actions.mjs';
 
 const BOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const TARGET_ID_PATTERN = /^[A-Za-z0-9._:@-]{1,128}$/;
@@ -156,6 +159,25 @@ function questionNoticeText(interaction) {
   const first = questions[0];
   if (!first) return t('本会话有问题等待回答，请在桌面端回答。');
   return harnessQuestionText(first, 0, questions.length, { hasButtons: false });
+}
+
+/**
+ * The plain-text body of a notification that could not be delivered as a card
+ * because the channel has no notification-card capability: the caller's text,
+ * byte-identical, plus the one uniform degraded action line (§4.7 of the
+ * notification-actions plan). Every degraded channel gets the same line from
+ * here, so the nine channels without keyboards cannot drift apart.
+ *
+ * Without actions — or when the buttons degrade to nothing (callback buttons
+ * have no text equivalent) — the text is returned untouched, which keeps a
+ * no-button notification byte-identical to the pre-actions send.
+ */
+function textWithActionFallback(text, actions) {
+  if (!actions) return text;
+  const line = notificationActionFallbackLine(actions.buttons, {
+    sessionId: typeof actions.sessionId === 'string' ? actions.sessionId : null,
+  });
+  return line === null ? text : `${text}\n\n${line}`;
 }
 
 export class DeliveryService {
@@ -666,7 +688,12 @@ export class DeliveryService {
         });
         if (card) return { sent: true };
       }
-      const result = await adapter.sendText(id, normalized, text, {
+      // No card on this channel (or the card declined): the text keeps the
+      // caller's bytes and gains the shared degraded action line. A card send
+      // failure that throws is not retried here — the channel already retired
+      // its nonce and the existing error path stays exactly as it was.
+      const body = textWithActionFallback(text, normalizedActions);
+      const result = await adapter.sendText(id, normalized, body, {
         signal,
         ...(format === 'markdown' ? { format } : {}),
       });
@@ -880,10 +907,11 @@ export class DeliveryService {
           if (!card.receipt) throw deliveryError('send-result-unknown');
           return { sent: true, receipt: card.receipt };
         }
-        // No card capability on this channel: fall through to the exact
-        // plain-text path below, unchanged.
+        // No card capability on this channel: fall through to the plain-text
+        // path below, which appends the shared degraded action line.
       }
-      const result = await adapter.sendText(id, target, text, { signal, expectedFingerprint, beforeSend,
+      const body = textWithActionFallback(text, normalizedActions);
+      const result = await adapter.sendText(id, target, body, { signal, expectedFingerprint, beforeSend,
         ...(receipt ? { receipt: true } : {}),
         ...(format === 'markdown' ? { format } : {}) });
       if (!receipt) return { sent: true };
@@ -927,7 +955,7 @@ export class DeliveryService {
         });
         if (card) return { sent: true };
       }
-      await adapter.sendText(id, target, text, {
+      await adapter.sendText(id, target, textWithActionFallback(text, normalizedActions), {
         signal,
         ...(format === 'markdown' ? { format } : {}),
       });
