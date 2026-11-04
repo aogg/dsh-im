@@ -171,15 +171,22 @@ export class ActionCardRegistry {
   /**
    * Register one presentation. Issuing a new card in the same conversation
    * retires the previous live one — one conversation shows one working card.
+   *
+   * `supersede: false` keeps earlier live cards of the conversation clickable.
+   * Approvals need the replacement (one pending decision per conversation), but
+   * notifications do not: two completed-turn notices in a row must both stay
+   * pressable, so their cards opt out and rely on TTL and capacity instead.
    */
-  issue({ conversationKey, kind = '', payload = {}, ttlMs } = {}) {
+  issue({ conversationKey, kind = '', payload = {}, ttlMs, supersede = true } = {}) {
     const key = typeof conversationKey === 'string' ? conversationKey.trim() : '';
     if (!key) throw new TypeError('An action card requires a conversation key');
     const now = this.#now();
     const lifetime = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : this.#ttlMs;
     // Drop long-dead cards so TTL memory is reclaimed even when presses stop.
     this.purge();
-    this.revokeConversation(key, { status: ACTION_CARD_STATUS.SUPERSEDED });
+    if (supersede !== false) {
+      this.revokeConversation(key, { status: ACTION_CARD_STATUS.SUPERSEDED });
+    }
 
     let nonce = null;
     for (let attempt = 0; attempt < 8; attempt += 1) {

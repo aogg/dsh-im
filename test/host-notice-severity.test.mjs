@@ -282,13 +282,29 @@ test('host event delivery carries the structured notice beside the flat text', a
   assert.equal(sends[0].botId, 'bot_one');
   assert.equal(sends[0].targetId, 'tgt_one');
   assert.equal(sends[0].text, crash.text);
-  assert.deepEqual(sends[0].options, { format: 'markdown', notice: crash.notice });
+  // 5.8.6 合并：notice（severity 样式卡）与 actions（通知操作按钮）在同一份
+  // 投递选项里并存；崩溃通知按 §4.3 只带 status/menu 导航按钮。
+  const options = sends[0].options;
+  assert.equal(options.format, 'markdown');
+  assert.deepEqual(options.notice, crash.notice);
+  assert.deepEqual(
+    options.actions.buttons.map((button) => button.id),
+    ['status', 'menu'],
+  );
+  assert.equal(typeof options.actions.notificationId, 'string');
 
-  // 没有 notice 时保持历史选项：只有 format，不额外注入 notice 键。
+  // 没有 notice 时保持历史选项：不额外注入 notice 键（启动通知仍带内置按钮）。
   sends.length = 0;
   await sendHostEventNotice(service, 'startup', startupNoticeText(FIXED), { logger: QUIET });
-  assert.deepEqual(sends[0].options, { format: 'markdown' });
+  assert.equal(sends[0].options.format, 'markdown');
   assert.equal(Object.hasOwn(sends[0].options, 'notice'), false);
+
+  // 既没有 notice 也没有按钮的宿主事件（shutdown）保持最小历史形状。
+  sends.length = 0;
+  await sendHostEventNotice(service, 'shutdown', shutdownNoticeText(FIXED), {
+    logger: QUIET, notice: null,
+  });
+  assert.deepEqual(sends[0].options, { format: 'markdown' });
 });
 
 test('crash reconciliation sends the fatal notice with its banner through the lifecycle', async (t) => {

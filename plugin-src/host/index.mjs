@@ -34,6 +34,7 @@ import { installSessionTitlePrefix } from './session-title-prefix.mjs';
 import { installBotSessionRegistry } from './bot-session-registry.mjs';
 import { installBotSessionsRpc } from './bot-sessions-rpc.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
+import { createNotificationActionProviders } from './notification-action-providers.mjs';
 
 export const name = 'dsh-im-host';
 export const inject = [
@@ -112,6 +113,9 @@ export function createImHostPlugin(internals = {}) {
       const deliveryService = makeDeliveryService({
         unavailableSessionSyncChannels: unavailableSessionSyncChannels.map((channel) => channel === 'wecomApp' ? 'wecom-app' : channel),
         dsBot: createDsBotClient(ctx),
+        // One registry per process: provider ids are unique across channels,
+        // and presses from any channel resolve their owner through it.
+        actionProviders: createNotificationActionProviders(),
       });
       /** Sessions already reported, so the log stays one line per session. */
       const describedSessions = new Set();
@@ -133,6 +137,10 @@ export function createImHostPlugin(internals = {}) {
           contractVersion: 1,
           receiptVersion: 1,
           inboundVersion: 1,
+          // Additive capability marker for the notification action buttons
+          // (same pattern as receiptVersion/inboundVersion): consumers check
+          // `actionVersion === 1` before using the members below.
+          actionVersion: 1,
           consumeInbound: (botId, options) => deliveryService.consumeInbound(botId, options),
           historyChecked: (botId, route, query, options) => deliveryService.historyChecked(botId, route, query, options),
           replyChecked: (botId, route, text, options) => deliveryService.replyChecked(botId, route, text, options),
@@ -148,6 +156,8 @@ export function createImHostPlugin(internals = {}) {
           listTargets: async (botId) => (await deliveryService.listTargets(botId)).targets,
           createTarget: (botId, target) => deliveryService.createTarget(botId, target),
           listBots: () => deliveryService.listBots(),
+          registerActionProvider: (provider) => deliveryService.actionProviders.register(provider),
+          listActionProviders: () => deliveryService.actionProviders.list(),
         }));
       }
       // The notification infrastructure must never wait behind the channel
@@ -175,6 +185,11 @@ export function createImHostPlugin(internals = {}) {
             logger: notificationLogger,
             inputScope: ctx.root ?? ctx,
             guard,
+            // Phase 2 collection: the process-wide provider registry lives on
+            // the delivery service; the optional config overrides the 400ms
+            // resolve budget.
+            actionProviders: deliveryService.actionProviders,
+            notificationActions: config.notificationActions ?? null,
           });
           // The Host question waterfall reaches the notifier through the
           // service, which is created before the channels and stays the same
@@ -183,13 +198,24 @@ export function createImHostPlugin(internals = {}) {
           // Host lifecycle: crash reconciliation reads the previous boot's
           // heartbeat (and clean-exit marker) before this boot writes its own,
           // then the heartbeat proves liveness and SIGTERM/SIGINT send the
-          // stop notice under a hard ceiling.
-          startHostLifecycle(ctx, deliveryService, { logger: notificationLogger, config, guard });
+          // stop notice under a hard ceiling. The registry rides along so the
+          // crash notice goes through the same button collector; host events
+          // still never call a provider (§4.3).
+          startHostLifecycle(ctx, deliveryService, {
+            logger: notificationLogger,
+            config,
+            guard,
+            actionProviders: deliveryService.actionProviders,
+          });
           // Best-effort one-shot: a freshly booted DSH host may greet the bots
           // that checked the startup event. Fire-and-forget; it never throws —
           // the outer catch only keeps an unexpected rejection from becoming
           // an unhandled one.
-          startStartupNotice(deliveryService, { logger: notificationLogger, guard })
+          startStartupNotice(deliveryService, {
+            logger: notificationLogger,
+            guard,
+            actionProviders: deliveryService.actionProviders,
+          })
             .catch((error) => notificationLogger.warn?.(
               `[dsh-im] startup notice failed unexpectedly [${error?.code ?? error?.name}]`,
             ));

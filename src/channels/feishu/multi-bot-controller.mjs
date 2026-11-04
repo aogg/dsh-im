@@ -719,6 +719,45 @@ export class MultiBotDshFeishuController {
     });
   }
 
+  /**
+   * Deliver one notification as the bot's native card. Optional by contract:
+   * a runtime without card support answers null so the delivery layer keeps
+   * falling back to plain markdown; only a disconnected bot raises, because
+   * that failure is not a capability question.
+   */
+  async sendProactiveCard(botId, target, payload = {}, options = {}) {
+    this.#assertOpen();
+    return this.#withBotTransition(botId, async () => {
+      this.#assertOpen();
+      this.#requireBot(botId);
+      const runtime = this.#runtimes.get(botId);
+      if (!isConnected(connectionStatus(runtime))
+        || typeof runtime.sendProactiveCard !== 'function') {
+        const error = new Error('飞书机器人尚未连接');
+        error.code = 'bot-not-connected';
+        throw error;
+      }
+      return runtime.sendProactiveCard(target, payload, options);
+    });
+  }
+
+  /** Rewrite or retire one previously delivered notification card. */
+  async editProactiveCard(botId, target, cardRef, payload = {}, options = {}) {
+    this.#assertOpen();
+    return this.#withBotTransition(botId, async () => {
+      this.#assertOpen();
+      this.#requireBot(botId);
+      const runtime = this.#runtimes.get(botId);
+      if (!isConnected(connectionStatus(runtime))) {
+        const error = new Error('飞书机器人尚未连接');
+        error.code = 'bot-not-connected';
+        throw error;
+      }
+      if (typeof runtime.editProactiveCard !== 'function') return null;
+      return runtime.editProactiveCard(target, cardRef, payload, options);
+    });
+  }
+
   async presentSessionSyncApproval(botId, target, interaction, options = {}) {
     this.#assertOpen();
     return this.#withBotTransition(botId, async () => {

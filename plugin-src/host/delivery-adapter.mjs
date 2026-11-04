@@ -550,11 +550,24 @@ export function createDeliveryAdapter({
     deleteTarget: (botId, targetId) => workspaces.deleteDeliveryTarget(botId, targetId),
     /**
      * Forward a proactive text to the channel controller. `options` is passed
-     * through untranslated: `format` selects Markdown and an optional
-     * structured `notice` ({ title, severity, header, body, banner? }) lets a
-     * capable channel (Feishu) render severity styling; channels that do not
-     * know it receive the same flat `text` as before.
+     * through untranslated: `format` selects Markdown, an optional structured
+     * `notice` ({ title, severity, header, body, banner? }) lets a capable
+     * channel (Feishu) render severity styling, and an optional `actions`
+     * list rides along for channels that can carry buttons; channels that do
+     * not know either receive the same flat `text` as before.
      */
+    async sendProactiveCard(botId, target, payload, options = {}) {
+      if (typeof coreController.sendProactiveCard !== 'function') return null;
+      const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
+      return coreController.sendProactiveCard(botId, normalized, payload, options);
+    },
+    /** Rewrite or retire one previously delivered notification card. */
+    async editProactiveCard(botId, target, cardRef, payload = {}, options = {}) {
+      if (typeof coreController.editProactiveCard !== 'function') return null;
+      const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
+      return coreController.editProactiveCard(botId, normalized, cardRef, payload, options);
+    },
+
     async sendText(botId, target, text, options = {}) {
       const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
       if (typeof coreController.sendProactiveText !== 'function') {

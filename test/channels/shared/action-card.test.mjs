@@ -233,3 +233,45 @@ test('a released claim never revives a dead card', () => {
   assert.equal(clocked.releaseClaim('nonce-ttl'), null, 'an expired card stays expired');
   assert.equal(clocked.claim('nonce-ttl').status, ACTION_CARD_STATUS.EXPIRED);
 });
+
+// Notifications stack: two completed-turn notices in a row must both stay
+// clickable, so their cards opt out of the one-live-card-per-conversation rule.
+test('supersede:false keeps earlier live cards of the same conversation pressable', () => {
+  const registry = new ActionCardRegistry({
+    createNonce: (() => {
+      let index = 0;
+      return () => `nonce-${++index}`;
+    })(),
+  });
+  const first = registry.issue({ conversationKey: 'notification:42', kind: 'notification', supersede: false });
+  const second = registry.issue({ conversationKey: 'notification:42', kind: 'notification', supersede: false });
+  assert.equal(registry.size, 2);
+  assert.equal(registry.get(first.nonce).status, ACTION_CARD_STATUS.ACTIVE);
+  assert.equal(registry.get(second.nonce).status, ACTION_CARD_STATUS.ACTIVE);
+
+  // Both cards can be claimed: the older notice is not dead just because a
+  // newer one arrived.
+  assert.equal(registry.claim(first.nonce).status, ACTION_CARD_STATUS.ACTIVE);
+  assert.equal(registry.claim(second.nonce).status, ACTION_CARD_STATUS.ACTIVE);
+
+  const third = registry.issue({ conversationKey: 'notification:42', kind: 'notification' });
+  assert.equal(registry.get(third.nonce).status, ACTION_CARD_STATUS.ACTIVE);
+  assert.equal(registry.get(first.nonce).status, ACTION_CARD_STATUS.SUPERSEDED);
+  assert.equal(registry.get(second.nonce).status, ACTION_CARD_STATUS.SUPERSEDED);
+});
+
+test('revoking a conversation retires every stacked notification card at once', () => {
+  const registry = new ActionCardRegistry({
+    createNonce: (() => {
+      let index = 0;
+      return () => `nonce-${++index}`;
+    })(),
+  });
+  const first = registry.issue({ conversationKey: 'notification:7', kind: 'notification', supersede: false });
+  const second = registry.issue({ conversationKey: 'notification:7', kind: 'notification', supersede: false });
+  const other = registry.issue({ conversationKey: 'notification:8', kind: 'notification', supersede: false });
+  registry.revokeConversation('notification:7');
+  assert.equal(registry.get(first.nonce).status, ACTION_CARD_STATUS.SUPERSEDED);
+  assert.equal(registry.get(second.nonce).status, ACTION_CARD_STATUS.SUPERSEDED);
+  assert.equal(registry.get(other.nonce).status, ACTION_CARD_STATUS.ACTIVE);
+});

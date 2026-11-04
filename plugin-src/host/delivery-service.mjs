@@ -4,6 +4,10 @@ import { COMPETITIVE_APPROVAL_CHANNELS } from '../../src/channels/shared/harness
 import { t } from '../../src/channels/shared/i18n.mjs';
 import { workspaceMatchesBinding } from '../../src/channels/shared/workspace-binding.mjs';
 import { harnessQuestionText } from '../../src/channels/shared/harness-question.mjs';
+import {
+  normalizeNotificationActions,
+  notificationActionFallbackLine,
+} from '../../src/channels/shared/notification-actions.mjs';
 
 const BOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const TARGET_ID_PATTERN = /^[A-Za-z0-9._:@-]{1,128}$/;
@@ -53,6 +57,12 @@ const DELIVERY_ERROR_CODES = new Set([
   'history-unavailable',
   'thread-unavailable',
   'untrusted-source',
+  // Notification action buttons: a descriptor that failed validation, a
+  // callback button whose owner never registered, or a duplicate registration.
+  'action-provider-unknown',
+  'action-provider-exists',
+  'action-invalid',
+  'action-unsupported',
 ]);
 
 const SESSION_SYNC_METHODS = Object.freeze([
@@ -172,12 +182,37 @@ function questionNoticeText(interaction) {
   return harnessQuestionText(first, 0, questions.length, { hasButtons: false });
 }
 
+/**
+ * The plain-text body of a notification that could not be delivered as a card
+ * because the channel has no notification-card capability: the caller's text,
+ * byte-identical, plus the one uniform degraded action line (§4.7 of the
+ * notification-actions plan). Every degraded channel gets the same line from
+ * here, so the nine channels without keyboards cannot drift apart.
+ *
+ * Without actions — or when the buttons degrade to nothing (callback buttons
+ * have no text equivalent) — the text is returned untouched, which keeps a
+ * no-button notification byte-identical to the pre-actions send.
+ */
+function textWithActionFallback(text, actions) {
+  if (!actions) return text;
+  const line = notificationActionFallbackLine(actions.buttons, {
+    sessionId: typeof actions.sessionId === 'string' ? actions.sessionId : null,
+  });
+  return line === null ? text : `${text}\n\n${line}`;
+}
+
 export class DeliveryService {
   #adapters = new Map();
   #unavailableSessionSyncChannels;
   dsBot;
+  /**
+   * The process-wide notification action provider registry. Public on purpose:
+   * the channel controllers read it from `config.deliveryService` to dispatch
+   * presses back to the owning plugin, exactly like `dsBot` above.
+   */
+  actionProviders;
 
-  constructor({ unavailableSessionSyncChannels = [], dsBot } = {}) {
+  constructor({ unavailableSessionSyncChannels = [], dsBot, actionProviders = null } = {}) {
     if (!Array.isArray(unavailableSessionSyncChannels)
       || unavailableSessionSyncChannels.some((channel) => (
         typeof channel !== 'string' || !CHANNEL_PATTERN.test(channel)
@@ -186,6 +221,7 @@ export class DeliveryService {
     }
     this.#unavailableSessionSyncChannels = new Set(unavailableSessionSyncChannels);
     this.dsBot = dsBot;
+    this.actionProviders = actionProviders;
   }
 
   async listDsBotSessions() {
@@ -654,10 +690,13 @@ export class DeliveryService {
    * Send one workspace notice as a proactive message. `text` is always the flat
    * notification (every channel receives it verbatim), while the optional
    * structured `notice` rides along in the adapter options so a channel that
-   * can render severity styling (Feishu) uses it; an invalid shape is ignored
-   * rather than failing the delivery.
+   * can render severity styling (Feishu) uses it. The optional `actions` list
+   * lets a card-capable channel carry buttons; both travel in the same send.
+   * An invalid shape is ignored rather than failing the delivery.
    */
-  async sendWorkspaceNotice(botId, target, text, { signal, format = 'plain', notice = null } = {}) {
+  async sendWorkspaceNotice(botId, target, text, {
+    signal, format = 'plain', notice = null, actions,
+  } = {}) {
     const id = botIdOf(botId);
     if (typeof text !== 'string' || !text.trim()) throw deliveryError('bad-request', 'Invalid notice text');
     cancellation(signal);
@@ -671,8 +710,24 @@ export class DeliveryService {
     });
     this.#assertRegistered(registration);
     const styledNotice = sanitizeNotice(notice);
+    // Actions are validated before anything is sent, so a caller never learns
+    // about a rejected button after its notice already went out as plain text.
+    const normalizedActions = this.#normalizeActions(actions);
+
     try {
-      const result = await adapter.sendText(id, normalized, text, {
+      if (normalizedActions) {
+        // notice 与 actions 同一张卡：飞书据此渲染「样式卡 + 按钮」。
+        const card = await this.#sendProactiveCardVia(registration.adapter, id, normalized, text, {
+          signal, format, actions: normalizedActions, notice: styledNotice,
+        });
+        if (card) return { sent: true };
+      }
+      // No card on this channel (or the card declined): the text keeps the
+      // caller's bytes and gains the shared degraded action line. A card send
+      // failure that throws is not retried here — the channel already retired
+      // its nonce and the existing error path stays exactly as it was.
+      const body = textWithActionFallback(text, normalizedActions);
+      const result = await adapter.sendText(id, normalized, body, {
         signal,
         ...(format === 'markdown' ? { format } : {}),
         ...(styledNotice ? { notice: styledNotice } : {}),
@@ -841,7 +896,7 @@ export class DeliveryService {
     catch (error) { throw publicOperationError(error); }
   }
 
-  async sendChecked(botId, targetId, text, { expectedFingerprint, expectedTargetDigest, signal, format = 'plain', receipt = false } = {}) {
+  async sendChecked(botId, targetId, text, { expectedFingerprint, expectedTargetDigest, signal, format = 'plain', receipt = false, actions } = {}) {
     const id = botIdOf(botId);
     const key = targetIdOf(targetId);
     if (typeof text !== 'string' || !text.trim() || !['plain', 'markdown'].includes(format) || typeof receipt !== 'boolean'
@@ -853,6 +908,7 @@ export class DeliveryService {
     const { adapter } = registration;
     if (typeof adapter.describeAccount !== 'function') throw deliveryError('capability-unavailable');
     this.#assertRegistered(registration);
+    const normalizedActions = this.#normalizeActions(actions);
     try {
       const candidates = await adapter.listTargets(id);
       const saved = candidates.find((target) => target?.targetId === key);
@@ -875,7 +931,22 @@ export class DeliveryService {
         this.#assertRegistered(registration);
       };
       beforeSend();
-      const result = await adapter.sendText(id, target, text, { signal, expectedFingerprint, beforeSend,
+      if (normalizedActions) {
+        const card = await this.#sendProactiveCardVia(adapter, id, target, text, {
+          signal, format, actions: normalizedActions,
+        });
+        if (card) {
+          if (!receipt) return { sent: true };
+          // The receipt's messageId is the card message's id (§5.1); without
+          // one the send is acknowledged but its result stays unknown.
+          if (!card.receipt) throw deliveryError('send-result-unknown');
+          return { sent: true, receipt: card.receipt };
+        }
+        // No card capability on this channel: fall through to the plain-text
+        // path below, which appends the shared degraded action line.
+      }
+      const body = textWithActionFallback(text, normalizedActions);
+      const result = await adapter.sendText(id, target, body, { signal, expectedFingerprint, beforeSend,
         ...(receipt ? { receipt: true } : {}),
         ...(format === 'markdown' ? { format } : {}) });
       if (!receipt) return { sent: true };
@@ -887,7 +958,7 @@ export class DeliveryService {
     } catch (error) { throw publicOperationError(error); }
   }
 
-  async send(botId, targetIdOrDraft, text, { signal, format = 'plain' } = {}) {
+  async send(botId, targetIdOrDraft, text, { signal, format = 'plain', actions } = {}) {
     const id = botIdOf(botId);
     const targetKey = typeof targetIdOrDraft === 'string'
       ? targetIdOf(targetIdOrDraft)
@@ -901,6 +972,7 @@ export class DeliveryService {
     }
     cancellation(signal);
     const adapter = await this.#adapterFor(id);
+    const normalizedActions = this.#normalizeActions(actions);
     try {
       let target;
       if (draft) {
@@ -912,7 +984,13 @@ export class DeliveryService {
         if (!target) throw deliveryError('unknown-target', 'Unknown target');
       }
       cancellation(signal);
-      await adapter.sendText(id, target, text, {
+      if (normalizedActions) {
+        const card = await this.#sendProactiveCardVia(adapter, id, target, text, {
+          signal, format, actions: normalizedActions,
+        });
+        if (card) return { sent: true };
+      }
+      await adapter.sendText(id, target, textWithActionFallback(text, normalizedActions), {
         signal,
         ...(format === 'markdown' ? { format } : {}),
       });
@@ -923,6 +1001,52 @@ export class DeliveryService {
       }
       throw publicOperationError(error);
     }
+  }
+
+  /** Validate an `actions` option; undefined/null means "no buttons". */
+  #normalizeActions(actions) {
+    if (actions === undefined || actions === null) return null;
+    return normalizeNotificationActions(actions, {
+      hasProvider: (owner) => this.actionProviders?.has(owner) === true,
+    });
+  }
+
+  /**
+   * Send one notification as a native card through the adapter's optional
+   * `sendProactiveCard`. Returns null — never throws — when the channel
+   * cannot carry a card, so the caller falls back to the exact plain-text
+   * path it used before actions existed.
+   */
+  async #sendProactiveCardVia(adapter, botId, target, text, {
+    signal, format, actions, notice = null,
+  }) {
+    if (typeof adapter.sendProactiveCard !== 'function') return null;
+    const result = await adapter.sendProactiveCard(botId, target, {
+      text,
+      actions,
+      notificationId: actions.notificationId,
+      sessionId: actions.sessionId ?? null,
+      conversationKey: null,
+      // 结构化通知与按钮同卡：渠道有样式能力时渲染 severity 样式卡 + 按钮，
+      // 没有样式能力时仍按按钮卡渲染（notice 被忽略）。
+      ...(notice ? { notice } : {}),
+    }, {
+      signal,
+      ...(format === 'markdown' ? { format } : {}),
+      ...(notice ? { notice } : {}),
+    });
+    if (!result || result.sent !== true) return null;
+    const messageId = typeof result.messageId === 'string' || typeof result.messageId === 'number'
+      ? String(result.messageId) : null;
+    const conversationId = typeof target?.route === 'object' && target.route !== null
+      ? Object.values(target.route).find((value) => typeof value === 'string' && value) ?? null
+      : null;
+    return {
+      sent: true,
+      ...(messageId && conversationId ? {
+        receipt: { version: 1, messageId, conversationId },
+      } : {}),
+    };
   }
 
   async #checkedRegistrationFor(botId) {

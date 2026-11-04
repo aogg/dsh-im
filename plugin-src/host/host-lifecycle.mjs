@@ -164,6 +164,7 @@ export async function reconcileHostCrashNotice(deliveryService, {
   cleanExitFile,
   bootId,
   guard = null,
+  actionProviders = null,
   readFileImpl = readFile,
   unlinkImpl = unlink,
   now = Date.now,
@@ -184,10 +185,12 @@ export async function reconcileHostCrashNotice(deliveryService, {
     }
   }
   // 崩溃通知：纯文本按历史文案发送，同时带上结构化 notice（fatal，飞书渲染
-  // ❌[致命] 红色卡片；其它渠道只读 text，内容逐字不变）。
+  // ❌[致命] 红色卡片；其它渠道只读 text，内容逐字不变），并把动作提供者注册表
+  // 交给收集器（宿主事件跳过 provider resolve，仅用于按钮校验）。
   const crash = crashNotice(now());
   await sendHostEventNotice(deliveryService, 'crash', crash.text, {
-    logger, guard, notice: crash.notice,
+    logger, guard, notice: crash.notice, actionProviders,
+
   });
   return true;
 }
@@ -287,6 +290,7 @@ export function installHostLifecycle(ctx, deliveryService, {
   logger = console,
   config = {},
   guard = null,
+  actionProviders = null,
   bootId = randomUUID(),
   heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
   deadlineMs = EXIT_NOTICE_DEADLINE_MS,
@@ -323,6 +327,10 @@ export function installHostLifecycle(ctx, deliveryService, {
     cleanExitFile: paths.cleanExitFile,
     bootId,
     guard,
+    // The crash notice goes through the same collector as turn notices; host
+    // events still skip provider resolve (§4.3), so this only supplies the
+    // collector's registry argument.
+    actionProviders,
     readFileImpl,
     unlinkImpl,
   }).then(

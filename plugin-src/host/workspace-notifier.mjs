@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { basename, resolve } from 'node:path';
 
 import {
@@ -5,6 +6,12 @@ import {
   peekDshImInputOrigin,
   textFromHarnessContent,
 } from '../../src/channels/shared/harness-client.mjs';
+import { t } from '../../src/channels/shared/i18n.mjs';
+import {
+  NOTIFICATION_ACTION_SESSION_ID_PATTERN,
+  mergeActionButtons,
+  normalizeNotificationActions,
+} from '../../src/channels/shared/notification-actions.mjs';
 import { normalizeBindingPath } from '../../src/channels/shared/workspace-binding.mjs';
 import { createNotificationGuard } from './notification-guards.mjs';
 
@@ -17,6 +24,15 @@ const MAX_FIRST_PROMPTS = 500;
 const STARTUP_UPTIME_LIMIT_SECONDS = 120;
 /** Grace delay so the IM channels are connected before the notice goes out. */
 const STARTUP_NOTICE_DELAY_MS = 20_000;
+/**
+ * Hard ceiling for collecting provider buttons for one notice (§4.2). The
+ * value is a design number, overridable through
+ * `config.notificationActions.resolveTimeoutMs`; collection never blocks the
+ * notification itself for longer than this.
+ */
+const NOTIFICATION_RESOLVE_TIMEOUT_MS = 400;
+/** Marker returned by the bounded probe below when a provider ran out of time. */
+const TIMED_OUT = Symbol('notification-action-resolve-timeout');
 
 function sessionIdOf(session) {
   const value = session?.id ?? session?.sessionId;
@@ -262,6 +278,199 @@ function noticeDeliveryOptions(notice) {
   return notice ? { format: 'markdown', notice } : { format: 'markdown' };
 }
 
+function validSessionId(value) {
+  return typeof value === 'string' && NOTIFICATION_ACTION_SESSION_ID_PATTERN.test(value);
+}
+
+function openSessionButton(sessionId) {
+  // Without a well-formed Harness id the button could only produce an invalid
+  // command, so it is simply left out — the notice itself stays untouched.
+  if (!validSessionId(sessionId)) return [];
+  return [{ id: 'open-session', label: t('打开会话'), kind: 'command', command: 'open-session' }];
+}
+
+/**
+ * dsh-im's own buttons (§4.3). Turn notices carry the primary action first;
+ * host events carry navigation only, because the plugins that could offer
+ * richer actions are not reliably injected at boot/crash time and a shutdown
+ * nonce dies with the process. `null` means the event must not carry any
+ * button at all.
+ */
+function builtInNoticeButtons(event, { sessionId = null } = {}) {
+  if (event === 'completed') {
+    return [
+      { id: 'continue', label: t('继续'), style: 'primary', kind: 'command', command: 'continue' },
+      ...openSessionButton(sessionId),
+      { id: 'status', label: t('状态'), kind: 'command', command: 'status' },
+    ];
+  }
+  if (event === 'failed') {
+    return [
+      { id: 'retry', label: t('重试任务'), style: 'primary', kind: 'command', command: 'retry' },
+      ...openSessionButton(sessionId),
+      { id: 'status', label: t('状态'), kind: 'command', command: 'status' },
+    ];
+  }
+  if (event === 'startup' || event === 'crash') {
+    return [
+      { id: 'status', label: t('状态'), kind: 'command', command: 'status' },
+      { id: 'menu', label: t('菜单'), kind: 'command', command: 'menu' },
+    ];
+  }
+  return null;
+}
+
+/**
+ * Resolve one promise against a wall-clock budget. The timer is unref'd so a
+ * pending provider can never keep the Host alive; a rejection is returned as
+ * `{ error }` instead of propagating, because one bad provider must not fail
+ * the notice.
+ */
+function probeProvider(promise, timeoutMs) {
+  return new Promise((resolveProbe) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolveProbe(value);
+    };
+    const timer = setTimeout(() => finish(TIMED_OUT), timeoutMs);
+    timer?.unref?.();
+    Promise.resolve(promise).then(
+      (value) => finish({ value }),
+      (error) => finish({ error }),
+    );
+  });
+}
+
+/** Validate one provider descriptor, with dsh-im filling in its `owner`. */
+function normalizeProviderButton(candidate, provider, { sessionId, hasProvider }) {
+  if (candidate === null || typeof candidate !== 'object' || Array.isArray(candidate)) {
+    throw new TypeError('a provider button must be an object');
+  }
+  if (Object.hasOwn(candidate, 'owner')) {
+    // The owner is the provider's identity; letting it name another provider
+    // would turn one plugin's resolution into another plugin's action.
+    throw new TypeError('a provider button must not set owner');
+  }
+  const actions = normalizeNotificationActions({
+    // `owner` is a callback-only field: filling it into a command/url button
+    // would make the validator (correctly) reject the button.
+    buttons: [candidate.kind === 'callback' ? { ...candidate, owner: provider.id } : { ...candidate }],
+    ...(validSessionId(sessionId) ? { sessionId } : {}),
+  }, { hasProvider });
+  return actions.buttons[0];
+}
+
+/**
+ * Turn a provider's `resolve()` result into validated buttons. A provider
+ * whose call throws, times out or returns a non-array is dropped with one
+ * debug line that names only the provider id (§4.2); individual invalid
+ * descriptors are dropped with a warn, so a broken button cannot silence the
+ * rest of the notice.
+ */
+async function resolveProviderButtons(providers, context, {
+  deadline,
+  sessionId = null,
+  hasProvider = null,
+  logger = console,
+} = {}) {
+  if (providers.length === 0) return [];
+  const groups = await Promise.all(providers.map(async (provider) => {
+    const remaining = Math.max(1, deadline - Date.now());
+    const probe = await probeProvider(
+      Promise.resolve().then(() => provider.resolve(context)),
+      remaining,
+    );
+    if (probe === TIMED_OUT) {
+      logger.debug?.(`[dsh-im] notification action provider timed out: ${provider.id}`);
+      return [];
+    }
+    if (probe?.error) {
+      logger.debug?.(`[dsh-im] notification action provider failed: ${provider.id}`);
+      return [];
+    }
+    const raw = probe?.value;
+    if (raw === null || raw === undefined) return [];
+    if (!Array.isArray(raw)) {
+      logger.warn?.(`[dsh-im] ignored notification buttons from ${provider.id}: resolve must return an array or null`);
+      return [];
+    }
+    const buttons = [];
+    for (const candidate of raw) {
+      try {
+        buttons.push(normalizeProviderButton(candidate, provider, { sessionId, hasProvider }));
+      } catch (error) {
+        // The validator's messages name fields, never payload values.
+        logger.warn?.(`[dsh-im] ignored notification button from ${provider.id} [${error?.code ?? 'action-invalid'}] ${error?.message ?? ''}`.trim());
+      }
+    }
+    return buttons;
+  }));
+  return groups;
+}
+
+/**
+ * The one button collector behind every automatic notice (§4.2/§4.3): dsh-im
+ * built-ins first, then provider buttons in priority order, merged by id with
+ * a hard cap of four. Host events short-circuit before any provider call;
+ * `null` means "no buttons at all" (shutdown), `[]` means "merge produced
+ * nothing" and the caller keeps the pre-actions plain-text send.
+ */
+async function collectNoticeButtons({
+  event,
+  context = null,
+  actionProviders = null,
+  sessionId = null,
+  logger = console,
+  resolveTimeoutMs = NOTIFICATION_RESOLVE_TIMEOUT_MS,
+} = {}) {
+  const builtIns = builtInNoticeButtons(event, { sessionId });
+  if (builtIns === null) return null;
+  const registry = actionProviders && typeof actionProviders.resolveProviders === 'function'
+    ? actionProviders
+    : null;
+  // Boot/crash notices deliberately skip providers (§4.3): at boot the other
+  // plugins may not be injected yet, and a crash must not depend on them.
+  const collect = context !== null && registry !== null
+    && event !== 'startup' && event !== 'crash';
+  const providerGroups = collect
+    ? await resolveProviderButtons(
+      registry.resolveProviders({
+        event, workspace: context.workspace, channels: context.channels,
+      }).filter((provider) => typeof provider.resolve === 'function'),
+      context,
+      {
+        deadline: Date.now() + resolveTimeoutMs,
+        sessionId,
+        hasProvider: (owner) => registry.has(owner) === true,
+        logger,
+      },
+    )
+    : [];
+  return mergeActionButtons([builtIns, ...providerGroups], {
+    onDebug: (id, reason) => logger.debug?.(`[dsh-im] dropped notification button ${id} (${reason})`),
+  });
+}
+
+/** One shared action bag for every target of a host-event fan-out. */
+async function hostEventSendOptions(event, {
+  actionProviders = null,
+  logger = console,
+  notice = null,
+} = {}) {
+  // 结构化 notice（severity 样式卡）与操作按钮（actions）在同一份投递选项里
+  // 共存；任一侧缺失都退回该侧历史的形状。
+  const base = noticeDeliveryOptions(notice);
+  const buttons = await collectNoticeButtons({ event, actionProviders, logger });
+  if (!buttons || buttons.length === 0) return base;
+  return {
+    ...base,
+    actions: { notificationId: randomUUID(), buttons },
+  };
+}
+
 /**
  * Send one host-level notice (startup/shutdown/crash) to every bot that
  * checked `event`. Host events are workspace-independent, so the recipient
@@ -276,6 +485,8 @@ export async function sendHostEventNotice(deliveryService, event, text, {
   logger = console,
   guard = null,
   notice = null,
+  actionProviders = null,
+
 } = {}) {
   let targets;
   try {
@@ -291,7 +502,8 @@ export async function sendHostEventNotice(deliveryService, event, text, {
     logger.debug?.(`[dsh-im] ${event} notification suppressed for ${targets.length - admitted.length} target(s) by rate guards`);
   }
   if (admitted.length === 0) return 0;
-  const options = noticeDeliveryOptions(notice);
+  const options = await hostEventSendOptions(event, { actionProviders, logger, notice });
+
   const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
     match.botId, match.target, text, options,
   )));
@@ -320,6 +532,7 @@ export async function scheduleStartupNotice(deliveryService, {
   setTimer = setTimeout,
   unrefTimer = true,
   guard = null,
+  actionProviders = null,
 } = {}) {
   // A startup belongs to a freshly booted host; a later plugin reload must
   // stay silent, so the uptime gate comes before any lookup.
@@ -362,7 +575,8 @@ export async function scheduleStartupNotice(deliveryService, {
     logger.debug?.(`[dsh-im] startup notification suppressed for ${targets.length - admitted.length} target(s) by rate guards`);
   }
   if (admitted.length === 0) return 0;
-  const options = noticeDeliveryOptions(startup.notice);
+  const options = await hostEventSendOptions('startup', { actionProviders, logger, notice: startup.notice });
+
   const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
     match.botId, match.target, text, options,
   )));
@@ -377,11 +591,21 @@ export async function scheduleStartupNotice(deliveryService, {
 
 export function createWorkspaceNotifier({
   deliveryService, logger = console, inputScope, workspaceEntries = null, guard = null,
+  actionProviders = null, notificationActions = null,
 }) {
   const turns = new Map();
   const sent = new Set();
   const firstPrompts = new Map();
   let closed = false;
+  // The registry lives on the delivery service (one per process); the option
+  // exists so a caller can inject one explicitly. Without a registry the
+  // collector still emits dsh-im's own buttons and never calls a provider.
+  const providerRegistry = actionProviders ?? deliveryService?.actionProviders ?? null;
+  const configuredResolveTimeoutMs = notificationActions?.resolveTimeoutMs;
+  const resolveTimeoutMs = typeof configuredResolveTimeoutMs === 'number'
+    && Number.isFinite(configuredResolveTimeoutMs) && configuredResolveTimeoutMs > 0
+    ? configuredResolveTimeoutMs
+    : NOTIFICATION_RESOLVE_TIMEOUT_MS;
 
   const remember = (key) => {
     sent.add(key);
@@ -417,7 +641,8 @@ export function createWorkspaceNotifier({
   };
 
   const notify = async (session, state, event, text, {
-    severity = 'success', error = null, notice = null,
+    severity = 'success', error = null, notice = null, title = null, label = null,
+
   } = {}) => {
     const workspace = state.workspace;
     if (!workspace) return;
@@ -447,7 +672,48 @@ export function createWorkspaceNotifier({
       );
       return;
     }
-    const options = noticeDeliveryOptions(notice);
+    const entries = typeof workspaceEntries === 'function'
+      ? (() => { try { return workspaceEntries() ?? []; } catch { return []; } })()
+      : [];
+    const workspaceLabelText = label ?? workspaceLabel(workspace, entries);
+    // Provider buttons are collected once per notification, not once per
+    // target: one fan-out is one user-visible notification (§4.6).
+    const notificationId = randomUUID();
+    const buttons = await collectNoticeButtons({
+      event,
+      context: {
+        event,
+        notificationId,
+        sessionId: state.sessionId,
+        workspace,
+        workspaceLabel: workspaceLabelText,
+        title: title ?? sessionTitle(state.session),
+        severity,
+        text,
+        channels: [...new Set(admitted
+          .map((match) => match?.channel)
+          .filter((channel) => typeof channel === 'string' && channel))],
+      },
+      actionProviders: providerRegistry,
+      sessionId: state.sessionId,
+      logger,
+      resolveTimeoutMs,
+    });
+    // notice 与 actions 共存：notice 决定飞书样式卡（severity/横幅），actions
+    // 决定按钮区。没有按钮时保持 severity 线的原形状，没有 notice 时保持
+    // 操作按钮线的原形状——两条线各自的无回归路径都不变。
+    const base = noticeDeliveryOptions(notice);
+    const options = buttons && buttons.length > 0
+      ? {
+        ...base,
+        actions: {
+          notificationId,
+          ...(validSessionId(state.sessionId) ? { sessionId: state.sessionId } : {}),
+          buttons,
+        },
+      }
+      : base;
+
     const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
       match.botId, match.target, text, options,
     )));
@@ -527,6 +793,8 @@ export function createWorkspaceNotifier({
       await notify(state.session, state, 'completed', completed.text, {
         severity: outcome.severity,
         notice: completed.notice,
+        title,
+        label,
       });
       return;
     }
@@ -534,6 +802,8 @@ export function createWorkspaceNotifier({
     await notify(state.session, state, 'failed', failed.text, {
       severity: outcome.severity,
       notice: failed.notice,
+      title,
+      label,
       // Warning and info notices merge on kind + message head; the guard
       // decides whether this exact failure was already reported recently.
       error: {
@@ -583,6 +853,8 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
   workspaceEntries = null,
   guard = null,
   notificationLimits = null,
+  actionProviders = null,
+  notificationActions = null,
 } = {}) {
   if (typeof ctx?.on !== 'function') throw new TypeError('Workspace notifications require Host session events');
   // The rate/merge guard is shared with the host lifecycle (startup, shutdown,
@@ -601,6 +873,10 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
       if (!registry || typeof registry.list !== 'function') return [];
       return registry.list();
     }),
+    // The delivery service already owns the process-wide provider registry;
+    // the explicit option exists so tests and future hosts can inject one.
+    actionProviders: actionProviders ?? deliveryService?.actionProviders ?? null,
+    notificationActions,
   });
   const disposeEvent = ctx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session);

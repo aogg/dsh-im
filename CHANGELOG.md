@@ -6,6 +6,20 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ## [Unreleased]
 
+## [5.8.6] - 2026-11-04
+
+### Added / 新增
+
+- 工作区事件通知可以携带可点击的操作按钮：`completed` 通知带「继续 / 打开会话 / 状态」，`failed` 通知带「重试任务 / 打开会话 / 状态」，Telegram 与飞书（卡片）两条链路闭环打通，按压走 `nx1|<nonce>|<actionId>` 回调回到宿主；其余不支持卡片的九个渠道在同一通知末尾统一追加一行文字操作提示（通知正文其余字节不变）。内置按钮只走命令白名单（`status` / `menu` / `help` / `open-session` / `continue` / `retry`），第三方插件按钮经 `ctx.dshIm.registerActionProvider()` 注册 `resolve` / `handle`（`resolve` 超时 400ms、`handle` 超时 8s）；`command` 走既有命令权限，`callback` 默认 `requireOwner: true`；首次点击在 `claim()` 处同步领取（幂等），TTL 默认 1 小时（上限 7 天），重复点击、过期与提供者已卸载都回既有统一终态文案。`ctx.dshIm` 新增 `actionVersion: 1`、`registerActionProvider()`、`listActionProviders()`；`send` / `sendChecked` 的 options 新增可选 `actions`（按钮描述符：`command` 白名单 key 或 `https` URL，最多 4 个、总 label 96 字符、payload ≤512 字节且禁控制字符）。未传 `actions` 时行为与输出字节完全不变，`contractVersion` 仍为 `1`。阶段 4（企业微信模板卡、HTTP/RPC 外部入口 actions）未做；飞书平台侧 `action.value` 长度上限、`open_url` 按钮行为、卡片正文 20k 字符阈值与超时 toast 空响应仍待真机确认。（方案与实施记录见 `docs/方案/机器人通知操作按钮插件注入方案.md`）
+  Workspace event notifications can now carry clickable action buttons: `completed` notices offer "continue / open session / status" and `failed` notices offer "retry / open session / status", closing the loop end to end on Telegram and Feishu (cards), with presses routed back to the host as `nx1|<nonce>|<actionId>` callbacks; the nine channels that cannot render cards get one uniform text action line appended after the same notice (the rest of the body stays byte-identical). Built-in buttons are limited to a command whitelist (`status` / `menu` / `help` / `open-session` / `continue` / `retry`); third-party plugin buttons register `resolve` / `handle` through `ctx.dshIm.registerActionProvider()` (`resolve` times out at 400ms, `handle` at 8s). `command` presses use the existing command permissions and `callback` presses default to `requireOwner: true`; the first press is claimed synchronously and idempotently in `claim()`, the TTL defaults to one hour (capped at seven days), and repeat presses, expired actions, and unloaded providers all fall back to the existing unified terminal wording. `ctx.dshIm` gains `actionVersion: 1`, `registerActionProvider()`, and `listActionProviders()`; the `send` / `sendChecked` options gain an optional `actions` field (button descriptors are either a whitelisted `command` key or an `https` URL, at most four per card, 96 label characters in total, and a payload of at most 512 bytes without control characters). Without `actions` the behaviour and output bytes are unchanged and `contractVersion` stays `1`. Stage 4 (WeCom template cards and HTTP/RPC external-entry actions) is not implemented, and the Feishu platform details — the `action.value` length limit, `open_url` button behaviour, the self-imposed 20k-character card body threshold, and the empty response of a timed-out toast — still need on-device confirmation. (Design document and implementation record: `docs/方案/机器人通知操作按钮插件注入方案.md`)
+
+### Notes / 使用说明
+
+- 升级后重启 Host 生效；既有 `send` / `sendChecked` 调用不需要改动，未启用通知按钮的部署行为与 5.8.4 相同。依赖声明、Node.js 要求及 DSH 兼容声明保持不变。
+  Restart the Host after upgrading; existing `send` / `sendChecked` callers need no changes, and deployments that do not use notification buttons behave exactly as in 5.8.4. Dependency declarations, Node.js requirements, and DSH compatibility declarations are unchanged.
+
+## [5.8.5] - 2026-11-04
+
 ### Fixed / 修复
 
 - 修复宿主心跳在真实宿主里永不落盘的根因：cordis 的 `ctx.effect(setup)` 语义是「setup 立即执行，setup 返回的函数才是 fiber dispose 时执行的 teardown」，而 `installHostLifecycle` 把 teardown 逻辑直接写进了 setup 回调——插件一装好 `disposed` 就被置为 `true`，心跳定时器永久空转，`host-heartbeat.json` 从未出现（5.8.2/5.8.3 皆如此；单测用的 mock ctx 没有 effect 语义所以全绿，真实宿主才暴露）。现在心跳 effect 改为 setup 返回 teardown 的正确形态；同文件里退出通知的 `ctx.effect(dispose, …)` 也是同一坑（dispose 在安装时被立即调用，SIGTERM/SIGINT 监听器装上即被摘除、退出通知实际从未挂上），一并修复；逐一核对本轮通知改造动过的全部 `ctx.effect(` 用法（workspace-notifier、bot-session-registry、delivery-http、update-rpc、inbound-ttl、session-title、session-sync、modern-harness-api、channels/shared、client 侧），其余均为 `() => teardown` 正确形态（delivery-http 与宿主自身 `dsh-client-connection` 同款约定：`webServer.register` 返回卸载函数）。心跳首写提前：`startHostHeartbeat` 现在先立即 `tick()` 一次再进 interval（崩溃对账在心跳启动前已 settle 完毕，读旧心跳与首写不再有竞争），新 boot 首个心跳秒级落盘便于验证；新增真实 cordis 回归用例（`@deepseek-ai/cordis` devDependency 对齐宿主 4.0.4）断言 interval 到期后心跳文件真实落盘、安装后信号监听器存活、cordis teardown 后心跳停止且监听器摘除——该用例对旧代码实测变红。
@@ -2130,7 +2144,8 @@ Thanks to [@Dong09](https://github.com/Dong09) for the Matrix conversation-conte
 - 改进 npm 发布包结构，保留 CLI 入口并避免安装脚本拦截。
   Improved npm package contents to preserve the CLI entry point and avoid install-script blocking.
 
-[Unreleased]: https://github.com/xmanrui/dsh-im/compare/v5.8.0...HEAD
+[Unreleased]: https://github.com/xmanrui/dsh-im/compare/v5.8.5...HEAD
+[5.8.5]: https://github.com/xmanrui/dsh-im/compare/v5.8.4...v5.8.5
 [5.8.0]: https://github.com/xmanrui/dsh-im/compare/v5.7.0...v5.8.0
 [5.7.0]: https://github.com/xmanrui/dsh-im/compare/v5.6.0...v5.7.0
 [5.6.0]: https://github.com/xmanrui/dsh-im/compare/v5.5.0...v5.6.0
