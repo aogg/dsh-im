@@ -60,9 +60,11 @@ async function within(promise, timeoutMs, messageText) {
 function stateFixture(initialSessions = {}) {
   const sessions = new Map(Object.entries(initialSessions));
   const seen = new Set();
+  const titles = new Map();
   return {
     sessions,
     seen,
+    titles,
     state: {
       sessionFor(key) { return sessions.get(key) ?? null; },
       async setSession(key, sessionId) {
@@ -73,6 +75,9 @@ function stateFixture(initialSessions = {}) {
       hasSeen(messageId) { return seen.has(messageId); },
       async markSeen(messageId) { seen.add(messageId); },
       async unmarkSeen(messageId) { return seen.delete(messageId); },
+      async setPendingSessionTitle(key, title) { titles.set(key, title); },
+      pendingSessionTitle(key) { return titles.get(key) ?? null; },
+      async clearPendingSessionTitle(key) { titles.delete(key); },
     },
   };
 }
@@ -599,6 +604,117 @@ test('shared text /clear reports busy interactions and attachment usage without 
   // The never-settling question is intentionally left to the bridge teardown in
   // production; keep the test process from waiting on it.
   processing.catch(() => undefined);
+});
+
+test('shared text /new reports busy interactions and keeps the answering route intact', async () => {
+  const fixture = stateFixture({ 'direct:chat-a': 'session-new-busy' });
+  const sent = [];
+  let executed = 0;
+  const bridge = new TextHarnessBridge({
+    descriptor: { key: 'test', label: 'Test' },
+    bot: { sendText: async (_target, text) => sent.push(text) },
+    state: fixture.state,
+    harness: {
+      sessionExists: async () => true,
+      executeCommand: async () => { executed += 1; },
+      ask: async (_sessionId, _text, options) => {
+        await options.onInteraction(questionInteraction({
+          id: 'question-new',
+          sessionId: 'session-new-busy',
+        }));
+        await new Promise(() => {});
+      },
+    },
+  });
+
+  const processing = bridge.accept(message('new-start', 'start'));
+  await eventually(() => sent.some((text) => text.includes('请回答')));
+  await bridge.accept(message('new-busy', '/new'));
+  await bridge.accept(message('new-titled', '/new 标题'));
+
+  assert.ok(sent.some((text) => text.includes('当前有等待回答的问题或待审批的请求')));
+  assert.equal(sent.filter((text) => text.includes('当前有等待回答的问题或待审批的请求')).length, 2,
+    'the bare and titled forms share the refusal');
+  assert.equal(fixture.state.sessionFor('direct:chat-a'), 'session-new-busy',
+    'the refusal keeps the binding so the answer still routes to its session');
+  assert.equal(executed, 0);
+  await bridge.close?.();
+  // The never-settling question is intentionally left to the bridge teardown in
+  // production; keep the test process from waiting on it.
+  processing.catch(() => undefined);
+});
+
+test('shared text /new unbinds at once while a turn runs and the result stays with the old session', async () => {
+  const fixture = stateFixture({ 'direct:chat-a': 'session-old' });
+  const sent = [];
+  const release = deferred();
+  const started = deferred();
+  const bridge = new TextHarnessBridge({
+    descriptor: { key: 'test', label: 'Test' },
+    bot: { sendText: async (_target, text) => sent.push(text) },
+    state: fixture.state,
+    harness: {
+      sessionExists: async () => true,
+      ask: async (sessionId, _text) => {
+        started.resolve();
+        await release.promise;
+        return `answer from ${sessionId}`;
+      },
+    },
+  });
+
+  const first = bridge.accept(message('busy-start', 'long task'));
+  await started.promise;
+  await bridge.accept(message('busy-new', '/new 标题'));
+
+  assert.equal(fixture.state.sessionFor('direct:chat-a'), null, 'the binding cleared immediately');
+  assert.equal(fixture.titles.get('direct:chat-a'), '标题', 'the title is staged');
+  assert.ok(sent.some((text) => text.includes('旧会话的任务仍在继续运行，结果会回到旧会话；本聊天的新消息将从新会话开始。')));
+  assert.ok(sent.some((text) => text.includes('已开启全新 Harness 会话；下一条消息创建的新会话将使用标题「标题」。')));
+  assert.ok(!sent.some((text) => text.includes('已排队')), '/new must not join the queue');
+
+  release.resolve();
+  await first;
+  // The old turn's answer still reaches this chat after the unbind.
+  assert.ok(sent.some((text) => text.includes('answer from session-old')),
+    'the running turn delivers into the chat regardless of the cleared binding');
+});
+
+test('a pending question answers back into its registered session even after the binding moves', async () => {
+  const fixture = stateFixture({ 'direct:chat-a': 'session-old' });
+  const sent = [];
+  const responses = [];
+  const release = deferred();
+  const bridge = new TextHarnessBridge({
+    descriptor: { key: 'test', label: 'Test' },
+    bot: { sendText: async (_target, text) => sent.push(text) },
+    state: fixture.state,
+    harness: {
+      sessionExists: async () => true,
+      ask: async (_sessionId, _text, options) => {
+        await options.onInteraction(questionInteraction({
+          id: 'question-pin',
+          sessionId: 'session-old',
+          respond: async (value) => { responses.push(value); release.resolve(); return { accepted: true }; },
+        }));
+        await release.promise;
+        return '已完成';
+      },
+    },
+  });
+
+  const processing = bridge.accept(message('pin-start', 'start'));
+  await eventually(() => sent.some((text) => text.includes('请回答')));
+  // Any binding change underneath the pending question (a /session switch, a
+  // workspace switch) must not move where the answer lands.
+  await fixture.state.clearSession('direct:chat-a');
+  await fixture.state.setSession('direct:chat-a', 'session-new');
+  await bridge.accept(message('pin-answer', '测试环境'));
+  await release.promise;
+  await processing;
+
+  assert.deepEqual(responses[0]?.value?.sessionId, 'session-old',
+    'the answer is submitted with the session pinned at registration time');
 });
 
 test('all four shared text channels expose structured model rate limits without changing connection state', async () => {

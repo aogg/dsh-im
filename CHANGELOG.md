@@ -6,6 +6,13 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ## [Unreleased]
 
+## [5.8.8] - 2026-11-04
+
+### Changed / 变更
+
+- `/new`（带或不带标题）在任务运行中也可立即执行，不再被「当前任务仍在运行…」拒绝，也不再排队等待：忙时收到 `/new` 立即解绑并暂存待用标题，回执追加一行「旧会话的任务仍在继续运行，结果会回到旧会话；本聊天的新消息将从新会话开始。」旧任务不被停止、不被打断，其流式与最终结果照常回到本聊天并归旧会话；本聊天在命令之后的新消息（含已排队消息）从新会话开始，待用标题由该次新会话创建消费。有待回答问题或待审批时维持拒绝，文案改为更准确的「当前有等待回答的问题或待审批的请求，请先作答或审批；要放弃请发送 /stop 后再发 /new。」（作答路由完整性优先）。实施范围：共享文字桥各渠道（Telegram/Slack/Discord/WhatsApp/iMessage/Email/Matrix 等）、飞书（文本命令、菜单「新会话」按钮、`/m` 卡新会话流程）、QQ（文本命令与菜单：needsIdle 不再含 `/new`，其余命令维持忙时拦截）、企业微信、企业微信应用、微信、钉钉。`/new` 的解绑改在会话绑定锁内完成，与排队消息的会话创建事务互斥，避免并发下解绑丢失；调查确认提问与审批的作答提交本就使用登记时钉住的 sessionId（respond 携带登记时的 sessionId，不读当前绑定），解绑不影响作答回投旧会话（已补单测证明）；延迟交付绑定闸门（deferred delivery binding gate）保持现状。文档同步 docs/机器人命令.md、docs/bot-commands.md、README.md、README.en.md。
+  `/new` (with or without a title) now executes immediately while a task is running instead of being refused with "a task is still running" or queued behind it: on a busy chat the binding clears at once, the optional title is staged, and the receipt adds a line explaining that the old session's task keeps running with its results returning to the old session while messages sent after the command start from the new session. The old task is neither stopped nor interrupted; its streamed and final answers keep arriving in this chat and belong to the old session. A pending question or approval still refuses, now with a precise message ("answer or approve first; send /stop to abandon it, then /new"). Implemented across the shared text bridge channels (Telegram/Slack/Discord/WhatsApp/iMessage/Email/Matrix and the channels sharing it), Feishu (text command, menu new-session button and the /m card flow), QQ (text command and menu: needsIdle no longer includes `/new` while the other idle-gated commands stay gated), WeCom, WeCom App, Weixin and DingTalk. The unbind now runs inside the session binding lock, mutually exclusive with a queued message's session-creation transaction, so a concurrent /new can neither be lost by a rebind nor corrupt one; the investigation confirmed that question and approval answers were already submitted with the sessionId pinned at registration (respond carries the registered sessionId and never reads the current binding), so an unbind cannot misroute an answer — covered by new tests — and the deferred delivery binding gate stays unchanged. Docs updated in docs/机器人命令.md, docs/bot-commands.md, README.md and README.en.md.
+
 ## [5.8.7] - 2026-11-04
 
 ### Added / 新增

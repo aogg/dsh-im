@@ -270,7 +270,8 @@ test('QQ menus do not consume pending answers; stop remains immediate during a r
   await f.send('/m');
   const menu = f.latestMenu();
   await f.pick(5, menu);
-  assert.match(f.sent.at(-1).text, /当前任务仍在运行/);
+  assert.match(f.sent.at(-1).text, /当前有等待回答的问题或待审批的请求/);
+  assert.equal(f.state.sessionFor(key), 'session-original');
   await f.send('1'); await prompt;
   assert.deepEqual(result.value.answer.answers[0].selected, ['测试环境']);
 
@@ -311,11 +312,13 @@ test('QQ queued menu actions recheck running work before changing the session', 
   await f.send('/m models');
   const changeModel = f.pick(1);
   await selecting.promise;
-  await f.send('/m');
+  await f.send('/m sessions');
   const originalSessionFor = f.state.sessionFor.bind(f.state);
   let selectionClaimed = false;
   f.state.sessionFor = (route) => { selectionClaimed = true; return originalSessionFor(route); };
-  const changeSession = f.pick(5);
+  // A /session pick stays needsIdle-gated: it queues behind the slow model
+  // mutation and must recheck the running prompt before rebinding.
+  const changeSession = f.pick(1);
   await eventually(() => selectionClaimed);
   f.harness.ask = async () => { await running.promise; return '完成'; };
   const prompt = f.send('继续原会话');
@@ -324,6 +327,26 @@ test('QQ queued menu actions recheck running work before changing the session', 
   await changeSession;
   assert.equal(f.state.sessionFor(key), 'session-original');
   assert.ok(f.sent.some((item) => item.text.includes('当前任务仍在运行')));
+  running.resolve();
+  await prompt;
+});
+
+test('QQ menu /new unbinds immediately while a prompt runs and says the old session keeps it', async (t) => {
+  const f = await fixture(t);
+  const running = deferred();
+  f.harness.ask = async (sessionId, text) => {
+    f.calls.push(['ask', sessionId, text]);
+    await running.promise;
+    return '完成';
+  };
+  const prompt = f.send('长任务');
+  await eventually(() => f.calls.some(([op]) => op === 'ask'));
+  await f.send('/m');
+  await f.pick(5);
+  assert.equal(f.state.sessionFor(key), null);
+  const receipt = f.sent.findLast((item) => item.text.includes('已开启新会话。请发送你的问题。'));
+  assert.match(receipt.text, /旧会话的任务仍在继续运行，结果会回到旧会话；本聊天的新消息将从新会话开始。/);
+  assert.equal(f.calls.filter(([op]) => op === 'ask').length, 1, 'the running turn is not interrupted');
   running.resolve();
   await prompt;
 });

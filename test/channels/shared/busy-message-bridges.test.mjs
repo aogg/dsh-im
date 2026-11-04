@@ -35,6 +35,7 @@ function fixture(channel, { mode = 'queue', canCommand = true } = {}) {
   const active = new Map();
   const status = { messagesReceived: 0, messagesReplied: 0, messagesRejected: 0 };
   const first = deferred();
+  let createdSessions = 0;
   let failSteer = false;
   let refuseSteer = false;
   let failReceipt = false;
@@ -44,11 +45,15 @@ function fixture(channel, { mode = 'queue', canCommand = true } = {}) {
     clearSession: async (key) => { sessions.delete(key); },
     hasSeen: (id) => seen.has(id), markSeen: async (id) => { seen.add(id); },
     unmarkSeen: async (id) => seen.delete(id), pendingSenders: () => [],
+    pendingSessionTitles: new Map(),
+    setPendingSessionTitle: async (key, title) => { state.pendingSessionTitles.set(key, title); },
+    pendingSessionTitle: (key) => state.pendingSessionTitles.get(key) ?? null,
+    clearPendingSessionTitle: async (key) => { state.pendingSessionTitles.delete(key); },
   };
   const harness = {
     currentBusyMessageMode: () => mode,
     ensureRunning: async () => {}, currentWorkspace: () => null,
-    createSession: async () => `session-${sessions.size + 1}`,
+    createSession: async () => `session-${++createdSessions}`,
     sessionExists: async () => true, hasActiveTurn: async () => active.size > 0,
     isSessionRunning: async () => active.size > 0,
     workspaceSession: (id) => ({
@@ -119,7 +124,7 @@ function fixture(channel, { mode = 'queue', canCommand = true } = {}) {
       content: JSON.stringify({ text }), mentions: group ? [{ key: '@bot', id: { open_id: 'bot' } }] : [],
     } };
   }
-  return { bridge, harness, state, sessions, asks, steers, replies, status, first, message,
+  return { bridge, harness, state, sessions, asks, steers, replies, status, first, created: () => createdSessions, message,
     mode: (value) => { mode = value; }, failSteer: () => { failSteer = true; },
     refuseSteer: () => { refuseSteer = true; }, failReceipt: () => { failReceipt = true; } };
 }
@@ -183,6 +188,66 @@ for (const channel of channels) {
     f.first.resolve();
     await Promise.all([first, next]);
     assert.equal(f.asks.length, 2);
+  });
+  test(`${channel}: /new while busy unbinds immediately, stages the title and leaves the turn alone`, async (t) => {
+    const f = fixture(channel);
+    t.after(() => f.first.resolve());
+    const first = f.bridge.accept(f.message('one', 'long task'));
+    await eventually(() => f.asks.length === 1);
+    const key = [...f.sessions.keys()][0];
+    assert.ok(key, 'the running turn has bound a session');
+    const reply = f.bridge.accept(f.message('newcmd', '/new 标题'));
+    await reply;
+    assert.equal(f.sessions.get(key), undefined, 'the binding clears at once, not after the turn');
+    assert.equal(f.state.pendingSessionTitles.get(key), '标题');
+    assert.ok(f.replies.some((text) => text.includes('旧会话的任务仍在继续运行，结果会回到旧会话')),
+      'the busy receipt explains where the old result lands');
+    assert.ok(f.replies.some((text) => text.includes('下一条消息创建的新会话将使用标题「标题」')),
+      'the staged title is announced');
+    assert.ok(!f.replies.some((text) => text.includes('已排队')), '/new must not join the queue');
+    assert.equal(f.asks.length, 1, 'the running turn is not interrupted');
+    assert.equal(f.steers.length, 0);
+    f.first.resolve();
+    await first;
+    await f.bridge.waitForIdle();
+    assert.equal(f.asks.length, 1, 'no extra turn was started by /new');
+    // The next message after the old turn starts the new session.
+    const next = f.bridge.accept(f.message('after-new', '新话题问题'));
+    await next;
+    assert.equal(f.asks.length, 2);
+    assert.notEqual(f.asks[1].id, f.asks[0].id, 'the follow-up runs on a fresh session');
+    assert.equal(f.created(), 2, 'a second session was created for the new topic');
+    assert.equal(f.state.pendingSessionTitles.get(key), undefined, 'the staged title was consumed');
+  });
+  test(`${channel}: /new still refuses while a question or approval waits`, async (t) => {
+    const f = fixture(channel);
+    t.after(() => f.first.resolve());
+    const answered = deferred();
+    const originalAsk = f.harness.workspaceSession;
+    const askWrapper = (id) => ({
+      ...originalAsk(id),
+      ask: async (text, options) => {
+        await options.onInteraction({
+          kind: 'question', interactionId: `question-${channel}`, rpcId: `question-${channel}`, sessionId: id,
+          payload: { type: 'question/requested', sessionId: id, questions: [{ id: 'answer', question: '请回答' }] },
+          respond: async (value) => { answered.value = value; answered.resolve(); return { accepted: true }; },
+        });
+        await answered.promise;
+        return '完成';
+      },
+    });
+    f.harness.workspaceSession = askWrapper;
+    const first = f.bridge.accept(f.message('one', 'start a question'));
+    await eventually(() => f.replies.some((text) => text.includes('请回答')));
+    const key = [...f.sessions.keys()][0];
+    await f.bridge.accept(f.message('newcmd', '/new'));
+    assert.ok(f.replies.some((text) => text.includes('当前有等待回答的问题或待审批的请求')),
+      'the pending question keeps /new away');
+    assert.equal(f.sessions.get(key), 'session-1', 'the refusal keeps the binding');
+    assert.equal(f.state.pendingSessionTitles.size, 0);
+    f.first.resolve();
+    answered.resolve({ ok: true });
+    await first;
   });
   for (const outcome of ['refuseSteer', 'failSteer', 'failReceipt']) {
     test(`${channel}: ${outcome} preserves exactly one message path`, async (t) => {

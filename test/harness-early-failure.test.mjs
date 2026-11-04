@@ -104,7 +104,7 @@ for (const [channel, exportName] of clients) {
 }
 
 for (const channel of ['discord', 'whatsapp']) {
-  test(`${channel} bridge reports the model error and drains a queued /new`, async (t) => {
+  test(`${channel} bridge reports the model error while a running /new has already unbound`, async (t) => {
     const title = channel === 'discord' ? 'Discord' : 'Whatsapp';
     const { [`${title}HarnessClient`]: Client } = await import(`../src/channels/${channel}/harness-client.mjs`);
     const { [`${title}HarnessBridge`]: Bridge } = await import(`../src/channels/${channel}/${channel}-bridge.mjs`);
@@ -112,12 +112,18 @@ for (const channel of ['discord', 'whatsapp']) {
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(2_000)]);
     let events = [end(41, 3, { kind: 'completed' })];
+    let prompted = () => {};
+    const promptedPromise = new Promise((resolve) => { prompted = resolve; });
     client.sessionExists = async () => true;
     client.rpc = async (method, _payload, _timeout, options) => {
       if (method === 'host.describe') return {};
       if (method === 'workspace.list') return { archivedSessionIds: [] };
       if (method === 'session.history') return { events: events.map(event => ({ event })) };
-      if (method === 'session.prompt') { events.push(...failedPrompt(options.rpcId)); return { accepted: true }; }
+      if (method === 'session.prompt') {
+        prompted();
+        events.push(...failedPrompt(options.rpcId));
+        return { accepted: true };
+      }
       assert.fail(`unexpected RPC ${method}`);
     };
     client.watchInteractions = async (_sessionId, { signal, onOpen }) => {
@@ -136,7 +142,12 @@ for (const channel of ['discord', 'whatsapp']) {
     const message = (messageId, content) => ({ messageId, content, senderId: 'owner',
       senderIsBot: false, kind: 'direct', conversationId: 'chat', addressed: true,
       replyTarget: { jid: 'self', selfChat: true, id: 'chat' } });
-    await Promise.all([bridge.accept(message('question', 'hello')), bridge.accept(message('new', '/new'))]);
+    const turn = bridge.accept(message('question', 'hello'));
+    await promptedPromise;
+    // The command no longer queues behind the turn: it unbinds at once while
+    // the prompt is in flight, and the failing turn still reports into the chat.
+    await bridge.accept(message('new', '/new'));
+    await turn;
     assert.equal(signal.aborted, false, 'the failure must release the queue before the guard timeout');
     assert.ok(sent.some(text => text.includes('当前模型不存在')));
     assert.ok(sent.some(text => text.includes('已开启全新 Harness 会话')));

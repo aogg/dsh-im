@@ -76,7 +76,7 @@ import {
 } from './message-failure.mjs';
 import { logDeliveryFailure } from './delivery-failure-log.mjs';
 import { beginStatusReaction } from './status-reaction.mjs';
-import { parseNewCommand, startNewConversation } from './new-command.mjs';
+import { parseNewCommand, startNewConversation, newConversationPendingInteractionMessage, newConversationWhileBusyNotice } from './new-command.mjs';
 
 /** Cap and TTL for the in-memory workspace-picker snapshots behind button presses. */
 const MAX_WORKSPACE_CARDS = 50;
@@ -470,6 +470,18 @@ export class TextHarnessBridge {
     }
     const collectingBatch = normalized.kind === 'direct'
       && this.#batches.status(key).phase === 'collecting';
+    // `/new` answers outside the queue: even while a turn runs or messages
+    // queue it unbinds immediately, stages its optional title, and explains
+    // that the old task keeps running into the old session. Only a pending
+    // question or approval still refuses, so an in-flight interaction keeps
+    // its answering route. The queued branch inside #process remains for
+    // replayed queue entries.
+    const newCommand = collectingBatch || hasInboundImages(normalized) || hasInboundFiles(normalized)
+      ? { matched: false, title: null }
+      : parseNewCommand(text);
+    if (newCommand.matched && (normalized.kind !== 'group' || normalized.addressed === true)) {
+      return this.#finishNewCommandMessage(normalized, messageId, key, newCommand.title);
+    }
     const commandRunner = collectingBatch ? null : isClearCommand(text) ? runClearCommand
       : isHistoryCommand(text) ? runHistoryCommand
       : hasInboundFiles(normalized) ? null : isControlCommand(text)
@@ -785,6 +797,63 @@ export class TextHarnessBridge {
         `[dsh-im:${this.#descriptor.key}] failed to process a batch input message [${failure.referenceId}]:`,
         messageFailureDiagnostic(error, failure),
       );
+    }).finally(() => {
+      this.#acceptedMessageIds.delete(messageId);
+      this.#commandTasks.delete(task);
+    });
+    this.#commandTasks.add(task);
+    return task;
+  }
+
+  /**
+   * `/new` answered outside the queue: the binding clears immediately even
+   * while a turn runs or messages queue, the optional title is staged, and the
+   * receipt explains that the old task keeps running into the old session. A
+   * pending question or approval still refuses, so an in-flight interaction
+   * keeps its answering route.
+   */
+  #finishNewCommandMessage(message, messageId, key, title) {
+    let task;
+    task = (async () => {
+      if (this.#state.hasSeen(messageId)) return;
+      await this.#state.markSeen(messageId);
+      this.#status.messagesReceived += 1;
+      this.#status.lastMessageAt = new Date().toISOString();
+      if (this.#pendingInteractions.has(key) || this.#approvals.hasPending(key)) {
+        await this.#bot.sendText(message.replyTarget, newConversationPendingInteractionMessage());
+        this.#status.lastError = null;
+        return;
+      }
+      const busy = this.#queues.has(key);
+      const receipt = await startNewConversation({
+        state: this.#state, harness: this.#harness, key, title,
+      });
+      if (this.#contextHooks?.onSessionCleared) {
+        try {
+          await this.#contextHooks.onSessionCleared(key);
+        } catch (error) {
+          // The cleared session is already done; a failed context reset must not block the command.
+          this.#logger.warn?.(`[dsh-im:${this.#descriptor.key}] failed to reset context anchors after /new:`, error?.message ?? error);
+        }
+      }
+      await this.#bot.sendText(
+        message.replyTarget,
+        `${busy ? `${newConversationWhileBusyNotice()}\n` : ''}${receipt}\n${t('请发送你的问题。')}`,
+      );
+      this.#status.lastError = null;
+    })().catch(async (error) => {
+      if (this.#signal?.aborted) {
+        message.statusReaction?.clear();
+        return;
+      }
+      message.statusReaction?.error();
+      this.#status.lastError = error?.message ?? String(error);
+      const failure = setLastMessageFailure(this.#status, error);
+      this.#logger.error?.(
+        `[dsh-im:${this.#descriptor.key}] failed to process a command [${failure.referenceId}]:`,
+        messageFailureDiagnostic(error, failure),
+      );
+      await this.#bot.sendText(message.replyTarget, messageFailureText(failure)).catch(() => undefined);
     }).finally(() => {
       this.#acceptedMessageIds.delete(messageId);
       this.#commandTasks.delete(task);

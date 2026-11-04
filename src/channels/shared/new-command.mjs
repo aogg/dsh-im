@@ -1,5 +1,6 @@
 import { t } from './i18n.mjs';
 import { cleanSessionTitleText, truncateSessionTitle } from './session-title.mjs';
+import { withSessionBindingLock } from './session-binding-lock.mjs';
 
 /**
  * "/new" with an optional title. The command word and the content must be
@@ -33,6 +34,22 @@ export function newSessionTitleNotice(title) {
 }
 
 /**
+ * Why a `/new` was refused: a question or an approval is still waiting for its
+ * answer, and unbinding now would risk where that answer lands.
+ */
+export function newConversationPendingInteractionMessage() {
+  return t('当前有等待回答的问题或待审批的请求，请先作答或审批；要放弃请发送 /stop 后再发 /new。');
+}
+
+/**
+ * The busy-time `/new` receipt note: the old task keeps running into the old
+ * session, and only the messages sent after the command start the new one.
+ */
+export function newConversationWhileBusyNotice() {
+  return t('旧会话的任务仍在继续运行，结果会回到旧会话；本聊天的新消息将从新会话开始。');
+}
+
+/**
  * Store the pending title on the conversation's state. Fires only on stores
  * that implement it, so channel fixtures and older stores keep working.
  */
@@ -55,8 +72,13 @@ export async function resetSessionForNewCommand({ state, key, receipt, title }) 
 
 export async function startNewConversation({ state, harness, key, title } = {}) {
   const result = await harness.prepareConversationDirectory?.(key, { explicitNew: true });
-  await state.clearSession(key);
-  await storePendingSessionTitle(state, key, title);
+  // The unbind is a binding mutation: holding the session binding lock keeps it
+  // atomic against a creation that a queued message is already running, so a
+  // mid-transaction /new can neither be lost by the rebind nor corrupt it.
+  await withSessionBindingLock(state, key, async () => {
+    await state.clearSession(key);
+    await storePendingSessionTitle(state, key, title);
+  });
   if (title) {
     return [
       t('已开启全新 Harness 会话；下一条消息创建的新会话将使用标题「{title}」。', { title }),
@@ -64,4 +86,26 @@ export async function startNewConversation({ state, harness, key, title } = {}) 
     ].filter(Boolean).join('\n');
   }
   return [t('已开启全新 Harness 会话。'), result?.warning ? t(result.warning) : null].filter(Boolean).join('\n');
+}
+
+/**
+ * The busy-time `/new` runner for the channel command chains that share the
+ * `run<Command>(text, harness, state, key, options)` shape. Returns null when
+ * the text is not a `/new` command (never with images or files), so the
+ * caller's chain keeps falling through. A pending question or approval still
+ * refuses; a running turn or queued messages do not: the binding clears inside
+ * the session binding lock immediately and the receipt explains that the old
+ * task keeps running in the old session.
+ */
+export async function runNewCommand(text, harness, state, key, options = {}) {
+  const { pendingInteraction = false, busy = false, hasImages = false, hasFiles = false } = options;
+  if (hasImages || hasFiles) return null;
+  const newCommand = parseNewCommand(text);
+  if (!newCommand.matched) return null;
+  if (pendingInteraction) return { message: newConversationPendingInteractionMessage() };
+  const receipt = await withSessionBindingLock(state, key, () => resetSessionForNewCommand({
+    state, key, title: newCommand.title,
+    receipt: t('已开启新会话。请发送你的问题。'),
+  }));
+  return { message: busy ? `${newConversationWhileBusyNotice()}\n${receipt}` : receipt };
 }

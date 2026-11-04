@@ -5760,6 +5760,7 @@ test('numeric new-session clears an idle binding without starting a turn', async
   assert.equal(fixture.state.sessionFor('p2p:ou_user'), null);
   assert.equal(askCalls, 0);
   const replies = sent.filter(({ msgType }) => msgType === 'text').map(({ content }) => JSON.parse(content).text);
+  console.log('DEBUG-REPLIES', JSON.stringify(replies));
   assert.ok(replies.includes('已开启全新 Harness 会话。'));
   assert.equal(replies.some((text) => text.includes('当前任务仍在运行')), false);
 });

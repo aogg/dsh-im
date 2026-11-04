@@ -6,7 +6,7 @@ import { basename } from 'node:path';
 import { chunkMarkdownText } from '../shared/markdown-chunks.mjs';
 import QRCode from 'qrcode';
 import { waitForFeishuOperation } from './feishu-channel.mjs';
-import { parseNewCommand, startNewConversation } from '../shared/new-command.mjs';
+import { parseNewCommand, startNewConversation, newConversationPendingInteractionMessage, newConversationWhileBusyNotice } from '../shared/new-command.mjs';
 import {
   botNamesFor,
   conversationKey,
@@ -2460,18 +2460,24 @@ export class FeishuHarnessBridge {
     }
     const newCommand = commandText === null ? { matched: false, title: null } : parseNewCommand(commandText);
     if (newCommand.matched) {
-      if (this.#queues.has(key) || this.#hasPendingInteraction(key)) {
+      // 忙时不再拦截：解绑立即生效，旧任务继续在旧会话运行，结果归旧会话；
+      // 只有待回答问题或待审批仍拒绝，作答路由完整性优先。
+      if (this.#hasPendingInteraction(key)) {
         await this.#send(
           event.message.chat_id,
-          t('当前任务仍在运行，请先停止任务或等待任务完成后再开启新会话。'),
+          newConversationPendingInteractionMessage(),
           { replyTo: event.message.message_id },
         );
         return;
       }
+      const busy = this.#queues.has(key);
       await this.#clearChatScopeForNewCommand(event, key);
-      await this.#send(event.message.chat_id, await startNewConversation({
+      const receipt = await startNewConversation({
         state: this.#state, harness: this.#harness, key, title: newCommand.title,
-      }), { replyTo: event.message.message_id });
+      });
+      await this.#send(event.message.chat_id, busy
+        ? `${newConversationWhileBusyNotice()}\n${receipt}`
+        : receipt, { replyTo: event.message.message_id });
       await this.#sendMenuCard(key, event.message.chat_id, { replyTo: event.message.message_id });
       return;
     }
@@ -3570,13 +3576,21 @@ export class FeishuHarnessBridge {
         await this.#handleNewSessionMenu({ key, chatId, messageId, menuContext, newSessionActionId });
         return;
       }
-      // A queued menu pick runs after earlier messages; its own unfinished
-      // queue (including later messages) must not prevent the reset.
-      if ((!fromMessageQueue && this.#queues.has(key)) || this.#hasPendingInteraction(key)) {
-        await reply(t('当前任务仍在运行，请先停止任务或等待任务完成后再开启新会话。'));
+      // A queued menu pick runs after earlier messages; busy no longer blocks:
+      // the reset lands immediately and the old task keeps running into the old
+      // session. Only a pending question or approval still refuses.
+      if (this.#hasPendingInteraction(key)) {
+        await reply(newConversationPendingInteractionMessage());
         return;
       }
-      await reply(await startNewConversation({ state: this.#state, harness: this.#harness, key }));
+      // A queued menu pick runs after earlier messages; busy no longer blocks:
+      // the reset lands immediately and the old task keeps running into the old
+      // session. Only a pending question or approval still refuses. The busy
+      // note reads only a queue entry that is not this pick's own: a queued
+      // pick runs inside #handle while its own entry still sits in #queues.
+      const busy = !fromMessageQueue && this.#queues.has(key);
+      const receipt = await startNewConversation({ state: this.#state, harness: this.#harness, key });
+      await reply(busy ? `${newConversationWhileBusyNotice()}\n${receipt}` : receipt);
       await this.#sendMenuCard(key, chatId, { updateMessageId: messageId, replyTo: messageId });
       return;
     }
@@ -3758,9 +3772,12 @@ export class FeishuHarnessBridge {
           .catch((error) => this.#logger.warn?.('[dsh-feishu] menu state notice failed:', error?.message));
       }
     };
-    // A task can start while Feishu is updating the processing card.
-    if (this.#queues.has(key) || this.#hasPendingInteraction(key)) {
-      const message = t('当前任务仍在运行，请先停止任务或等待任务完成后再开启新会话。');
+    // A task can start while Feishu is updating the processing card; busy no
+    // longer blocks: the reset lands immediately and the old task keeps
+    // running into the old session. Only a pending question or approval still
+    // refuses.
+    if (this.#hasPendingInteraction(key)) {
+      const message = newConversationPendingInteractionMessage();
       await finish('failed', message);
       await this.#send(chatId, message, { replyTo: messageId });
       return;
@@ -3775,7 +3792,9 @@ export class FeishuHarnessBridge {
     }
     await finish('success');
     // A receipt delivery failure must not turn a completed reset into a retry.
-    await this.#send(chatId, receipt, { replyTo: messageId })
+    await this.#send(chatId, this.#queues.has(key)
+      ? `${newConversationWhileBusyNotice()}\n${receipt}`
+      : receipt, { replyTo: messageId })
       .catch((error) => this.#logger.warn?.('[dsh-feishu] new session receipt failed:', error?.message));
   }
 

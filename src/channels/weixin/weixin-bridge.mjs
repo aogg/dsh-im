@@ -38,7 +38,7 @@ import {
 } from '../shared/preset-command.mjs';
 import { runWorkspaceCommand } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
-import { parseNewCommand, resetSessionForNewCommand } from '../shared/new-command.mjs';
+import { parseNewCommand, resetSessionForNewCommand, runNewCommand } from '../shared/new-command.mjs';
 import {
   captureContextEnhancement,
   captureContextEnhancementSource,
@@ -466,6 +466,7 @@ export class WeixinHarnessBridge {
       : isHistoryCommand(commandText) ? runHistoryCommand
       : hasWeixinFileItems(message) ? null : isControlCommand(commandText)
       ? runControlCommand
+      : !hasWeixinImageItems(message) && parseNewCommand(commandText).matched ? runNewCommand
       : (isModelCommand(commandText)
           ? runModelCommand
           : (isPresetCommand(commandText) ? runPresetCommand : null));

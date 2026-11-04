@@ -26,7 +26,7 @@ import {
   runPresetCommand,
 } from '../shared/preset-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
-import { parseNewCommand, resetSessionForNewCommand } from '../shared/new-command.mjs';
+import { parseNewCommand, resetSessionForNewCommand, runNewCommand, newConversationPendingInteractionMessage, newConversationWhileBusyNotice } from '../shared/new-command.mjs';
 import {
   captureContextEnhancement,
   captureContextEnhancementSource,
@@ -663,6 +663,7 @@ export class QqHarnessBridge {
       : isPermissionCommand(commandText) ? runPermissionCommand
       : hasQqFileAttachments(message) ? null : isControlCommand(commandText)
       ? runControlCommand
+      : !hasQqImageAttachments(message) && parseNewCommand(commandText).matched ? runNewCommand
       : (isModelCommand(commandText)
           ? runModelCommand
           : (isPresetCommand(commandText) ? runPresetCommand : null));
@@ -985,7 +986,13 @@ export class QqHarnessBridge {
     const pendingInteraction = this.#pendingInteractions.has(key) || this.#approvals.hasPending(key);
     const isBusy = () => this.#queues.has(key) || this.#pendingInteractions.has(key)
       || this.#approvals.hasPending(key) || this.#batchInputs.status(key).phase !== 'idle';
-    const needsIdle = /^\/(?:new|session|workspace|wsnew|compact|clear)(?:\s|$)/u.test(command);
+    // /new no longer waits for idle: a running task or queued messages do not
+    // block it — only a pending question or approval still refuses.
+    const menuNewCommand = parseNewCommand(command);
+    if (menuNewCommand.matched && pendingInteraction) {
+      return { message: newConversationPendingInteractionMessage() };
+    }
+    const needsIdle = /^\/(?:session|workspace|wsnew|compact|clear)(?:\s|$)/u.test(command);
     if (isBusy() && needsIdle) {
       return { message: t('当前任务仍在运行，请先停止任务或等待任务完成后再执行此操作。') };
     }
@@ -1015,26 +1022,30 @@ export class QqHarnessBridge {
       if (isControlCommand(command)) return runControlCommand(command, this.#harness, this.#state, key, options);
       if (isModelCommand(command)) return runModelCommand(command, this.#harness, this.#state, key, options);
       if (isPresetCommand(command)) return runPresetCommand(command, this.#harness, this.#state, key, options);
-      const newCommand = parseNewCommand(command);
-      if (newCommand.matched) return withSessionBindingLock(this.#state, key, async () => {
-        if (isBusy()) return { message: t('当前任务仍在运行，请先停止任务或等待任务完成后再执行此操作。') };
+      if (menuNewCommand.matched) return withSessionBindingLock(this.#state, key, async () => {
+        // The wait may have opened a question or approval: it keeps its answer route.
+        if (this.#pendingInteractions.has(key) || this.#approvals.hasPending(key)) {
+          return { message: newConversationPendingInteractionMessage() };
+        }
         const locked = this.#menuContext(key);
         if (locked.workspace !== choice.context.workspace
           || locked.sessionWorkspace !== choice.context.sessionWorkspace
           || locked.sessionId !== choice.context.sessionId) {
           return { message: t('会话或工作区已变化，请重新发送 /m。') };
         }
-        return { message: await resetSessionForNewCommand({
-          state: this.#state, key, title: newCommand.title,
+        const receipt = await resetSessionForNewCommand({
+          state: this.#state, key, title: menuNewCommand.title,
           receipt: t('已开启新会话。请发送你的问题。'),
-        }) };
+        });
+        return { message: isBusy() ? `${newConversationWhileBusyNotice()}\n${receipt}` : receipt };
       });
       if (isClearCommand(command)) return runClearCommand(command, this.#harness, this.#state, key, options);
       if (command === '/compact') return runCompactCommand(command, this.#harness, this.#state, key, options);
       return runWorkspaceCommand(command, this.#harness, key);
     };
-    // Stop/steer must stay available while a slower menu mutation is pending.
-    if (isControlCommand(command)) return execute();
+    // Stop/steer must stay available while a slower menu mutation is pending;
+    // /new joins them: unbinding must not wait behind a slow menu command.
+    if (isControlCommand(command) || menuNewCommand.matched) return execute();
     const previous = this.#menuTasks.get(key) ?? Promise.resolve();
     const task = previous.catch(() => undefined).then(execute);
     this.#menuTasks.set(key, task);
