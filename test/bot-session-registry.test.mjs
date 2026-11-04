@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -143,6 +143,103 @@ test('invalid record arguments are ignored without touching the archive', async 
   }
   await registry.flush();
   assert.deepEqual([...registry.channelMap().entries()], []);
+});
+
+test('records a conversation origin and answers originOf lookups', async (t) => {
+  const file = await tempFile(t);
+  const registry = createBotSessionRegistry({ file, logger: console });
+
+  assert.equal(registry.originOf('s-origin'), null, 'an empty registry has no origin');
+  assert.equal(registry.record('s-origin', 'feishu', { botId: 'bot_feishu', conversationKey: 'p2p:ou_user' }), true);
+  assert.deepEqual(registry.originOf('s-origin'), {
+    channel: 'feishu', botId: 'bot_feishu', conversationKey: 'p2p:ou_user',
+  });
+  // Extra origin fields are dropped: only the validated pair is kept.
+  assert.equal(registry.record('s-origin', 'feishu', {
+    botId: 'bot_feishu', conversationKey: 'p2p:ou_user', injected: 'must-not-persist',
+  }), true);
+  assert.deepEqual(registry.originOf('s-origin'), {
+    channel: 'feishu', botId: 'bot_feishu', conversationKey: 'p2p:ou_user',
+  });
+  // A channel steer keeps the newest channel; the origin survives it.
+  assert.equal(registry.record('s-origin', 'qq'), true);
+  assert.deepEqual(registry.originOf('s-origin'), {
+    channel: 'qq', botId: 'bot_feishu', conversationKey: 'p2p:ou_user',
+  });
+  // Recording a new origin replaces the previous one (upsert).
+  assert.equal(registry.record('s-origin', 'qq', { botId: 'bot_qq', conversationKey: 'c2c:OPENID1' }), true);
+  assert.deepEqual(registry.originOf('s-origin'), {
+    channel: 'qq', botId: 'bot_qq', conversationKey: 'c2c:OPENID1',
+  });
+
+  await registry.flush();
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(stored.sessions['s-origin'].origin, {
+    botId: 'bot_qq', conversationKey: 'c2c:OPENID1',
+  });
+
+  // A fresh registry reads the origin back from the snapshot.
+  const second = createBotSessionRegistry({ file, logger: console });
+  assert.deepEqual(second.originOf('s-origin'), {
+    channel: 'qq', botId: 'bot_qq', conversationKey: 'c2c:OPENID1',
+  });
+  assert.equal(second.originOf('s-never-recorded'), null);
+});
+
+test('a legacy archive without origin fields reads back with originOf null', async (t) => {
+  const file = await tempFile(t);
+  await mkdir(join(file, '..'), { recursive: true });
+  await writeFile(file, JSON.stringify({
+    version: 1,
+    sessions: {
+      legacy: { channel: 'feishu', lastSeen: 1_000 },
+      mixed: { channel: 'qq', lastSeen: 2_000, origin: { botId: 'bot_qq', conversationKey: 'c2c:OPENID1' } },
+      brokenOrigin: { channel: 'qq', lastSeen: 3_000, origin: { botId: 42 } },
+    },
+  }), 'utf8');
+  const registry = createBotSessionRegistry({ file, logger: console });
+
+  assert.equal(registry.channelOf('legacy'), 'feishu');
+  assert.equal(registry.originOf('legacy'), null, 'a pre-origin entry has no origin');
+  assert.deepEqual(registry.originOf('mixed'), {
+    channel: 'qq', botId: 'bot_qq', conversationKey: 'c2c:OPENID1',
+  });
+  assert.equal(registry.originOf('brokenOrigin'), null, 'an invalid persisted origin is ignored');
+  // Re-recording upgrades the legacy entry without corrupting the file.
+  assert.equal(registry.record('legacy', 'feishu', { botId: 'bot_feishu', conversationKey: 'p2p:ou_user' }), true);
+  await registry.flush();
+  const second = createBotSessionRegistry({ file, logger: console });
+  assert.deepEqual(second.originOf('legacy'), {
+    channel: 'feishu', botId: 'bot_feishu', conversationKey: 'p2p:ou_user',
+  });
+});
+
+test('invalid origin arguments are refused and leave the plain channel record untouched', async (t) => {
+  const file = await tempFile(t);
+  const registry = createBotSessionRegistry({ file, logger: console });
+  assert.equal(registry.record('s-origin', 'feishu'), true, 'a plain record without origin stays valid');
+  const invalid = [
+    null,
+    'origin',
+    42,
+    [],
+    { botId: '', conversationKey: 'p2p:ou_user' },
+    { botId: 'bot_feishu', conversationKey: '' },
+    { conversationKey: 'p2p:ou_user' },
+    { botId: 'bot_feishu' },
+    { botId: 42, conversationKey: 'p2p:ou_user' },
+    { botId: 'bot_feishu', conversationKey: 42 },
+    { botId: `b${'x'.repeat(128)}`, conversationKey: 'p2p:ou_user' },
+    { botId: 'bot_feishu', conversationKey: `p2p:${'k'.repeat(1_024)}` },
+  ];
+  for (const origin of invalid) {
+    assert.equal(registry.record('s-origin', 'feishu', origin), false, `expected refusal for ${JSON.stringify(origin)}`);
+  }
+  assert.equal(registry.channelOf('s-origin'), 'feishu');
+  assert.equal(registry.originOf('s-origin'), null);
+  await registry.flush();
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal('origin' in stored.sessions['s-origin'], false);
 });
 
 test('the installer archives IM RPC user messages and stops after close', async (t) => {

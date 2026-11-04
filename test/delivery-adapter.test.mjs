@@ -366,6 +366,78 @@ test('all adapters enable, resolve, and revalidate one private Session target', 
   }
 });
 
+test('the origin question route derives a proactive chat target and defaults the pending key to the chat scope', async () => {
+  const presented = [];
+  const workspaces = { has: () => true, dsBotConversationKeys: () => [] };
+  const adapter = createDeliveryAdapter({
+    channel: 'feishu',
+    workspaces,
+    coreController: {
+      async presentSessionSyncQuestion(...args) { presented.push(args); return true; },
+    },
+    stateFor: async () => ({ snapshot: () => ({ sessions: {} }) }),
+  });
+  const interaction = { kind: 'question', interactionId: 'i-origin' };
+
+  assert.equal(await adapter.presentConversationQuestion('bot-feishu', {
+    channel: 'feishu', botId: 'bot-feishu', conversationKey: 'group:oc_chat',
+  }, interaction), true);
+  assert.deepEqual(presented.at(-1), [
+    'bot-feishu',
+    { targetId: '__origin__', conversationKey: 'group:oc_chat', kind: 'group', route: { chatId: 'oc_chat' } },
+    interaction,
+    { key: 'group:oc_chat' },
+  ], 'the pending key defaults to the chat scope key the message pipeline derives');
+
+  assert.equal(await adapter.presentConversationQuestion('bot-feishu', {
+    conversationKey: 'p2p:ou_user',
+  }, interaction), true);
+  assert.deepEqual(presented.at(-1)[1], {
+    targetId: '__origin__', conversationKey: 'p2p:ou_user', kind: 'user', route: { openId: 'ou_user' },
+  });
+
+  // A thread / managed-topic origin key falls back to its reachable chat scope.
+  for (const [originKey, scopeKey] of [
+    ['group:oc_chat:thread:om_1', 'group:oc_chat'],
+    ['group:oc_chat:managed:om_root', 'group:oc_chat'],
+    ['p2p:ou_user:thread:om_2', 'p2p:ou_user'],
+  ]) {
+    assert.equal(await adapter.presentConversationQuestion('bot-feishu', {
+      conversationKey: originKey,
+    }, interaction), true, originKey);
+    assert.deepEqual(presented.at(-1)[1], {
+      targetId: '__origin__', conversationKey: scopeKey,
+      kind: scopeKey.startsWith('p2p:') ? 'user' : 'group',
+      route: scopeKey.startsWith('p2p:') ? { openId: 'ou_user' } : { chatId: 'oc_chat' },
+    }, originKey);
+    assert.equal(presented.at(-1)[3].key, scopeKey, originKey);
+  }
+
+  // An explicit caller key wins over the derived default.
+  await adapter.presentConversationQuestion('bot-feishu', {
+    conversationKey: 'group:oc_chat:thread:om_1',
+  }, interaction, { key: 'caller-key' });
+  assert.equal(presented.at(-1)[3].key, 'caller-key');
+
+  // Unmappable keys answer false without calling the controller.
+  const before = presented.length;
+  for (const conversationKey of [undefined, '', 'weird', 'group:', 'oc_chat']) {
+    assert.equal(await adapter.presentConversationQuestion('bot-feishu', {
+      conversationKey,
+    }, interaction), false, String(conversationKey));
+  }
+  assert.equal(presented.length, before);
+
+  // A controller without the question capability stays silent.
+  const incapable = createDeliveryAdapter({
+    channel: 'feishu', workspaces, coreController: {},
+    stateFor: async () => ({ snapshot: () => ({ sessions: {} }) }),
+  });
+  assert.equal(await incapable.presentConversationQuestion('bot-feishu', {
+    conversationKey: 'group:oc_chat',
+  }, interaction), false);
+});
+
 test('delivery adapter delegates target CRUD to the existing workspace store', async () => {
   const calls = [];
   const workspaces = {
