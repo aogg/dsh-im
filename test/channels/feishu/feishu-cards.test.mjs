@@ -22,6 +22,8 @@ import {
   presetCard,
   questionCard,
   resolveModelWindowOffset,
+  RUNNING_SESSION_ROWS,
+  runningSessionsCard,
   sessionListCard,
   statusCard,
   steerCard,
@@ -1107,4 +1109,160 @@ test('a severity notice card can carry notification buttons while keeping its st
 
   // No buttons: the output is byte-identical to the pre-actions style card.
   assert.equal(noticeCard(notice, { buttons: [] }), noticeCard(notice));
+});
+
+// ── 运行中会话：菜单卡总入口形态（5.8.9 改版）───────────────────────────────
+//
+// 菜单卡外层不再逐会话列按钮行：只留标题行（带数量）+ 恰好一个「查看全部
+// （共 N 个）」总入口（running 动作）+ 🔄 刷新；逐会话切换/翻页/跨机器人提示
+// 全部收敛在独立列表卡 runningSessionsCard 内。
+
+function runningSession(id, overrides = {}) {
+  return {
+    sessionId: id,
+    title: `任务 ${id}`,
+    botId: 'bot-self',
+    botName: '本机助手',
+    channel: 'feishu',
+    workspacePath: '/work/alpha',
+    mine: true,
+    ...overrides,
+  };
+}
+
+test('the menu running block shows a title row plus exactly one view-all entry', () => {
+  const card = JSON.parse(menuCard({
+    sessions: [],
+    runningSessions: { sessions: [
+      runningSession('s-1'),
+      runningSession('s-2', { mine: false, botName: '隔壁机器人', asking: true }),
+      runningSession('s-3'),
+    ] },
+  }));
+  const rows = card.body.elements.filter((element) => element.tag === 'div');
+  assert.deepEqual(
+    rows.map((element) => element.text.content).filter((content) => content.includes('⏱ 运行中会话')),
+    ['**⏱ 运行中会话**（3）'],
+    'the block carries exactly one title row with the live count',
+  );
+  const actions = buttons(card).map((button) => button.behaviors[0].value.action);
+  assert.equal(actions.filter((action) => action === 'running').length, 1,
+    'the block carries exactly one view-all entry button');
+  assert.equal(actions.includes('running_refresh'), true, 'the refresh button stays');
+  assert.equal(actions.some((action) => typeof action === 'string' && action.startsWith('use:')), false,
+    'per-session switch buttons must not leak back into the menu card');
+  assert.equal(actions.some((action) => typeof action === 'string' && action.startsWith('running_foreign:')), false,
+    'cross-bot read-only buttons must not leak back into the menu card');
+  const entry = buttons(card).find((button) => button.behaviors[0].value.action === 'running');
+  assert.equal(entry.text.content, '查看全部（共 3 个）');
+  // 逐行会话的 🟢/❓/🔒 图标也只属于列表卡，菜单卡保持短小。
+  assert.equal(JSON.stringify(card).includes('🟢'), false);
+  assert.equal(JSON.stringify(card).includes('🔒'), false);
+  assert.equal(JSON.stringify(card).includes('❓'), false);
+});
+
+test('the menu running block renders an empty state without an entry button', () => {
+  const card = JSON.parse(menuCard({ sessions: [], runningSessions: { sessions: [] } }));
+  const actions = buttons(card).map((button) => button.behaviors[0].value.action);
+  assert.equal(actions.includes('running'), false,
+    'an empty block must not render the view-all entry');
+  assert.equal(actions.includes('running_refresh'), true, 'the refresh button stays');
+  assert.match(JSON.stringify(card), /\*\*⏱ 运行中会话\*\*（0）/u);
+  assert.match(JSON.stringify(card), /暂无运行中的会话/u);
+});
+
+test('the menu running block degrades to a notice line while the overview is unavailable', () => {
+  for (const overview of [{ sessions: [], unavailable: true }, null]) {
+    const card = JSON.parse(menuCard({ sessions: [], runningSessions: overview }));
+    const actions = buttons(card).map((button) => button.behaviors[0].value.action);
+    assert.equal(actions.includes('running'), false, 'no entry while data cannot be read');
+    assert.equal(actions.includes('running_refresh'), true, 'the refresh button stays for a retry');
+    assert.match(JSON.stringify(card), /暂时读不到运行中会话/u);
+  }
+});
+
+test('the menu omits the running block entirely when no provider is wired', () => {
+  for (const ctx of [undefined, { sessions: [] }]) {
+    const card = JSON.parse(menuCard(ctx));
+    assert.equal(JSON.stringify(card).includes('⏱ 运行中会话'), false);
+    assert.equal(buttons(card).some((button) => button.behaviors[0].value.action === 'running_refresh'), false);
+  }
+});
+
+test('the menu running block counts only rows that carry a session id', () => {
+  const card = JSON.parse(menuCard({
+    sessions: [],
+    runningSessions: { sessions: [runningSession('s-1'), { title: '没有 id 的行' }, null] },
+  }));
+  assert.match(JSON.stringify(card), /\*\*⏱ 运行中会话\*\*（1）/u);
+  assert.match(JSON.stringify(card), /查看全部（共 1 个）/u);
+});
+
+// ── 运行中会话列表卡（总入口打开的独立卡片）────────────────────────────────
+
+test('the running sessions card keeps per-page rows with use and foreign actions', () => {
+  const sessions = [
+    ...Array.from({ length: 8 }, (_, index) => runningSession(`s-${index + 1}`)),
+    runningSession('s-9', { asking: true }),
+    runningSession('s-10', { mine: false, botName: '别家机器人' }),
+    runningSession('s-11', { mine: false, botName: null, channel: 'wecom' }),
+    runningSession('s-12', { mine: false, botName: null, channel: null }),
+  ];
+  const first = JSON.parse(runningSessionsCard({ sessions }, { page: 0 }));
+  assert.match(JSON.stringify(first), /第 1\/2 页 · 共 12 个/u);
+  const firstRows = buttons(first)
+    .filter((button) => /^use:|running_foreign:/.test(button.behaviors[0].value.action ?? ''));
+  assert.equal(firstRows.length, RUNNING_SESSION_ROWS);
+  assert.deepEqual(firstRows.map((button) => button.behaviors[0].value.action), [
+    'use:s-1', 'use:s-2', 'use:s-3', 'use:s-4', 'use:s-5',
+    'use:s-6', 'use:s-7', 'use:s-8', 'use:s-9',
+    'running_foreign:别家机器人',
+  ]);
+  // 行内图标：本机器人运行 🟢 / 提问 ❓ / 跨机器人 🔒。
+  assert.equal(firstRows[0].text.content.startsWith('🟢 '), true);
+  assert.equal(firstRows[8].text.content.startsWith('❓ '), true);
+  assert.equal(firstRows[9].text.content.startsWith('🔒 '), true);
+  const firstNav = buttons(first)
+    .filter((button) => /^running(:|$)/.test(button.behaviors[0].value.action ?? ''));
+  assert.deepEqual(firstNav.map((button) => [button.text.content, button.behaviors[0].value.action]), [
+    ['第一页', 'running:0'],
+    ['下一页 ▶', 'running:1'],
+  ]);
+
+  const second = JSON.parse(runningSessionsCard({ sessions }, { page: 1 }));
+  assert.match(JSON.stringify(second), /第 2\/2 页 · 共 12 个/u);
+  const secondRows = buttons(second)
+    .filter((button) => /^use:|running_foreign:/.test(button.behaviors[0].value.action ?? ''));
+  assert.deepEqual(secondRows.map((button) => button.behaviors[0].value.action), [
+    'running_foreign:企业微信', 'running_foreign:未知机器人',
+  ]);
+  // 机器人名取不到时回退渠道名，渠道名也取不到才显示「未知机器人」。
+  assert.match(secondRows[0].text.content, /🔒 .*｜.*｜.*｜运行中/u);
+  assert.match(secondRows[0].text.content, /企业微信/u);
+  assert.match(secondRows[1].text.content, /未知机器人/u);
+  const secondNav = buttons(second)
+    .filter((button) => /^running(:|$)/.test(button.behaviors[0].value.action ?? ''));
+  assert.deepEqual(secondNav.map((button) => [button.text.content, button.behaviors[0].value.action]), [
+    ['◀ 上一页', 'running:0'],
+    ['最后一页', 'running:1'],
+  ]);
+  // 越界页码钳制到最后一页，不渲染空页。
+  const clamped = JSON.parse(runningSessionsCard({ sessions }, { page: 9 }));
+  assert.match(JSON.stringify(clamped), /第 2\/2 页 · 共 12 个/u);
+});
+
+test('the running sessions card degrades and stays empty without rows', () => {
+  const unavailable = JSON.parse(runningSessionsCard({ sessions: [], unavailable: true }));
+  assert.match(JSON.stringify(unavailable), /暂时读不到运行中会话/u);
+  assert.equal(buttons(unavailable).some((button) => /^use:|running_foreign:/.test(button.behaviors[0].value.action ?? '')), false);
+
+  const empty = JSON.parse(runningSessionsCard({ sessions: [] }));
+  assert.match(JSON.stringify(empty), /暂无运行中的会话/u);
+  // 头部与底部固定操作不随数据变化。
+  assert.equal(JSON.parse(runningSessionsCard({ sessions: [runningSession('s-1')] })).header.title.content, '⏱ 运行中会话');
+  for (const card of [unavailable, empty]) {
+    const actions = buttons(card).map((button) => button.behaviors[0].value.action);
+    assert.deepEqual(actions.slice(-2), ['running_refresh', 'back_to_menu']);
+    assert.equal(buttons(card).some((button) => button.behaviors[0].value.action === 'running'), false);
+  }
 });

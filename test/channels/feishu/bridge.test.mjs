@@ -14564,3 +14564,93 @@ test('a plain session-sync DM question still presents without topic anchoring', 
   assert.equal(replies.length, 0, 'no origin anchor, no threaded reply');
   assert.equal(creates.length, 1);
 });
+
+// ── 运行中会话：[unavailable, count] 内容签名（5.8.9 总入口改版）────────────
+
+test('the silent running-session refresh patches only on count or failure changes', async (t) => {
+  // 静默刷新由 5 秒 interval 驱动；用假时钟推进，避免真实等待。
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const fixture = stateFixture();
+  const sent = [];
+  const patches = [];
+  let overview = { sessions: [{ sessionId: 's-1', title: '任务 A', botId: 'bot-self', asking: false }] };
+  let fetches = 0;
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async (outgoing) => sent.push(outgoing), async (request) => {
+      patches.push(request);
+    }),
+    channel: {},
+    harness: sessionsHarness(1),
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    botId: 'bot-self',
+    runningSessionsFor: async () => {
+      fetches += 1;
+      return overview;
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  await bridge.accept(event('running-menu-open', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  assert.equal(fetches, 1, 'the menu build fetches the overview once');
+  // cardClient 已把 interactive 内容解析成对象。
+  const menu = sent.at(-1).content;
+  assert.equal(buttonsFromCard(menu).filter((button) => callbackAction(button) === 'running').length, 1,
+    'the menu keeps the single view-all entry');
+  assert.equal(buttonsFromCard(menu).some((button) => String(callbackAction(button)).startsWith('use:')), false,
+    'the menu still lists no per-session rows');
+  // cardClient 从 om_card_1 顺序编号：这张初始菜单卡就是后续 patch 的目标。
+  const messageId = 'om_card_1';
+
+  // interval 回调是 fire-and-forget promise：tick 之后用 macrotask 边界把微任务
+  // 链冲干净，确保下一次 tick 前上一次刷新已落定（inFlight 已复位）。
+  const flushRefresh = async () => {
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  // 逐行字段全变（改名、asking 翻转、归属变化），数量不变：签名不变，不 patch。
+  overview = { sessions: [{ sessionId: 's-1', title: '任务 A 改名', botId: 'bot-other', asking: true }] };
+  t.mock.timers.tick(5_000);
+  await flushRefresh();
+  assert.equal(fetches, 2, 'the silent refresh must keep re-reading the overview');
+  assert.equal(patches.length, 0, 'line-level changes must not patch the menu card');
+
+  // 数量变化才 patch：原地重写同一张菜单卡，标题行与总入口数量同步更新。
+  overview = { sessions: [
+    { sessionId: 's-1', title: '任务 A 改名', botId: 'bot-other', asking: true },
+    { sessionId: 's-2', title: '任务 B', botId: 'bot-self' },
+  ] };
+  t.mock.timers.tick(5_000);
+  await flushRefresh();
+  assert.equal(fetches, 3, 'the count change must trigger exactly one more fetch');
+  assert.equal(patches.length, 1, 'exactly one patch for one count change');
+  assert.equal(patches[0].path.message_id, messageId, 'the patch rewrites the same menu card');
+  // patch 请求体里的 content 才是 JSON 字符串。
+  const patched = JSON.parse(patches[0].data.content);
+  assert.match(JSON.stringify(patched), /\*\*⏱ 运行中会话\*\*（2）/u);
+  assert.match(JSON.stringify(patched), /查看全部（共 2 个）/u);
+
+  // 失败降级同样是可见变化：patch 成降级提示，总入口消失。
+  overview = { sessions: [], unavailable: true };
+  t.mock.timers.tick(5_000);
+  await flushRefresh();
+  assert.equal(patches.length, 2, 'a failure change must patch the menu card');
+  const degraded = JSON.parse(patches[1].data.content);
+  assert.match(JSON.stringify(degraded), /暂时读不到运行中会话/u);
+  assert.equal(buttonsFromCard(degraded).some((button) => callbackAction(button) === 'running'), false);
+  assert.equal(buttonsFromCard(degraded).some((button) => callbackAction(button) === 'running_refresh'), true);
+
+  // 恢复可读的空态：再 patch 一次，空态一行且无总入口。
+  overview = { sessions: [] };
+  t.mock.timers.tick(5_000);
+  await flushRefresh();
+  assert.equal(patches.length, 3, 'returning to an empty overview must patch too');
+  const empty = JSON.parse(patches[2].data.content);
+  assert.match(JSON.stringify(empty), /暂无运行中的会话/u);
+  assert.equal(buttonsFromCard(empty).some((button) => callbackAction(button) === 'running'), false);
+  assert.equal(buttonsFromCard(empty).some((button) => callbackAction(button) === 'running_refresh'), true);
+});
+
