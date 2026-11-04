@@ -1036,6 +1036,39 @@ test('/model success calls persistBotModel exactly once with the applied selecti
   );
 });
 
+test('persistBotModel receives the origin conversation key as its second argument', async () => {
+  const contexts = [];
+  const track = (selection, context) => { contexts.push(context); };
+
+  // 已绑定会话：conversationKey 就是本次命令的会话键（5.8.9 起实现方据此写
+  // 工作区级模型记忆）。
+  const bound = fixture({ initialSessionId: 'session-one' });
+  const boundResult = await runModelCommand(
+    '/model deepseek-official/deepseek-v4-pro',
+    bound.harness,
+    bound.state,
+    'direct:one',
+    { persistBotModel: track },
+  );
+  assert.match(boundResult.message, /模型已切换为/);
+  assert.deepEqual(contexts, [{ conversationKey: 'direct:one' }]);
+
+  // 未绑定会话（/model 新建路径）：回调仍带同一个会话键。
+  const fresh = fixture({ initialSessionId: null });
+  const freshResult = await runModelCommand(
+    '/model deepseek-official/deepseek-v4-pro',
+    fresh.harness,
+    fresh.state,
+    'group:oc_topic:managed:om_root',
+    { persistBotModel: track },
+  );
+  assert.match(freshResult.message, /模型已切换为/);
+  assert.deepEqual(contexts, [
+    { conversationKey: 'direct:one' },
+    { conversationKey: 'group:oc_topic:managed:om_root' },
+  ]);
+});
+
 test('/model persists the resolved reasoningEffort together with the selection', async () => {
   const persisted = [];
   const resolvedDefault = {

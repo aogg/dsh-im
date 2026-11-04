@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -376,4 +376,287 @@ test('reasoning catalog exposes sanitized public metadata and preserves opaque e
   assert.equal(confirmsModelSelection(REASONING_MODEL, MODEL), true);
   assert.equal(confirmsModelSelection(MODEL, REASONING_MODEL), false);
   assert.equal(confirmsModelSelection({ ...MODEL, reasoningEffort: 'high' }, REASONING_MODEL), false);
+});
+
+// ── 工作区级模型记忆（5.8.9）：workspaceModels 存取 / normalize / 守卫 ─────────
+
+test('BotWorkspaceStore persists per-workspace model memories and reads them back', async (t) => {
+  const { path, workspace } = await fixture(t);
+  const workspace2 = join(await realpath(await mkdtemp(join(tmpdir(), 'dsh-im-ws2-'))), 'ws2');
+  await mkdir(workspace2);
+  const store = await new BotWorkspaceStore(path, { defaultWorkspace: workspace }).load();
+  await store.ensure('bot_one');
+  await store.ensure('bot_two');
+  assert.equal(store.workspaceModelFor('bot_one', workspace), null, 'an empty store has no memories');
+
+  // 非规范路径写入与读取走同一把 resolve 钥匙。
+  await store.setWorkspaceModel('bot_one', join(workspace, 'nested', '..'), MODEL);
+  assert.deepEqual(store.workspaceModelFor('bot_one', workspace), MODEL);
+  assert.equal(store.workspaceModelFor('bot_two', workspace), null, 'memories are per bot');
+  await store.setWorkspaceModel('bot_one', workspace2, REASONING_MODEL);
+  assert.deepEqual(store.workspaceModelFor('bot_one', workspace2), REASONING_MODEL);
+  assert.equal(store.modelFor('bot_one'), null, 'workspace memories never touch the bot-level default');
+
+  // 持久化形状：顶层 workspaceModels = botId → 规范化工作区路径 → 选择。
+  const stored = JSON.parse(await readFile(path, 'utf8'));
+  assert.deepEqual(stored, {
+    version: 1,
+    workspaces: { bot_one: workspace, bot_two: workspace },
+    workspaceModels: {
+      bot_one: { [workspace]: MODEL, [workspace2]: REASONING_MODEL },
+    },
+  });
+
+  const reloaded = await new BotWorkspaceStore(path, { defaultWorkspace: tmpdir() }).load();
+  assert.deepEqual(reloaded.workspaceModelFor('bot_one', workspace), MODEL);
+  assert.deepEqual(reloaded.workspaceModelFor('bot_one', workspace2), REASONING_MODEL);
+
+  // null 删除：只删该工作区键，其余记忆原样保留。
+  await reloaded.setWorkspaceModel('bot_one', workspace2, null);
+  assert.equal(reloaded.workspaceModelFor('bot_one', workspace2), null);
+  const partial = JSON.parse(await readFile(path, 'utf8'));
+  assert.deepEqual(partial.workspaceModels, { bot_one: { [workspace]: MODEL } });
+
+  // 删除最后一条：bot 条目与顶层键一起消失，文档回到无记忆形状。
+  await reloaded.setWorkspaceModel('bot_one', workspace, null);
+  const cleared = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(Object.hasOwn(cleared, 'workspaceModels'), false);
+  assert.equal((await new BotWorkspaceStore(path, { defaultWorkspace: tmpdir() }).load())
+    .workspaceModelFor('bot_one', workspace), null);
+});
+
+test('workspace model memories load as empty from old documents and fail closed when damaged', async (t) => {
+  const { path, workspace } = await fixture(t);
+  await writeFile(path, JSON.stringify({
+    version: 1,
+    workspaces: { bot_one: workspace },
+    models: { bot_one: MODEL },
+  }));
+  const reloaded = await new BotWorkspaceStore(path, { defaultWorkspace: tmpdir() }).load();
+  assert.equal(reloaded.workspaceModelFor('bot_one', workspace), null, 'a missing field reads as no memories');
+  assert.deepEqual(reloaded.modelFor('bot_one'), MODEL, 'the bot-level default survives untouched');
+
+  await writeFile(path, JSON.stringify({
+    version: 1,
+    workspaces: { bot_one: workspace },
+    workspaceModels: [],
+  }));
+  await assert.rejects(new BotWorkspaceStore(path, { defaultWorkspace: tmpdir() }).load(), /workspace config is invalid/u);
+
+  await writeFile(path, JSON.stringify({
+    version: 1,
+    workspaces: { bot_one: workspace },
+    workspaceModels: { bot_one: { 'not-absolute': MODEL } },
+  }));
+  await assert.rejects(new BotWorkspaceStore(path, { defaultWorkspace: tmpdir() }).load(), /workspace config is invalid/u);
+
+  await writeFile(path, JSON.stringify({
+    version: 1,
+    workspaces: { bot_one: workspace },
+    workspaceModels: { bot_one: { [workspace]: { provider: 'openai', model: 'bad\nmodel' } } },
+  }));
+  await assert.rejects(new BotWorkspaceStore(path, { defaultWorkspace: tmpdir() }).load(), /workspace config is invalid/u);
+});
+
+test('setWorkspaceModel guards bots, incarnations, paths, and rolls back failed writes', async (t) => {
+  const { path, workspace } = await fixture(t);
+  const store = await new BotWorkspaceStore(path, { defaultWorkspace: workspace }).load();
+  await store.ensure('bot_one');
+
+  await assert.rejects(store.setWorkspaceModel('missing', workspace, MODEL), { code: 'workspace-bot-not-found' });
+  await assert.rejects(store.setWorkspaceModel('bot_one', 'relative/path', MODEL), { code: 'workspace-not-absolute' });
+  await assert.rejects(store.setWorkspaceModel('bot_one', workspace, { provider: '', model: 'gpt-5' }), {
+    code: 'model-selection-invalid',
+  });
+
+  // 持久化失败：内存回滚到写前值，恢复文件后同一写入可重试成功。
+  await store.setWorkspaceModel('bot_one', workspace, MODEL);
+  const before = await readFile(path, 'utf8');
+  await rm(path);
+  await mkdir(path);
+  await assert.rejects(store.setWorkspaceModel('bot_one', workspace, REASONING_MODEL));
+  assert.deepEqual(store.workspaceModelFor('bot_one', workspace), MODEL, 'a failed write keeps the old memory');
+  await rm(path, { recursive: true });
+  await writeFile(path, before);
+  await store.setWorkspaceModel('bot_one', workspace, REASONING_MODEL);
+  assert.deepEqual(store.workspaceModelFor('bot_one', workspace), REASONING_MODEL);
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).workspaceModels, {
+    bot_one: { [workspace]: REASONING_MODEL },
+  });
+
+  // incarnation 不匹配（机器人被移除后重绑）：守卫拒绝，且旧记忆随移除一并清掉。
+  const incarnation = store.incarnationFor('bot_one');
+  await store.remove('bot_one');
+  await store.ensure('bot_one');
+  assert.notEqual(store.incarnationFor('bot_one'), incarnation);
+  assert.equal(store.workspaceModelFor('bot_one', workspace), null, 'removal clears the bot memories');
+  await assert.rejects(store.setWorkspaceModel('bot_one', workspace, MODEL, { incarnation }), {
+    code: 'workspace-bot-not-found',
+  });
+});
+
+// ── scoped harness：updateModel 写入目标 / createSession 继承链 / rememberedModel ──
+
+async function scopeFixture(t) {
+  const { root, path, workspace } = await fixture(t);
+  const workspace2 = join(root, 'ws2');
+  await mkdir(workspace2);
+  const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace: workspace }).load();
+  await workspaces.ensure('bot_one');
+  return { path, workspace, workspace2, workspaces };
+}
+
+test('scoped updateModel writes the workspace memory only with a conversationKey', async (t) => {
+  const { workspace, workspace2, workspaces } = await scopeFixture(t);
+  const state = { sessionFor: () => null, setSession: async () => true };
+  const scope = createBotWorkspaceScope({
+    async listModels() { return CATALOG; },
+  }, { botId: 'bot_one', workspaces, state });
+
+  // 带 conversationKey：写「当前机器人 + 会话所在工作区」的记忆，bot 级保持原样。
+  assert.deepEqual(
+    await scope.harness.updateModel(MODEL, { conversationKey: 'direct:ou_user' }), MODEL);
+  assert.deepEqual(workspaces.workspaceModelFor('bot_one', workspace), MODEL);
+  assert.equal(workspaces.modelFor('bot_one'), null);
+
+  // 会话被 /conv 切到另一个工作区后，记忆跟着那把工作区钥匙走。
+  await workspaces.setConversationWorkspace('bot_one', 'direct:ou_chat', workspace2);
+  assert.deepEqual(
+    await scope.harness.updateModel({ provider: 'openai', model: 'gpt-5-mini' },
+      { conversationKey: 'direct:ou_chat' }),
+    { provider: 'openai', model: 'gpt-5-mini' });
+  assert.deepEqual(workspaces.workspaceModelFor('bot_one', workspace2), { provider: 'openai', model: 'gpt-5-mini' });
+  assert.deepEqual(workspaces.workspaceModelFor('bot_one', workspace), MODEL, 'the first memory stays');
+
+  // 不带 conversationKey：维持 bot 级默认（Web 面板语义），工作区记忆不被改写。
+  assert.deepEqual(await scope.harness.updateModel(REASONING_MODEL), REASONING_MODEL);
+  assert.deepEqual(workspaces.modelFor('bot_one'), REASONING_MODEL);
+  assert.deepEqual(workspaces.workspaceModelFor('bot_one', workspace), MODEL);
+  assert.deepEqual(workspaces.workspaceModelFor('bot_one', workspace2), { provider: 'openai', model: 'gpt-5-mini' });
+
+  // 校验失败不动任何记忆。
+  await assert.rejects(
+    scope.harness.updateModel({ provider: 'openai', model: 'missing' }, { conversationKey: 'direct:ou_user' }),
+    { code: 'model-selection-unavailable' },
+  );
+  assert.deepEqual(workspaces.workspaceModelFor('bot_one', workspace), MODEL);
+  assert.deepEqual(workspaces.modelFor('bot_one'), REASONING_MODEL);
+
+  // 过期 scope（机器人重绑）：读记忆返回 null、写记忆拒绝，绝不串台。
+  const incarnation = workspaces.incarnationFor('bot_one');
+  await workspaces.remove('bot_one');
+  await workspaces.ensure('bot_one');
+  assert.notEqual(workspaces.incarnationFor('bot_one'), incarnation);
+  assert.equal(await scope.harness.rememberedModel({ conversationKey: 'direct:ou_user' }), null);
+  await assert.rejects(
+    scope.harness.updateModel(MODEL, { conversationKey: 'direct:ou_user' }),
+    { code: 'workspace-bot-not-found' },
+  );
+});
+
+test('createSession inherits the remembered model: workspace memory over bot-level over default', async (t) => {
+  const { workspace, workspace2, workspaces } = await scopeFixture(t);
+  const state = { sessionFor: () => null, setSession: async () => true };
+  const creations = [];
+  const selections = [];
+  const scope = createBotWorkspaceScope({
+    async listModels() { return CATALOG; },
+    async createSession(options) {
+      creations.push(options);
+      return `session-${creations.length}`;
+    },
+    async selectSessionModel(sessionId, model) {
+      selections.push([sessionId, model]);
+      return { selected: model };
+    },
+  }, { botId: 'bot_one', workspaces, state });
+
+  // 无任何记忆：不选模型，只落在默认工作区。
+  assert.equal(await scope.harness.createSession({ conversationKey: 'direct:u' }), 'session-1');
+  assert.deepEqual(creations.at(-1), { workspace });
+  assert.equal(selections.length, 0);
+
+  // 只有 bot 级记忆：新会话继承它。
+  await workspaces.setModel('bot_one', MODEL);
+  assert.equal(await scope.harness.createSession({ conversationKey: 'direct:u' }), 'session-2');
+  assert.deepEqual(selections.at(-1), ['session-2', MODEL]);
+
+  // 工作区记忆优先于 bot 级记忆。
+  await workspaces.setWorkspaceModel('bot_one', workspace, { provider: 'openai', model: 'gpt-5-mini' });
+  assert.equal(await scope.harness.createSession({ conversationKey: 'direct:u' }), 'session-3');
+  assert.deepEqual(selections.at(-1), ['session-3', { provider: 'openai', model: 'gpt-5-mini' }]);
+
+  // 会话被切到另一工作区：继承那把工作区自己的记忆。
+  await workspaces.setConversationWorkspace('bot_one', 'direct:u2', workspace2);
+  await workspaces.setWorkspaceModel('bot_one', workspace2, REASONING_MODEL);
+  assert.equal(await scope.harness.createSession({ conversationKey: 'direct:u2' }), 'session-4');
+  assert.deepEqual(creations.at(-1), { workspace: workspace2 });
+  assert.deepEqual(selections.at(-1), ['session-4', REASONING_MODEL]);
+
+  // 显式 inheritBotModel:false（/model 新建路径）不做任何继承。
+  assert.equal(await scope.harness.createSession({
+    conversationKey: 'direct:u', inheritBotModel: false,
+  }), 'session-5');
+  assert.equal(selections.length, 3, 'no inherited selection happened');
+
+  // 读回确认与请求不一致 → model-selection-mismatch，绝不静默错配。
+  // （工作区记忆是 gpt-5-mini，读回假装选成 gpt-5 → 不匹配即拒绝。）
+  const mismatching = createBotWorkspaceScope({
+    async listModels() { return CATALOG; },
+    async createSession() { return 'session-6'; },
+    async selectSessionModel() { return { selected: MODEL }; },
+  }, { botId: 'bot_one', workspaces, state });
+  await assert.rejects(mismatching.harness.createSession({ conversationKey: 'direct:u' }), {
+    code: 'model-selection-mismatch',
+  });
+});
+
+test('a restricted model list filters the inheritance candidates level by level', async (t) => {
+  const { workspace, workspaces } = await scopeFixture(t);
+  const state = { sessionFor: () => null, setSession: async () => true };
+  const selections = [];
+  let created = 0;
+  const scope = createBotWorkspaceScope({
+    async listModels() { return CATALOG; },
+    async createSession() { created += 1; return `session-${created}`; },
+    async selectSessionModel(sessionId, model) {
+      selections.push([sessionId, model]);
+      return { selected: model };
+    },
+  }, { botId: 'bot_one', workspaces, state });
+  await workspaces.setWorkspaceModel('bot_one', workspace, MODEL);
+  // 列表先于 bot 级默认写入：当前默认不再被并进可选列表，两级记忆都被排除。
+  await workspaces.setModelOptions('bot_one', ['openai/gpt-5-mini']);
+  await workspaces.setModel('bot_one', REASONING_MODEL);
+
+  // 可选列表把两级记忆都排除：不继承任何模型，也不给出记忆读数。
+  assert.equal(await scope.harness.createSession({ conversationKey: 'direct:u' }), 'session-1');
+  assert.equal(selections.length, 0);
+  assert.equal(await scope.harness.rememberedModel({ conversationKey: 'direct:u' }), null);
+
+  // 列表放开后工作区记忆第一个命中。
+  await workspaces.setModelOptions('bot_one', ['openai/gpt-5']);
+  assert.equal(await scope.harness.createSession({ conversationKey: 'direct:u' }), 'session-2');
+  assert.deepEqual(selections.at(-1), ['session-2', MODEL]);
+  assert.deepEqual(await scope.harness.rememberedModel({ conversationKey: 'direct:u' }), MODEL);
+
+  // 清掉工作区记忆 → 逐级回退到 bot 级记忆（同样过列表）。
+  await workspaces.setWorkspaceModel('bot_one', workspace, null);
+  assert.equal(await scope.harness.createSession({ conversationKey: 'direct:u' }), 'session-3');
+  assert.deepEqual(selections.at(-1), ['session-3', REASONING_MODEL]);
+  assert.deepEqual(await scope.harness.rememberedModel({ conversationKey: 'direct:u' }), REASONING_MODEL);
+
+  // 两级都没有 → 默认，无选择。
+  await workspaces.setModel('bot_one', null);
+  assert.equal(await scope.harness.createSession({ conversationKey: 'direct:u' }), 'session-4');
+  assert.equal(selections.length, 2);
+  assert.equal(await scope.harness.rememberedModel({ conversationKey: 'direct:u' }), null);
+
+  // 列表放开到 mini 后工作区记忆优先于 bot 级记忆（过滤不改变优先级），
+  // 无 conversationKey 的读数落在默认工作区记忆上。
+  await workspaces.setWorkspaceModel('bot_one', workspace, { provider: 'openai', model: 'gpt-5-mini' });
+  await workspaces.setModelOptions('bot_one', ['openai/gpt-5-mini']);
+  assert.deepEqual(await scope.harness.rememberedModel({ conversationKey: 'direct:u' }),
+    { provider: 'openai', model: 'gpt-5-mini' });
+  assert.deepEqual(await scope.harness.rememberedModel(), { provider: 'openai', model: 'gpt-5-mini' });
 });

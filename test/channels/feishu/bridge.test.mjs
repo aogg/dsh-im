@@ -14654,3 +14654,77 @@ test('the silent running-session refresh patches only on count or failure change
   assert.equal(buttonsFromCard(empty).some((button) => callbackAction(button) === 'running_refresh'), true);
 });
 
+
+// ── 助手中心模型入口：#catalogWithRememberedModel 按工作区记忆定位 ──────────
+
+test('the assistant center locates the menu dropdown and the model card at the remembered model', async () => {
+  const fixture = stateFixture([['p2p:ou_owner', 'session-01']]);
+  const sent = [];
+  const patches = [];
+  const sessionCatalog = () => ({
+    groups: [{
+      id: 'provider', name: 'Provider',
+      models: [{ id: 'model-a', name: 'Model A' }, { id: 'model-b', name: 'Model B' }],
+    }],
+    // 会话当前模型是 A；工作区记忆（上次选择）是 B——展示定位应按记忆走，
+    // 会话实际模型不变。
+    current: { provider: 'provider', model: 'model-a' },
+  });
+  let remembered = { provider: 'provider', model: 'model-b' };
+  let rememberError = null;
+  const harness = {
+    ...sessionsHarness(1),
+    listModels: async () => sessionCatalog(),
+    workspaceSession: () => ({ models: async () => sessionCatalog() }),
+    rememberedModel: async ({ conversationKey } = {}) => {
+      if (rememberError) throw rememberError;
+      assert.equal(conversationKey, 'p2p:ou_owner',
+        'the remembered lookup must target the menu conversation key');
+      return remembered;
+    },
+  };
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async (outgoing) => sent.push(outgoing), async (request) => {
+      patches.push(request);
+    }),
+    channel: {},
+    harness,
+    state: fixture.state,
+    status: bridgeStatus(), allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { info() {}, warn() {}, error() {} },
+  });
+
+  // 菜单 model_pick 下拉：✓ 与 initial_index 都落在记忆模型 B 上。
+  await bridge.accept(event('remember-menu-1', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  const menuPick = selectsFromCard(sent.at(-1).content).find((select) => select.name === 'model_pick');
+  assert.equal(menuPick.initial_index, 2, 'the dropdown preselects the remembered model');
+  assert.equal(menuPick.options[menuPick.initial_index - 1].text.content, '✓ Provider - Model B');
+
+  // 模型卡：卡片动作把模型卡原地 patch 到菜单卡上（chat_id 路由），
+  // 当前模型行与下拉 ✓ 都按记忆 B 走（而非会话当前 A）。
+  await bridge.onCardAction(cardActionEvent('om_card_1', 'models', 'ou_owner'));
+  await bridge.waitForIdle();
+  const modelCard = JSON.parse(patches.at(-1).data.content);
+  assert.match(JSON.stringify(modelCard), /\*\*当前模型\*\*：provider\/model-b/u);
+  assert.match(JSON.stringify(modelCard), /provider\/model-b ✓/u);
+  const cardPick = selectsFromCard(modelCard).find((select) => select.name === 'model_pick');
+  assert.equal(cardPick.initial_index, 2);
+  assert.equal(cardPick.options[cardPick.initial_index - 1].text.content, 'Provider - Model B ✓');
+
+  // 记忆不在目录里（目录变化后）：保持目录现状，✓ 回到会话当前模型 A。
+  remembered = { provider: 'provider', model: 'ghost' };
+  await bridge.accept(event('remember-menu-2', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  const fallbackMenu = selectsFromCard(sent.at(-1).content).find((select) => select.name === 'model_pick');
+  assert.equal(fallbackMenu.initial_index, 1);
+  assert.equal(fallbackMenu.options[0].text.content, '✓ Provider - Model A');
+
+  // 记忆读取失败：静默回退目录现状，卡片照常渲染、绝不抛出。
+  rememberError = new Error('private-memory-store-offline');
+  await bridge.accept(event('remember-menu-3', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  const degradedMenu = selectsFromCard(sent.at(-1).content).find((select) => select.name === 'model_pick');
+  assert.equal(degradedMenu.initial_index, 1);
+  assert.equal(JSON.stringify(sent.at(-1).content).includes('private-memory-store-offline'), false);
+});
