@@ -211,4 +211,13 @@ export default {
     'Batch submission failed; {count} messages were retained.\nSend /send to retry or /cancel to cancel.',
   '你可以发送普通消息，但没有执行命令的权限。请联系管理员在 DSH 设置 → IM机器人 → 对应机器人 → 访问设置中，为你开启当前私聊或群聊场景的命令权限后重试。':
     'You can send regular messages, but you do not have permission to run commands. Ask an administrator to grant you command permission for the current direct or group chat under DSH Settings → IM Bots → the relevant bot → Access Settings, then try again.',
+  // notification-actions.mjs — notification card press feedback (phase 1).
+  '操作处理失败，请稍后重试。': 'The action could not be processed. Try again shortly.',
+  '只有机器人所有者可以执行这个操作。': 'Only the bot owner can run this action.',
+  '已执行。': 'Done.',
+  '操作未能完成，请稍后重试。': 'The action was not completed. Try again shortly.',
+  '✅ 操作已完成。': '✅ Action completed.',
+  '操作：{actions}': 'Actions: {actions}',
+  '也可以直接回复「继续」或「重试」。':
+    'You can also reply "Continue" or "Retry" directly.',
 };
