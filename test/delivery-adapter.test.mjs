@@ -594,3 +594,52 @@ test('channel-specific route kinds stay strict', () => {
     (error) => error?.code === 'invalid-target',
   );
 });
+
+test('origin route strips topic-shaped suffixes it cannot anchor', async () => {
+  const presented = [];
+  const workspaces = { has: () => true, dsBotConversationKeys: () => [] };
+  const makeAdapter = (channel) => createDeliveryAdapter({
+    channel,
+    workspaces,
+    coreController: {
+      async presentSessionSyncQuestion(...args) { presented.push(args); return true; },
+    },
+    stateFor: async () => ({ snapshot: () => ({ sessions: {} }) }),
+  });
+  const interaction = { kind: 'question', interactionId: 'i-strip' };
+
+  // 非飞书渠道带话题形后缀：剥维度回退可触达的聊天 scope（历史行为），
+  // pending key 同步降级为聊天 scope，且不带 topic 维度。
+  const dingtalk = makeAdapter('dingtalk');
+  assert.equal(await dingtalk.presentConversationQuestion('bot-dingtalk', {
+    channel: 'dingtalk', conversationKey: 'p2p:user01:managed:om_root',
+  }, interaction), true);
+  assert.deepEqual(presented.at(-1), [
+    'bot-dingtalk',
+    { targetId: '__origin__', conversationKey: 'p2p:user01', kind: 'user', route: { userId: 'user01' } },
+    interaction,
+    { key: 'p2p:user01' },
+  ], 'the pending key degrades to the chat scope together with the target');
+
+  // 飞书键带空 id 的 :thread:/:managed: 维度：还原不出锚点 → 剥维度降级聊天
+  // scope，不携带 topic（宁可落主界面也不猜锚点）。
+  const feishu = makeAdapter('feishu');
+  for (const originKey of ['group:oc_chat:managed:', 'group:oc_chat:thread:', 'p2p:ou_user:managed:']) {
+    assert.equal(await feishu.presentConversationQuestion('bot-feishu', {
+      conversationKey: originKey,
+    }, interaction), true, originKey);
+    const [botId, target, forwarded, options] = presented.at(-1);
+    assert.equal(botId, 'bot-feishu', originKey);
+    assert.equal(forwarded, interaction, originKey);
+    const scope = originKey.replace(/:managed:$/u, '').replace(/:thread:$/u, '');
+    assert.deepEqual(target, {
+      targetId: '__origin__', conversationKey: scope,
+      ...(scope.startsWith('group:')
+        ? { kind: 'group', route: { chatId: scope.slice('group:'.length) } }
+        : { kind: 'user', route: { openId: scope.slice('p2p:'.length) } }),
+    }, originKey);
+    assert.equal('topic' in target, false, originKey);
+    assert.equal(options.key, scope, originKey);
+  }
+  assert.equal(presented.length, 4);
+});
