@@ -10,7 +10,10 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ### Added / 新增
 
-（本次合线与三个功能条目由后续功能提交补齐。）
+- 助手中心「⏱ 运行中会话」区块改版为总入口形态：飞书 `/m` 菜单卡外层不再逐会话列按钮行（旧的最多 10 行 🟢/❓/🔒 会话行移除），只保留标题行「**⏱ 运行中会话**（N）」、一个「查看全部（共 N 个）」总入口按钮（打开既有独立列表卡）与「🔄 刷新」；无运行中会话时只显示空态一行、不渲染总入口按钮，取数失败仍只显示「暂时读不到运行中会话」且不影响菜单其它区块。独立列表卡行为完全不变（每页 10 条、`running:N` 翻页、本机器人 `use:` 切换、跨机器人只读提示、🔄 刷新、🔙 返回菜单）。5 秒静默刷新保留，内容签名简化为 `[unavailable, count]`——只有数量或失败状态变化才原地 patch 菜单卡，标题/归属等逐行变化不再触发外层重写；停止条件（10 分钟无活动 / Host 关停 / 连续 3 次 patch 失败）不变。本次改版未新增文案，中/英/俄既有词条全部复用。（方案见 `docs/方案/助手中心运行中会话方案.md` 第 6 节）
+  The assistant center's "⏱ Running sessions" block now collapses to a single entry point: the Feishu `/m` menu card no longer renders per-session button rows (the old cap of 10 🟢/❓/🔒 session rows is gone), keeping only the "**⏱ Running sessions** (N)" title line, one "View all (N total)" button that opens the existing dedicated list card, and the 🔄 refresh button; an empty list shows just the quiet empty-state line with no entry button, and a failed read still only shows "Running sessions are temporarily unavailable" without affecting the rest of the menu. The dedicated list card keeps its exact previous behavior (10 rows per page, `running:N` paging, `use:` switching for this bot's sessions, read-only notices for other bots' sessions, 🔄 refresh, 🔙 back to menu). The 5-second silent refresh remains, with the content signature simplified to `[unavailable, count]` — only a count or failure-state change patches the menu card in place; per-row title/ownership changes no longer rewrite the outer block, while the stop conditions (10 idle minutes, Host shutdown, three consecutive patch failures) stay the same. This revision adds no new copy: existing zh/en/ru entries are reused. (See section 6 of `docs/方案/助手中心运行中会话方案.md`)
+
+（其余条目由后续功能提交补齐。）
 
 ## [5.8.8] - 2026-11-04
 

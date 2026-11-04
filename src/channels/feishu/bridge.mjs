@@ -2186,24 +2186,16 @@ export class FeishuHarnessBridge {
   }
 
   /**
-   * 内容签名：只签卡片上真正看得见的字段（顺序也签在里面），`updatedAt` 只在
-   * 排序上起作用——顺序没变时它变化不会产生可见差异，不该触发 patch。
+   * 内容签名：只签卡片上真正看得见的字段。菜单卡改版（总入口）后外层不再
+   * 逐会话展示，看得见的只有「是否取数失败」与数量，签名随之简化为
+   * [unavailable, count]——标题/归属等逐行字段的变化只影响点开总入口后的
+   * 独立列表卡（列表卡每次打开都重新取数），不该再触发菜单卡 patch。
    */
   #runningSignature(overview) {
     const sessions = Array.isArray(overview?.sessions) ? overview.sessions : [];
     return JSON.stringify([
       overview?.unavailable === true,
-      sessions.map((session) => [
-        session.sessionId,
-        session.title ?? null,
-        session.asking === true,
-        session.botId ?? null,
-        session.botName ?? null,
-        session.channel ?? null,
-        session.workspaceTitle ?? null,
-        session.workspacePath ?? null,
-        session.mine === true,
-      ]),
+      sessions.length,
     ]);
   }
 

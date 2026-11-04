@@ -231,6 +231,10 @@ function runningSessionRows(overview) {
  * 菜单卡里的实时区块。`overview` 为 undefined 表示调用方没有接数据源
  * （旧调用 / 未注入 provider），整块不渲染；`unavailable` 表示本次取数失败，
  * 显示一行降级提示而不影响菜单卡其它部分。
+ * 改版（5.8.9）：外层不再逐会话列按钮行（最多 10 行的旧形态移除），只保留
+ * 标题行「⏱ 运行中会话（N）」+ 一个总入口按钮打开独立列表卡 runningSessionsCard；
+ * 无运行中会话时空态一行、不渲染总入口按钮。逐会话切换/翻页/跨机器人提示
+ * 全部收敛在列表卡内，菜单卡保持短小。
  */
 function runningSessionsSection(overview) {
   if (overview === undefined) return [];
@@ -250,13 +254,10 @@ function runningSessionsSection(overview) {
   if (sessions.length === 0) {
     elements.push({ tag: 'div', text: markdown(t('暂无运行中的会话')) });
   } else {
-    elements.push(...runningRowButtons(sessions.slice(0, RUNNING_SESSION_ROWS)));
-    if (sessions.length > RUNNING_SESSION_ROWS) {
-      elements.push(button(
-        t('查看全部（共 {count} 个）', { count: sessions.length }),
-        'running',
-      ));
-    }
+    elements.push(button(
+      t('查看全部（共 {count} 个）', { count: sessions.length }),
+      'running',
+    ));
   }
   elements.push(button(t('🔄 刷新'), 'running_refresh'));
   return elements;
