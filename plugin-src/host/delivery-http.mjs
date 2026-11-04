@@ -14,6 +14,14 @@ const DELIVERY_ERROR_STATUS = Object.freeze({
   'target-rejected': 422,
   'delivery-failed': 502,
   cancelled: 408,
+  // Notification action buttons: a malformed descriptor, a callback button
+  // whose owner never registered, or a channel that cannot carry buttons are
+  // semantic rejections of a well-formed request body; a duplicate provider
+  // registration is a conflict.
+  'action-invalid': 422,
+  'action-provider-unknown': 422,
+  'action-unsupported': 422,
+  'action-provider-exists': 409,
 });
 
 class HttpRequestError extends Error {

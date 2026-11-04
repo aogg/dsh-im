@@ -218,6 +218,13 @@ export class TextHarnessBridge {
   // Optional channel-supplied approval card controller (see HarnessApprovalQueue's
   // render hook). Null keeps every channel's existing plain-text approval flow.
   #approvalCard;
+  // Optional channel-supplied notification action card controller. Null keeps
+  // proactive notices plain-text-only: `sendProactiveText` then ignores the
+  // `actions` option and the nx1 callback branch never claims a press.
+  #notificationCard;
+  // The in-process provider registry lookup behind callback buttons; supplied
+  // by the runtime from the host plugin's registry.
+  #resolveNotificationProvider;
   #contextHooks = null;
   // Delivery attempts per message id. A failed turn releases its `markSeen` so
   // the next poll can retry, and this counter is what keeps that from becoming
@@ -247,6 +254,8 @@ export class TextHarnessBridge {
     interactionCard = null,
     workspaceCard = null,
     approvalCard = null,
+    notificationCard = null,
+    resolveNotificationProvider = null,
     approvalTimeoutMs,
     contextHooks = null,
     autoSteerSameSender = false,
@@ -271,6 +280,9 @@ export class TextHarnessBridge {
     this.#interactionCard = interactionCard ?? null;
     this.#workspaceCard = workspaceCard ?? null;
     this.#approvalCard = approvalCard ?? null;
+    this.#notificationCard = notificationCard ?? null;
+    this.#resolveNotificationProvider = typeof resolveNotificationProvider === 'function'
+      ? resolveNotificationProvider : null;
     // Opt-in follow-up lanes for channels whose groups run on rapid consecutive
     // posts: fold a same sender's burst into one dispatch, and steer that
     // sender's own mid-turn follow-ups into the in-flight turn instead of
@@ -1041,8 +1053,60 @@ export class TextHarnessBridge {
     });
   }
 
-  sendProactiveText(target, text, { signal, format = 'plain' } = {}) {
+  sendProactiveText(target, text, { signal, format = 'plain', actions } = {}) {
     signal?.throwIfAborted();
+    if (actions !== undefined && actions !== null) {
+      return this.#sendWithOptionalCard(target, text, { signal, format, actions });
+    }
+    if (format === 'markdown' && typeof this.#bot.sendDelivery === 'function') {
+      return this.#bot.sendDelivery(target, createTextDeliveryBlock(text, format));
+    }
+    return this.#bot.sendText(target, text);
+  }
+
+  /**
+   * Deliver a notification as the channel's native card. `actions` arrives
+   * normalized by the delivery service; presentation, nonce registration and
+   * press dispatch belong to the channel-supplied notification card. Without
+   * one — or when the channel cannot carry a keyboard, or the body exceeds the
+   * card limit — the answer is null and the caller falls back to plain text,
+   * byte-identical to the pre-actions send.
+   */
+  async sendProactiveCard(target, payload, options = {}) {
+    options.signal?.throwIfAborted();
+    const actions = payload?.actions;
+    if (!this.#notificationCard || !actions
+      || !Array.isArray(actions.buttons) || actions.buttons.length === 0) {
+      return null;
+    }
+    try {
+      return await this.#notificationCard.present({
+        bot: this.#bot,
+        target,
+        text: payload?.text,
+        actions,
+        signal: options.signal,
+      });
+    } catch (error) {
+      this.#logger.warn?.(
+        `[dsh-im:${this.#descriptor.key}] unable to send a notification card; the notice continues as plain text:`,
+        error?.message ?? error,
+      );
+      return null;
+    }
+  }
+
+  /** Rewrite or retire one previously delivered notification card. */
+  async editProactiveCard(target, cardRef, payload = {}, options = {}) {
+    options.signal?.throwIfAborted();
+    if (!this.#notificationCard) return { updated: false };
+    return this.#notificationCard.editByRef(cardRef, payload, { bot: this.#bot, target });
+  }
+
+  /** Card first, plain text when the channel declines — one shared fallback. */
+  async #sendWithOptionalCard(target, text, { signal, format, actions }) {
+    const presented = await this.sendProactiveCard(target, { text, actions }, { signal, format });
+    if (presented) return presented;
     if (format === 'markdown' && typeof this.#bot.sendDelivery === 'function') {
       return this.#bot.sendDelivery(target, createTextDeliveryBlock(text, format));
     }
@@ -1869,6 +1933,31 @@ export class TextHarnessBridge {
   }
 
   /**
+   * Replay a notification button's whitelisted command exactly as if the user
+   * had typed it: the command text is generated from the shared whitelist (a
+   * descriptor only ever carries the key), the press supplies the sender and
+   * route, and `accept` runs the same access policy, queueing and replies a
+   * typed command would. The pre-evaluated decision from the press keeps the
+   * permission verdict identical on both paths.
+   */
+  #replayNotificationCommand(callback, commandText, { accessDecision } = {}) {
+    return this.accept({
+      kind: callback.kind === 'group' ? 'group' : 'direct',
+      conversationId: callback.conversationId,
+      // A fresh id: the press must never collide with, or replay against, a
+      // seen platform message.
+      messageId: `notification-command:${randomUUID()}`,
+      senderId: callback.senderId,
+      senderIsBot: false,
+      addressed: true,
+      content: commandText,
+      replyTarget: callback.replyTarget,
+      reactionTarget: callback.reactionTarget,
+      statusReaction: null,
+    }, { accessDecision: accessDecision ?? undefined });
+  }
+
+  /**
    * Accept an inline-keyboard press. The press is replayed as the option label the
    * text flow already understands, so a button and a typed reply share one
    * submission path and cannot drift apart.
@@ -1899,6 +1988,27 @@ export class TextHarnessBridge {
       }).catch((error) => {
         this.#logger.error?.(
           `[dsh-im:${this.#descriptor.key}] failed to handle an approval card press:`,
+          error,
+        );
+        return false;
+      });
+      if (handled) return;
+    }
+    // Notification action cards own the nx1 namespace; like the approval cards
+    // they acknowledge the press themselves, so this branch runs before any
+    // question bookkeeping. A payload no notification card produced returns
+    // false and falls through to the paths below, unchanged.
+    if (this.#notificationCard && typeof this.#notificationCard.handlePress === 'function') {
+      const handled = await this.#notificationCard.handlePress(callback, {
+        bot: this.#bot,
+        accessPolicy: this.#accessPolicy,
+        resolveProvider: this.#resolveNotificationProvider,
+        answer: (text) => this.#answerInteractionCallback(callback, text),
+        runCommand: (commandText, options) => this.#replayNotificationCommand(callback, commandText, options),
+        logger: this.#logger,
+      }).catch((error) => {
+        this.#logger.error?.(
+          `[dsh-im:${this.#descriptor.key}] failed to handle a notification action press:`,
           error,
         );
         return false;

@@ -4,6 +4,7 @@ import { COMPETITIVE_APPROVAL_CHANNELS } from '../../src/channels/shared/harness
 import { t } from '../../src/channels/shared/i18n.mjs';
 import { workspaceMatchesBinding } from '../../src/channels/shared/workspace-binding.mjs';
 import { harnessQuestionText } from '../../src/channels/shared/harness-question.mjs';
+import { normalizeNotificationActions } from '../../src/channels/shared/notification-actions.mjs';
 
 const BOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const TARGET_ID_PATTERN = /^[A-Za-z0-9._:@-]{1,128}$/;
@@ -53,6 +54,12 @@ const DELIVERY_ERROR_CODES = new Set([
   'history-unavailable',
   'thread-unavailable',
   'untrusted-source',
+  // Notification action buttons: a descriptor that failed validation, a
+  // callback button whose owner never registered, or a duplicate registration.
+  'action-provider-unknown',
+  'action-provider-exists',
+  'action-invalid',
+  'action-unsupported',
 ]);
 
 const SESSION_SYNC_METHODS = Object.freeze([
@@ -155,8 +162,14 @@ export class DeliveryService {
   #adapters = new Map();
   #unavailableSessionSyncChannels;
   dsBot;
+  /**
+   * The process-wide notification action provider registry. Public on purpose:
+   * the channel controllers read it from `config.deliveryService` to dispatch
+   * presses back to the owning plugin, exactly like `dsBot` above.
+   */
+  actionProviders;
 
-  constructor({ unavailableSessionSyncChannels = [], dsBot } = {}) {
+  constructor({ unavailableSessionSyncChannels = [], dsBot, actionProviders = null } = {}) {
     if (!Array.isArray(unavailableSessionSyncChannels)
       || unavailableSessionSyncChannels.some((channel) => (
         typeof channel !== 'string' || !CHANNEL_PATTERN.test(channel)
@@ -165,6 +178,7 @@ export class DeliveryService {
     }
     this.#unavailableSessionSyncChannels = new Set(unavailableSessionSyncChannels);
     this.dsBot = dsBot;
+    this.actionProviders = actionProviders;
   }
 
   async listDsBotSessions() {
@@ -629,7 +643,7 @@ export class DeliveryService {
     return matches;
   }
 
-  async sendWorkspaceNotice(botId, target, text, { signal, format = 'plain' } = {}) {
+  async sendWorkspaceNotice(botId, target, text, { signal, format = 'plain', actions } = {}) {
     const id = botIdOf(botId);
     if (typeof text !== 'string' || !text.trim()) throw deliveryError('bad-request', 'Invalid notice text');
     cancellation(signal);
@@ -642,7 +656,16 @@ export class DeliveryService {
       route: structuredClone(target?.route),
     });
     this.#assertRegistered(registration);
+    // Actions are validated before anything is sent, so a caller never learns
+    // about a rejected button after its notice already went out as plain text.
+    const normalizedActions = this.#normalizeActions(actions);
     try {
+      if (normalizedActions) {
+        const card = await this.#sendProactiveCardVia(registration.adapter, id, normalized, text, {
+          signal, format, actions: normalizedActions,
+        });
+        if (card) return { sent: true };
+      }
       const result = await adapter.sendText(id, normalized, text, {
         signal,
         ...(format === 'markdown' ? { format } : {}),
@@ -811,7 +834,7 @@ export class DeliveryService {
     catch (error) { throw publicOperationError(error); }
   }
 
-  async sendChecked(botId, targetId, text, { expectedFingerprint, expectedTargetDigest, signal, format = 'plain', receipt = false } = {}) {
+  async sendChecked(botId, targetId, text, { expectedFingerprint, expectedTargetDigest, signal, format = 'plain', receipt = false, actions } = {}) {
     const id = botIdOf(botId);
     const key = targetIdOf(targetId);
     if (typeof text !== 'string' || !text.trim() || !['plain', 'markdown'].includes(format) || typeof receipt !== 'boolean'
@@ -823,6 +846,7 @@ export class DeliveryService {
     const { adapter } = registration;
     if (typeof adapter.describeAccount !== 'function') throw deliveryError('capability-unavailable');
     this.#assertRegistered(registration);
+    const normalizedActions = this.#normalizeActions(actions);
     try {
       const candidates = await adapter.listTargets(id);
       const saved = candidates.find((target) => target?.targetId === key);
@@ -845,6 +869,20 @@ export class DeliveryService {
         this.#assertRegistered(registration);
       };
       beforeSend();
+      if (normalizedActions) {
+        const card = await this.#sendProactiveCardVia(adapter, id, target, text, {
+          signal, format, actions: normalizedActions,
+        });
+        if (card) {
+          if (!receipt) return { sent: true };
+          // The receipt's messageId is the card message's id (§5.1); without
+          // one the send is acknowledged but its result stays unknown.
+          if (!card.receipt) throw deliveryError('send-result-unknown');
+          return { sent: true, receipt: card.receipt };
+        }
+        // No card capability on this channel: fall through to the exact
+        // plain-text path below, unchanged.
+      }
       const result = await adapter.sendText(id, target, text, { signal, expectedFingerprint, beforeSend,
         ...(receipt ? { receipt: true } : {}),
         ...(format === 'markdown' ? { format } : {}) });
@@ -857,7 +895,7 @@ export class DeliveryService {
     } catch (error) { throw publicOperationError(error); }
   }
 
-  async send(botId, targetIdOrDraft, text, { signal, format = 'plain' } = {}) {
+  async send(botId, targetIdOrDraft, text, { signal, format = 'plain', actions } = {}) {
     const id = botIdOf(botId);
     const targetKey = typeof targetIdOrDraft === 'string'
       ? targetIdOf(targetIdOrDraft)
@@ -871,6 +909,7 @@ export class DeliveryService {
     }
     cancellation(signal);
     const adapter = await this.#adapterFor(id);
+    const normalizedActions = this.#normalizeActions(actions);
     try {
       let target;
       if (draft) {
@@ -882,6 +921,12 @@ export class DeliveryService {
         if (!target) throw deliveryError('unknown-target', 'Unknown target');
       }
       cancellation(signal);
+      if (normalizedActions) {
+        const card = await this.#sendProactiveCardVia(adapter, id, target, text, {
+          signal, format, actions: normalizedActions,
+        });
+        if (card) return { sent: true };
+      }
       await adapter.sendText(id, target, text, {
         signal,
         ...(format === 'markdown' ? { format } : {}),
@@ -893,6 +938,46 @@ export class DeliveryService {
       }
       throw publicOperationError(error);
     }
+  }
+
+  /** Validate an `actions` option; undefined/null means "no buttons". */
+  #normalizeActions(actions) {
+    if (actions === undefined || actions === null) return null;
+    return normalizeNotificationActions(actions, {
+      hasProvider: (owner) => this.actionProviders?.has(owner) === true,
+    });
+  }
+
+  /**
+   * Send one notification as a native card through the adapter's optional
+   * `sendProactiveCard`. Returns null — never throws — when the channel
+   * cannot carry a card, so the caller falls back to the exact plain-text
+   * path it used before actions existed.
+   */
+  async #sendProactiveCardVia(adapter, botId, target, text, { signal, format, actions }) {
+    if (typeof adapter.sendProactiveCard !== 'function') return null;
+    const result = await adapter.sendProactiveCard(botId, target, {
+      text,
+      actions,
+      notificationId: actions.notificationId,
+      sessionId: actions.sessionId ?? null,
+      conversationKey: null,
+    }, {
+      signal,
+      ...(format === 'markdown' ? { format } : {}),
+    });
+    if (!result || result.sent !== true) return null;
+    const messageId = typeof result.messageId === 'string' || typeof result.messageId === 'number'
+      ? String(result.messageId) : null;
+    const conversationId = typeof target?.route === 'object' && target.route !== null
+      ? Object.values(target.route).find((value) => typeof value === 'string' && value) ?? null
+      : null;
+    return {
+      sent: true,
+      ...(messageId && conversationId ? {
+        receipt: { version: 1, messageId, conversationId },
+      } : {}),
+    };
   }
 
   async #checkedRegistrationFor(botId) {

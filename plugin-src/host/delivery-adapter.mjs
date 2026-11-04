@@ -548,6 +548,23 @@ export function createDeliveryAdapter({
       normalizeDeliveryTarget(channel, replacement, { targetIdRequired: false }),
     ),
     deleteTarget: (botId, targetId) => workspaces.deleteDeliveryTarget(botId, targetId),
+    /**
+     * Deliver one notification as the channel's native card. Optional like
+     * `presentSessionSyncQuestion`: the adapter answers null when the channel
+     * controller cannot carry a card, so the delivery service falls back to
+     * the exact plain-text send it used before actions existed.
+     */
+    async sendProactiveCard(botId, target, payload, options = {}) {
+      if (typeof coreController.sendProactiveCard !== 'function') return null;
+      const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
+      return coreController.sendProactiveCard(botId, normalized, payload, options);
+    },
+    /** Rewrite or retire one previously delivered notification card. */
+    async editProactiveCard(botId, target, cardRef, payload = {}, options = {}) {
+      if (typeof coreController.editProactiveCard !== 'function') return null;
+      const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
+      return coreController.editProactiveCard(botId, normalized, cardRef, payload, options);
+    },
     async sendText(botId, target, text, options = {}) {
       const normalized = normalizeDeliveryTarget(channel, targetWithoutSessionSync(target));
       if (typeof coreController.sendProactiveText !== 'function') {

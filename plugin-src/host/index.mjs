@@ -34,6 +34,7 @@ import { installSessionTitlePrefix } from './session-title-prefix.mjs';
 import { installBotSessionRegistry } from './bot-session-registry.mjs';
 import { installBotSessionsRpc } from './bot-sessions-rpc.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
+import { createNotificationActionProviders } from './notification-action-providers.mjs';
 
 export const name = 'dsh-im-host';
 export const inject = [
@@ -112,6 +113,9 @@ export function createImHostPlugin(internals = {}) {
       const deliveryService = makeDeliveryService({
         unavailableSessionSyncChannels: unavailableSessionSyncChannels.map((channel) => channel === 'wecomApp' ? 'wecom-app' : channel),
         dsBot: createDsBotClient(ctx),
+        // One registry per process: provider ids are unique across channels,
+        // and presses from any channel resolve their owner through it.
+        actionProviders: createNotificationActionProviders(),
       });
       /** Sessions already reported, so the log stays one line per session. */
       const describedSessions = new Set();
@@ -133,6 +137,10 @@ export function createImHostPlugin(internals = {}) {
           contractVersion: 1,
           receiptVersion: 1,
           inboundVersion: 1,
+          // Additive capability marker for the notification action buttons
+          // (same pattern as receiptVersion/inboundVersion): consumers check
+          // `actionVersion === 1` before using the members below.
+          actionVersion: 1,
           consumeInbound: (botId, options) => deliveryService.consumeInbound(botId, options),
           historyChecked: (botId, route, query, options) => deliveryService.historyChecked(botId, route, query, options),
           replyChecked: (botId, route, text, options) => deliveryService.replyChecked(botId, route, text, options),
@@ -148,6 +156,8 @@ export function createImHostPlugin(internals = {}) {
           listTargets: async (botId) => (await deliveryService.listTargets(botId)).targets,
           createTarget: (botId, target) => deliveryService.createTarget(botId, target),
           listBots: () => deliveryService.listBots(),
+          registerActionProvider: (provider) => deliveryService.actionProviders.register(provider),
+          listActionProviders: () => deliveryService.actionProviders.list(),
         }));
       }
       // The notification infrastructure must never wait behind the channel
