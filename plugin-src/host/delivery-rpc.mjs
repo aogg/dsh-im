@@ -1,5 +1,6 @@
 import { isAbsolute } from 'node:path';
 
+import { validateModelOptions } from '../../src/channels/shared/model-setting.mjs';
 import { registerManagementRpc } from '../management-rpc.mjs';
 import { resolveRpcAuthority } from './rpc-authority.mjs';
 
@@ -20,6 +21,8 @@ export const DELIVERY_ENDPOINTS = Object.freeze({
   testTarget: 'target.test',
   notificationGet: 'notification.get',
   notificationSet: 'notification.set',
+  modelOptionsGet: 'bot.model-options.get',
+  modelOptionsSet: 'bot.model-options.set',
   workspaceList: 'workspace.list',
 });
 
@@ -35,6 +38,7 @@ const PUBLIC_ERRORS = new Set([
   'unknown-target',
   'target-conflict',
   'invalid-target',
+  'invalid-model-options',
   'bot-not-connected',
   'target-rejected',
   'delivery-failed',
@@ -100,6 +104,18 @@ function validNotificationConfig(value) {
   return true;
 }
 
+function validModelOptionsPayload(value) {
+  if (!Array.isArray(value)) return false;
+  try {
+    // 与存储层同一套规则：元素必须是合法 provider/model id、去重后不超上限。
+    // 重复条目由校验归一化合并，交给存储层处理。
+    validateModelOptions(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function validPayload(endpoint, payload) {
   if (!ENDPOINTS.has(endpoint) || !isRecord(payload)) return false;
   if (endpoint === DELIVERY_ENDPOINTS.workspaceList) return exactKeys(payload, []);
@@ -109,6 +125,13 @@ function validPayload(endpoint, payload) {
   if (endpoint === DELIVERY_ENDPOINTS.notificationSet) {
     return exactKeys(payload, ['botId', 'config'])
       && validBotId(payload.botId) && validNotificationConfig(payload.config);
+  }
+  if (endpoint === DELIVERY_ENDPOINTS.modelOptionsGet) {
+    return exactKeys(payload, ['botId']) && validBotId(payload.botId);
+  }
+  if (endpoint === DELIVERY_ENDPOINTS.modelOptionsSet) {
+    return exactKeys(payload, ['botId', 'models'])
+      && validBotId(payload.botId) && validModelOptionsPayload(payload.models);
   }
   if (endpoint === DELIVERY_ENDPOINTS.listDsBotSessions) return exactKeys(payload, []);
   if (endpoint === DELIVERY_ENDPOINTS.send) {
@@ -193,6 +216,12 @@ export function createDeliveryRpcHandler(service, { listWorkspaces } = {}) {
       } else if (endpoint === DELIVERY_ENDPOINTS.notificationSet) {
         if (typeof service.setNotification !== 'function') throw new TypeError('Notification settings are unavailable');
         value = await service.setNotification(payload.botId, payload.config);
+      } else if (endpoint === DELIVERY_ENDPOINTS.modelOptionsGet) {
+        if (typeof service.getModelOptions !== 'function') throw new TypeError('Model options are unavailable');
+        value = await service.getModelOptions(payload.botId);
+      } else if (endpoint === DELIVERY_ENDPOINTS.modelOptionsSet) {
+        if (typeof service.setModelOptions !== 'function') throw new TypeError('Model options are unavailable');
+        value = await service.setModelOptions(payload.botId, payload.models);
       } else if (endpoint === DELIVERY_ENDPOINTS.listDsBotSessions) {
         value = await service.listDsBotSessions();
       } else if (endpoint === DELIVERY_ENDPOINTS.dsBotStatus) {

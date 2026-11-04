@@ -4,6 +4,7 @@ import { AccessPolicySettingsPage } from './access-policy-settings.js';
 import { BotGeneralSettingsPage } from './bot-general-settings.js';
 import { BotSettingsTabs } from './bot-settings-tabs.js';
 import { DsBotSettingsPage } from './ds-bot-settings.js';
+import { ModelOptionsSettingsPage } from './model-options-settings.js';
 import { NotificationSettingsPage, WorkspaceBindingSettingsPage } from './notification-settings.js';
 import { FeishuGroupSettingsPage } from './channels/feishu/group-settings.js';
 import { FeishuVoiceSettingsPage } from './channels/feishu/voice-settings.js';
@@ -665,6 +666,11 @@ export function DeliveryTargetSettingsPage({
   const [saving, setSaving] = React.useState(false);
   const [botCopyState, setBotCopyState] = React.useState(null);
   const [accessPolicy, setAccessPolicy] = React.useState(account.accessPolicy);
+  // 可选模型列表：保存成功后同步这里的副本，让本次设置页内的展示与卡片
+  // 快照保持一致（真正的持久化由 delivery RPC 落到 workspace store）。
+  const [modelOptions, setModelOptions] = React.useState(
+    Array.isArray(account.modelOptions) ? account.modelOptions : [],
+  );
   // The slash panel page re-reads its baseline from this snapshot after a save,
   // so the saved panel has to land here — a stale account would put the
   // pre-save list back on screen and into the next "copy to other bots" payload.
@@ -674,6 +680,10 @@ export function DeliveryTargetSettingsPage({
   React.useEffect(() => {
     setAccessPolicy(account.accessPolicy);
   }, [account.botId, account.accessPolicy]);
+
+  React.useEffect(() => {
+    setModelOptions(Array.isArray(account.modelOptions) ? account.modelOptions : []);
+  }, [account.botId, account.modelOptions]);
 
   React.useEffect(() => {
     setSlashPanel(account.slashPanel);
@@ -808,7 +818,17 @@ export function DeliveryTargetSettingsPage({
     'aria-labelledby': activeTabDomId,
   },
   activeTab.id === 'general'
-    ? h(BotGeneralSettingsPage, { key: `${channel}:${account.botId}`, channel, account, rpcCall: accessRpcCall })
+    ? h(React.Fragment, null,
+        h(BotGeneralSettingsPage, { key: `${channel}:${account.botId}`, channel, account, rpcCall: accessRpcCall }),
+        // 「可选模型」区块：模型目录经 BotSettingsButton 从渠道页的
+        // ModelCatalogContext 带进来，写入走共享的 delivery RPC。
+        h(ModelOptionsSettingsPage, {
+          key: `${channel}:${account.botId}:model-options`,
+          account,
+          catalog: account.modelCatalog,
+          rpcCall: invoke,
+          onSaved: (models) => setModelOptions(models),
+        }))
     : activeTab.id === 'ds-bot'
     ? h(DsBotSettingsPage, {
         key: account.botId, botId: account.botId, rpcCall: invoke,

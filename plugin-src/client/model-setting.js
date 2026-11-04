@@ -5,13 +5,19 @@ import {
   modelCatalogEntry,
   modelSelectionId,
   normalizeModelCatalog,
+  normalizeModelOptions,
   normalizeModelSelection,
   sameModelSelection,
 } from '../../src/channels/shared/model-setting.mjs';
 import { h, localizeText } from './i18n.js';
 
 export const SET_MODEL_ENDPOINT = 'bot.model.set';
-export { EMPTY_MODEL_CATALOG, normalizeModelCatalog, normalizeModelSelection };
+export {
+  EMPTY_MODEL_CATALOG,
+  normalizeModelCatalog,
+  normalizeModelOptions,
+  normalizeModelSelection,
+};
 
 export const ModelCatalogContext = React.createContext(EMPTY_MODEL_CATALOG);
 
@@ -21,8 +27,12 @@ function chevron(open = false) {
   h('path', { d: 'm6 4 4 4-4 4', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 }));
 }
 
-export function ModelEditor({ model = null, disabled = false, onSave }) {
+export function ModelEditor({ model = null, allowedModels = null, disabled = false, onSave }) {
   const catalog = normalizeModelCatalog(React.useContext(ModelCatalogContext));
+  // 「可选模型列表」：机器人设置里配置的允许范围。空列表 = 未配置 = 全部模型。
+  const allowed = normalizeModelOptions(allowedModels);
+  const restricted = allowed.length > 0;
+  const allowedSet = restricted ? new Set(allowed) : null;
   const id = React.useId();
   const rootRef = React.useRef(null);
   const menuRef = React.useRef(null);
@@ -35,6 +45,15 @@ export function ModelEditor({ model = null, disabled = false, onSave }) {
   const current = normalizeModelSelection(model);
   const entry = modelCatalogEntry(catalog, current);
   const currentAvailable = !current || Boolean(entry);
+  const currentId = current ? modelSelectionId(current) : null;
+  // 当前模型在完整目录里存在、但被「可选模型列表」排除：仍可显示/继续运行，
+  // 只是不能被再次选中；提示语要与「模型已不可用」区分开。
+  const currentRestricted = Boolean(currentId) && restricted && !allowedSet.has(currentId);
+  const restrictedGroups = restricted
+    ? catalog.groups
+      .map((group) => ({ ...group, models: group.models.filter((choice) => allowedSet.has(`${group.id}/${choice.id}`)) }))
+      .filter((group) => group.models.length > 0)
+    : catalog.groups;
   const reasoning = entry?.reasoning;
   const effort = current?.reasoningEffort;
   const effectiveEffort = effort ?? reasoning?.defaultEffort;
@@ -47,8 +66,9 @@ export function ModelEditor({ model = null, disabled = false, onSave }) {
     : effort === undefined ? defaultLabel : effortEntry?.name ?? effort;
   const effortHint = !current ? '先选择模型，再设置思考强度。'
     : !currentAvailable ? null
-      : effortUnavailable ? '已保存的思考强度已不可用，请选择其他强度或恢复默认。'
-        : !reasoning ? '该模型未提供可调节的思考强度。' : null;
+      : currentRestricted ? localizeText('当前模型不在可选模型列表内，请选择列表内的模型。')
+        : effortUnavailable ? '已保存的思考强度已不可用，请选择其他强度或恢复默认。'
+          : !reasoning ? '该模型未提供可调节的思考强度。' : null;
   const effortDisabled = !current || !currentAvailable || (!reasoning && effort === undefined);
 
   const close = (restoreFocus = false) => {
@@ -94,9 +114,10 @@ export function ModelEditor({ model = null, disabled = false, onSave }) {
     }
   };
 
-  const option = (key, label, description, selected, next) => h('button', {
+  const option = (key, label, description, selected, next, blocked = false) => h('button', {
     key, type: 'button', role: 'menuitemradio', 'aria-checked': selected,
-    className: 'dim-modelOption', disabled: disabled || saving,
+    className: 'dim-modelOption', disabled: disabled || saving || blocked,
+    title: blocked ? localizeText('当前模型不在可选模型列表内，请选择列表内的模型。') : undefined,
     onClick: () => { void save(next); },
   },
   h('span', { className: 'dim-modelOptionCopy' },
@@ -152,7 +173,13 @@ export function ModelEditor({ model = null, disabled = false, onSave }) {
     className: 'dim-modelMenu' },
   pane === 'model' ? [
     option('default', '跟随默认模型', null, !current, null),
-    ...catalog.groups.map((group) => h('section', { key: group.id, role: 'group', 'aria-label': group.name },
+    // 当前模型被「可选模型列表」排除时仍然可见：置顶展示、标注为当前，
+    // 但不可再选（服务端同样会拒绝列表外模型）。
+    ...(currentRestricted ? [
+      option(`current:${currentId}`, entry?.name ?? currentId,
+        localizeText('当前模型（不在可选模型列表内）'), true, undefined, true),
+    ] : []),
+    ...restrictedGroups.map((group) => h('section', { key: group.id, role: 'group', 'aria-label': group.name },
       h('div', { className: 'dim-modelGroupTitle' }, group.name),
       ...group.models.map((choice) => {
         const selected = current?.provider === group.id && current?.model === choice.id;
@@ -167,6 +194,8 @@ export function ModelEditor({ model = null, disabled = false, onSave }) {
   ]) : null,
   effortHint && effortUnavailable ? h('p', { id: `${id}-hint`, className: 'dim-modelHint',
     role: 'status' }, effortHint) : null,
-  error || !currentAvailable ? h('p', { className: 'dim-presetError', role: error ? 'alert' : 'status' },
-    error ?? '当前模型已不可用，请选择其他模型或跟随默认模型。') : null);
+  error || (!currentAvailable && !currentRestricted) ? h('p', { className: 'dim-presetError', role: error ? 'alert' : 'status' },
+    error ?? '当前模型已不可用，请选择其他模型或跟随默认模型。') : null,
+  !error && currentRestricted ? h('p', { className: 'dim-modelHint', role: 'status' },
+    localizeText('当前模型不在可选模型列表内，请选择列表内的模型。')) : null);
 }

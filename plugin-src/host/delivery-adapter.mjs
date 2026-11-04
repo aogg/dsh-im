@@ -532,6 +532,9 @@ export function createDeliveryAdapter({
     notificationConfig: (botId) => workspaces.notificationFor(botId),
     listNotificationBots: () => workspaces.listNotificationBots(),
     setNotificationConfig: (botId, config) => workspaces.setNotification(botId, config),
+    /** 机器人「可选模型列表」读取；未配置返回 null（全部模型）。 */
+    modelOptions: (botId) => workspaces.modelOptionsFor(botId),
+    setModelOptions: (botId, models) => workspaces.setModelOptions(botId, models),
     /** Present one Host question in a notification target and wait for its reply. */
     async presentNotificationQuestion(botId, targetId, interaction, options = {}) {
       const target = workspaces.deliveryTargetFor(botId, targetId);

@@ -73,13 +73,21 @@ export async function dingtalkMenuSnapshot(harness, state, key, signal) {
     // whole point, and re-adding the current switch command would defeat it.
     if (current[name] && (name !== 'workspace' || workspaceAllowed)
       && !entries.some(([, command]) => command === current[name])) {
-      entries.unshift([name === 'session' ? sessionId : current[name].replace(/^\/\w+\s+/u, ''), current[name]]);
+      // 模型下拉被「可选模型列表」过滤后，置顶的当前模型只是展示值：命令为
+      // null（点选无效），不可再选，也不会误报「没有找到模型」。
+      entries.unshift([
+        name === 'session' ? sessionId : current[name].replace(/^\/\w+\s+/u, ''),
+        name === 'model' ? null : current[name],
+      ]);
     }
     data[`${name}_options`] = entries.map(([label], index) => ({
       value: String(index), text: { zh_CN: label, en_US: label },
     }));
     const currentIndex = entries.findIndex(([, command]) => command === current[name]);
-    data[`${name}_index`] = name === 'workspace' && !workspaceAllowed ? 0 : currentIndex;
+    // 模型下拉被过滤后置顶的当前模型（null 命令）固定在第 0 位，保持预选中。
+    data[`${name}_index`] = name === 'workspace' && !workspaceAllowed ? 0
+      : currentIndex < 0 && name === 'model' && entries[0]?.[1] === null ? 0
+        : currentIndex;
   }
   return { workspace, sessionWorkspace, sessionId, selections, data };
 }

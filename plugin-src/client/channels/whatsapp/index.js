@@ -214,6 +214,7 @@ export function WhatsappAccountCard({
           botName: account.bot.name,
           connected: account.connected,
           accessPolicy: account.accessPolicy,
+          modelOptions: account.modelOptions,
         }),
         id: `wsp-settings-${account.botId.replace(/[^a-zA-Z0-9_-]/g, '-')}`,
         header: h('div', { className: 'ddt-accountTop dim-botCardTop' },
@@ -247,6 +248,7 @@ export function WhatsappAccountCard({
       }),
       h(ModelEditor, {
         model: account.model,
+        allowedModels: account.modelOptions,
         disabled: Boolean(busy),
         onSave: onModelSave,
       }),

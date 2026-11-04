@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { normalizeDeliveryTarget } from './delivery-adapter.mjs';
 import { COMPETITIVE_APPROVAL_CHANNELS } from '../../src/channels/shared/harness-approval.mjs';
 import { t } from '../../src/channels/shared/i18n.mjs';
+import { validateModelOptions } from '../../src/channels/shared/model-setting.mjs';
 import { workspaceMatchesBinding } from '../../src/channels/shared/workspace-binding.mjs';
 import { harnessQuestionText } from '../../src/channels/shared/harness-question.mjs';
 
@@ -36,6 +37,7 @@ const DELIVERY_ERROR_CODES = new Set([
   'unknown-target',
   'target-conflict',
   'invalid-target',
+  'invalid-model-options',
   'bot-not-connected',
   'target-rejected',
   'delivery-failed',
@@ -531,6 +533,40 @@ export class DeliveryService {
     }
     try {
       return await adapter.setNotificationConfig(id, config);
+    } catch (error) {
+      throw publicOperationError(error);
+    }
+  }
+
+  /** 机器人「可选模型列表」：未配置返回空数组语义的 null（全部模型）。 */
+  async getModelOptions(botId) {
+    const id = botIdOf(botId);
+    const adapter = await this.#adapterFor(id);
+    if (typeof adapter.modelOptions !== 'function') {
+      throw deliveryError('capability-unavailable');
+    }
+    try {
+      return {
+        botId: id,
+        channel: adapter.channel,
+        models: await adapter.modelOptions(id),
+      };
+    } catch (error) {
+      throw publicOperationError(error);
+    }
+  }
+
+  async setModelOptions(botId, models) {
+    const id = botIdOf(botId);
+    // 严格校验沿用 model-setting 的规则：元素必须是合法的 provider/model id，
+    // 去重后不超过上限；空数组 = 清除配置（全部模型）。
+    const normalized = validateModelOptions(models);
+    const adapter = await this.#adapterFor(id);
+    if (typeof adapter.setModelOptions !== 'function') {
+      throw deliveryError('capability-unavailable');
+    }
+    try {
+      return await adapter.setModelOptions(id, normalized);
     } catch (error) {
       throw publicOperationError(error);
     }

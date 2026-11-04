@@ -614,6 +614,7 @@ export function BotCard({
           botName: bot.name,
           connected,
           accessPolicy: connection.accessPolicy,
+          modelOptions: connection.modelOptions,
           channelSettings: {
             groupResponseMode: connection.groupResponseMode,
             mentionTopicReply: connection.mentionTopicReply,
@@ -655,6 +656,7 @@ export function BotCard({
         }),
       h(ModelEditor, {
         model: connection.model,
+        allowedModels: connection.modelOptions,
         disabled: Boolean(busy),
         onSave: onModelSave,
       }),

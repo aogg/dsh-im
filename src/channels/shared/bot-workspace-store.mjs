@@ -34,8 +34,10 @@ import {
 import {
   confirmsModelSelection,
   modelCatalogEntry,
+  modelSelectionId,
   normalizeModelCatalog,
   sameModelSelection,
+  validateModelOptions,
   validateModelSelection,
 } from './model-setting.mjs';
 import { WORKSPACE_SESSION_STALE } from './workspace-session.mjs';
@@ -451,6 +453,30 @@ function normalizeDocument(value) {
       }
     }
   }
+  // 「可选模型列表」是纯增量键：文档缺失该字段（旧版本）原样加载为空，元素
+  // 为稳定的 provider/model id。校验失败与 models 一样整体 fail closed，不让
+  // 一份被改坏的列表静默放宽或收紧模型入口。
+  const modelOptions = Object.create(null);
+  if (value.modelOptions !== undefined) {
+    if (!value.modelOptions || typeof value.modelOptions !== 'object'
+      || Array.isArray(value.modelOptions)) {
+      return invalidWorkspaceConfig('modelOptions', 'expected-object');
+    }
+    for (const [index, [botId, entries]] of Object.entries(value.modelOptions).entries()) {
+      if (!/^[A-Za-z0-9_-]{1,128}$/.test(botId)) {
+        return invalidWorkspaceConfig(`modelOptions[${index}].key`, 'invalid-identifier');
+      }
+      try {
+        const normalized = validateModelOptions(entries);
+        if (normalized.length === 0) {
+          return invalidWorkspaceConfig(`modelOptions[${index}].value`, 'invalid-model-option');
+        }
+        modelOptions[botId] = normalized;
+      } catch {
+        return invalidWorkspaceConfig(`modelOptions[${index}].value`, 'invalid-model-option');
+      }
+    }
+  }
   if (value.version === 1 && value.deliveryTargets !== undefined) return invalidWorkspaceConfig('deliveryTargets', 'unexpected-field');
   const deliveryTargets = normalizeDeliveryTargets(value.deliveryTargets, { version: value.version });
   const dsBotBindings = normalizeDsBotBindings(value.dsBotBindings);
@@ -492,6 +518,7 @@ function normalizeDocument(value) {
     sessionDirectories,
     agentPresets,
     models,
+    modelOptions,
     contextEnhancement,
     deliveryTargets,
     dsBotBindings,
@@ -511,6 +538,7 @@ function storedDocument({
   sessionDirectories,
   agentPresets,
   models,
+  modelOptions,
   contextEnhancement,
   deliveryTargets,
   dsBotBindings,
@@ -531,6 +559,7 @@ function storedDocument({
   }
   if (Object.keys(agentPresets).length > 0) document.agentPresets = agentPresets;
   if (Object.keys(models).length > 0) document.models = models;
+  if (Object.keys(modelOptions).length > 0) document.modelOptions = modelOptions;
   if (Object.keys(contextEnhancement).length > 0) {
     document.contextEnhancement = contextEnhancement;
   }
@@ -589,6 +618,7 @@ export class BotWorkspaceStore {
   #workspaces = {};
   #agentPresets = {};
   #models = {};
+  #modelOptions = Object.create(null);
   #aliases = Object.create(null);
   #busyMessageModes = Object.create(null);
   #contextEnhancement = {};
@@ -627,6 +657,7 @@ export class BotWorkspaceStore {
       this.#workspaces = normalized.workspaces;
       this.#agentPresets = normalized.agentPresets;
       this.#models = normalized.models;
+      this.#modelOptions = normalized.modelOptions;
       this.#aliases = normalized.aliases;
       this.#busyMessageModes = normalized.busyMessageModes;
       this.#contextEnhancement = normalized.contextEnhancement;
@@ -644,6 +675,7 @@ export class BotWorkspaceStore {
       this.#workspaces = {};
       this.#agentPresets = {};
       this.#models = {};
+      this.#modelOptions = Object.create(null);
       this.#aliases = Object.create(null);
       this.#busyMessageModes = Object.create(null);
       this.#contextEnhancement = {};
@@ -831,6 +863,15 @@ export class BotWorkspaceStore {
   modelFor(botId) {
     const selection = this.#models[botIdOf(botId)];
     return selection ? { ...selection } : null;
+  }
+
+  /**
+   * 「可选模型列表」读取：返回副本；未配置（或被清空）返回 null，语义为
+   * 「不限制，全部模型可见」。元素顺序即各入口的展示顺序。
+   */
+  modelOptionsFor(botId) {
+    const entries = this.#modelOptions[botIdOf(botId)];
+    return Array.isArray(entries) ? [...entries] : null;
   }
 
   aliasFor(botId) {
@@ -1292,6 +1333,51 @@ export class BotWorkspaceStore {
     });
   }
 
+  /**
+   * 保存「可选模型列表」。空数组 = 清除配置（全部模型）。默认模型一致性策略：
+   * 若机器人当前默认模型不在勾选列表内，自动把它并入列表末尾并在返回值里
+   * 标记 defaultModelMerged，让调用方提示「当前默认模型已自动保留」——绝不
+   * 静默改写或清除默认模型本身。
+   */
+  async setModelOptions(botId, value, { incarnation } = {}) {
+    const id = botIdOf(botId);
+    if (!this.has(id)
+      || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
+      const error = new Error('找不到要修改的机器人。');
+      error.code = 'workspace-bot-not-found';
+      throw error;
+    }
+    const models = validateModelOptions(value);
+    return this.#enqueue(id, async () => {
+      if (!this.has(id)
+        || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
+        const error = new Error('找不到要修改的机器人。');
+        error.code = 'workspace-bot-not-found';
+        throw error;
+      }
+      const current = this.#models[id] ?? null;
+      const currentId = modelSelectionId(current);
+      let stored = models;
+      let defaultModelMerged = false;
+      if (currentId && !stored.includes(currentId)) {
+        stored = [...stored, currentId];
+        defaultModelMerged = true;
+      }
+      const previous = this.#modelOptions[id];
+      const hadPrevious = Object.hasOwn(this.#modelOptions, id);
+      if (stored.length > 0) this.#modelOptions[id] = stored;
+      else delete this.#modelOptions[id];
+      try {
+        await this.#persist();
+      } catch (error) {
+        if (hadPrevious) this.#modelOptions[id] = previous;
+        else delete this.#modelOptions[id];
+        throw error;
+      }
+      return { models: [...stored], defaultModelMerged };
+    });
+  }
+
   async setAlias(botId, value, { incarnation } = {}) {
     const id = botIdOf(botId);
     const expectedIncarnation = incarnation === undefined ? this.incarnationFor(id) : incarnation;
@@ -1714,6 +1800,7 @@ export class BotWorkspaceStore {
       ...Object.keys(this.#workspaces),
       ...Object.keys(this.#agentPresets),
       ...Object.keys(this.#models),
+      ...Object.keys(this.#modelOptions),
       ...Object.keys(this.#aliases),
       ...Object.keys(this.#busyMessageModes),
       ...Object.keys(this.#contextEnhancement),
@@ -1743,6 +1830,7 @@ export class BotWorkspaceStore {
           conversationDirectoryOverride: this.conversationDirectoryOverrideFor(bot.botId),
           agentPreset: this.agentPresetFor(bot.botId),
           model: this.modelFor(bot.botId),
+          modelOptions: this.modelOptionsFor(bot.botId),
           contextEnhancement: this.contextEnhancementFor(bot.botId),
           busyMessageMode: this.busyMessageModeFor(bot.botId),
           accessPolicy: this.accessPolicyFor(bot.botId),
@@ -1782,6 +1870,7 @@ export class BotWorkspaceStore {
     const hadWorkspace = Object.hasOwn(this.#workspaces, id);
     const hadPreset = Object.hasOwn(this.#agentPresets, id);
     const hadModel = Object.hasOwn(this.#models, id);
+    const hadModelOptions = Object.hasOwn(this.#modelOptions, id);
     const hadAlias = Object.hasOwn(this.#aliases, id);
     const hadMessageMode = Object.hasOwn(this.#busyMessageModes, id);
     const hadContextEnhancement = Object.hasOwn(this.#contextEnhancement, id);
@@ -1790,13 +1879,14 @@ export class BotWorkspaceStore {
     const hadAccessPolicy = Object.hasOwn(this.#accessPolicies, id);
     const hadConversationWorkspaces = Object.hasOwn(this.#conversationWorkspaces, id);
     const hadDirectoryRecords = Object.hasOwn(this.#conversationDirectories, id) || Object.hasOwn(this.#sessionDirectories, id);
-    const needsCleanup = hadWorkspace || hadPreset || hadModel || hadAlias || hadContextEnhancement
+    const needsCleanup = hadWorkspace || hadPreset || hadModel || hadModelOptions || hadAlias || hadContextEnhancement
       || hadDeliveryTargets || hadDsBotBindings || hadAccessPolicy || hadConversationWorkspaces || hadMessageMode
       || hadDirectoryRecords
       || this.#dirtyRemovals.has(id);
     delete this.#workspaces[id];
     delete this.#agentPresets[id];
     delete this.#models[id];
+    delete this.#modelOptions[id];
     delete this.#aliases[id];
     delete this.#busyMessageModes[id];
     delete this.#contextEnhancement[id];
@@ -1855,6 +1945,7 @@ export class BotWorkspaceStore {
       conversationWorkspaces,
       agentPresets: this.#agentPresets,
       models: this.#models,
+      modelOptions: this.#modelOptions,
       contextEnhancement,
       deliveryTargets,
       dsBotBindings,
@@ -1873,6 +1964,7 @@ export class BotWorkspaceStore {
     if (Object.keys(this.#workspaces).length > 0
       || Object.keys(this.#agentPresets).length > 0
       || Object.keys(this.#models).length > 0
+      || Object.keys(this.#modelOptions).length > 0
       || Object.keys(this.#aliases).length > 0
       || Object.keys(this.#busyMessageModes).length > 0
       || Object.keys(this.#contextEnhancement).length > 0
@@ -1932,6 +2024,50 @@ function unavailableModel() {
   const error = new Error('模型不存在或不可用。');
   error.code = 'model-selection-unavailable';
   return error;
+}
+
+function notAllowedModel() {
+  const error = new Error('该模型不在机器人的可选模型列表内，请选择列表内的模型。');
+  error.code = 'model-not-allowed';
+  return error;
+}
+
+/**
+ * 把原始模型目录裁剪到机器人的「可选模型列表」内。options 为空（未配置）时
+ * 原样返回；目录损坏时也原样返回（目录查询失败保持现状，不因该配置把模型
+ * 判成不可用）。当前会话模型不在列表内时，目录上附带 modelOptionsRestricted
+ * 标记，供 /models 与模型列表卡标注「当前模型不在可选列表」，避免误报成
+ * 「模型不可用」。
+ */
+function restrictModelCatalog(catalog, options) {
+  if (!options || options.length === 0) return catalog;
+  if (!catalog || typeof catalog !== 'object' || !Array.isArray(catalog.groups)) return catalog;
+  const allowed = new Set(options);
+  const currentId = catalog.current && typeof catalog.current.provider === 'string'
+    && typeof catalog.current.model === 'string'
+    ? `${catalog.current.provider}/${catalog.current.model}`
+    : null;
+  const groups = [];
+  let currentListed = false;
+  for (const group of catalog.groups) {
+    if (!group || typeof group !== 'object' || !Array.isArray(group.models)) return catalog;
+    const models = group.models.filter((model) => {
+      const matches = model && typeof model === 'object'
+        && typeof model.id === 'string'
+        && allowed.has(`${group.id}/${model.id}`);
+      if (matches && currentId !== null && `${group.id}/${model.id}` === currentId) {
+        currentListed = true;
+      }
+      return matches;
+    });
+    // 保留仍可选到模型的分组；分组名只在目录渲染时使用，空分组只会制造噪音。
+    if (models.length > 0) groups.push({ ...group, models });
+  }
+  return {
+    ...catalog,
+    groups,
+    ...(currentId !== null && !currentListed ? { modelOptionsRestricted: true } : {}),
+  };
 }
 
 function assertCurrentBotScope(isCurrentScope) {
@@ -2015,6 +2151,11 @@ export function createBotWorkspaceScope(
   const incarnation = workspaces.incarnationFor(botId);
   const isCurrentScope = () => workspaces.has(botId)
     && workspaces.incarnationFor(botId) === incarnation;
+  // 该机器人的「可选模型列表」；未配置为 null。过期的 scope 一律视为未配置：
+  // 读写路径各自还有 isCurrentScope 断言兜底。
+  const allowedModels = () => (isCurrentScope()
+    ? workspaces.modelOptionsFor?.(botId) ?? null
+    : null);
   const dsBinding = (key) => workspaces.dsBotBindingFor?.(botId, key);
   const assertNoDsBinding = (key) => {
     if (dsBinding(key)) {
@@ -2215,12 +2356,17 @@ export function createBotWorkspaceScope(
       if (property === 'updateModel') {
         // 机器人级持久默认的 IM 写入口（scoped harness 已绑定 botId，多机器人
         // 场景不会写错对象）。与 Web 管理面板的 updateModel 同一套校验：模型
-        // 必须落在实时目录里，reasoningEffort 必须被该模型支持。
+        // 必须落在实时目录里，reasoningEffort 必须被该模型支持；配置了「可选
+        // 模型列表」的机器人还必须落在列表内（服务端强制，不只靠前端过滤）。
         return async (value, options = {}) => {
           options?.signal?.throwIfAborted();
           assertCurrentBotScope(isCurrentScope);
           const model = validateModelSelection(value);
           if (model) {
+            const allowed = allowedModels();
+            if (allowed && !allowed.includes(`${model.provider}/${model.model}`)) {
+              throw notAllowedModel();
+            }
             if (typeof target.listModels !== 'function') throw unavailableModel();
             const catalog = await resolveModelCatalog(
               target.listModels(options.signal ? { signal: options.signal } : {}),
@@ -2285,7 +2431,11 @@ export function createBotWorkspaceScope(
             error.code = 'workspace-bot-not-found';
             throw error;
           }
-          return result;
+          // 「可选模型列表」在统一出口裁剪：/models、/model 与各渠道助手中心
+          // 的模型目录都从这里取数，一处过滤即全部生效。
+          return property === 'listModels'
+            ? restrictModelCatalog(result, allowedModels())
+            : result;
         };
       }
       if (property === 'switchWorkspace') {
@@ -2679,6 +2829,27 @@ export function createBotWorkspaceScope(
             // actual outcome even if a workspace switch commits concurrently.
             return target[method](sessionId, ...args);
           };
+          // 「可选模型列表」的写入口强制：列表外模型拒绝切换。与当前模型完全
+          // 一致的选择（例如 /reasoning 只调思考等级）放行，保证已存在会话仍
+          // 可继续运行；当前模型读取失败时放行（目录查询失败保持现状，不因
+          // 该配置把模型判成不可用）。
+          const assertSelectionAllowed = async (selection, options) => {
+            const allowed = allowedModels();
+            if (!allowed || allowed.length === 0) return;
+            const provider = typeof selection?.provider === 'string' ? selection.provider : '';
+            const model = typeof selection?.model === 'string' ? selection.model : '';
+            if (!provider || !model) return;
+            if (allowed.includes(`${provider}/${model}`)) return;
+            let current = null;
+            try {
+              const catalog = await invokeCurrentSession('getSessionModels', [], 'model listing');
+              current = catalog?.current ?? null;
+            } catch {
+              return;
+            }
+            if (current?.provider === provider && current?.model === model) return;
+            throw notAllowedModel();
+          };
           return Object.freeze({
             sessionId,
             async sessionExists(...args) {
@@ -2686,8 +2857,10 @@ export function createBotWorkspaceScope(
               const exists = await target.sessionExists(sessionId, ...args);
               return isCurrentSession() && exists;
             },
-            models(...args) {
-              return invokeCurrentSession('getSessionModels', args, 'model listing');
+            async models(...args) {
+              // 会话级模型目录同样按「可选模型列表」裁剪，返回后仍复核 scope。
+              const catalog = await invokeCurrentSession('getSessionModels', args, 'model listing');
+              return restrictModelCatalog(catalog, allowedModels());
             },
             ...(typeof target.getSessionPermissions === 'function' ? {
               permissions(...args) {
@@ -2704,10 +2877,12 @@ export function createBotWorkspaceScope(
             } : {}),
             async selectModel(selection, options = {}) {
               if (!dsBotId) {
+                await assertSelectionAllowed(selection, options);
                 return invokeCurrentSession('selectSessionModel', [selection, options], 'model selection');
               }
               options.signal?.throwIfAborted();
               if (!isCurrentSession()) throw workspaceSessionStale('DS Bot binding changed before model selection.');
+              await assertSelectionAllowed(selection, options);
               const bot = await dsBot?.resolve(dsBotId);
               options.signal?.throwIfAborted();
               if (!bot || bot.sessionId !== sessionId || !isCurrentSession()) {
@@ -2931,6 +3106,13 @@ export function createWorkspaceAwareController(controller, {
         const error = new Error('找不到要修改的机器人。');
         error.code = 'workspace-bot-not-found';
         throw error;
+      }
+      // 「可选模型列表」同样约束 Web 管理面板的机器人默认模型写入：列表外
+      // 模型拒绝保存（服务端强制，错误码 model-not-allowed 由 RPC 层翻译成
+      // 明确文案）。
+      const allowed = workspaces.modelOptionsFor?.(botId) ?? null;
+      if (model && allowed && !allowed.includes(`${model.provider}/${model.model}`)) {
+        throw notAllowedModel();
       }
       const catalog = model && modelCatalog
         ? await resolveModelCatalog(modelCatalog, { fresh: true })

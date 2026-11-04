@@ -124,7 +124,14 @@ function normalizeCatalog(value, { requireCurrent = false } = {}) {
   } else if (requireCurrent) {
     throw new TypeError('Harness returned no current model');
   }
-  return { groups, failures, current };
+  return {
+    groups,
+    failures,
+    current,
+    // 「可选模型列表」裁剪标记：当前模型被列表排除时由 scoped harness 置位，
+    // 供 /models 标注「当前模型不在可选列表」而不是误报「模型不可用」。
+    ...(value.modelOptionsRestricted === true ? { modelOptionsRestricted: true } : {}),
+  };
 }
 
 function modelId(provider, model) {
@@ -293,6 +300,12 @@ function formatCatalog(catalog) {
       lines.push(`${index}. ${safeDisplayText(id)}${id === currentId ? t('（当前）') : ''}`);
     }
   }
+  if (currentId !== null && catalog.modelOptionsRestricted === true
+    && !catalog.groups.some((group) => group.models.some((model) => modelId(group.id, model.id) === currentId))) {
+    // 当前模型被「可选模型列表」排除：只标注状态，不把它标成不可用，
+    // 已存在的会话仍按当前模型继续运行。
+    lines.push('', t('当前模型不在可选列表：{model}', { model: safeDisplayText(currentId) }));
+  }
   if (catalog.failures.length > 0) {
     lines.push('', t('以下模型提供方暂时不可用：'));
     for (const failure of catalog.failures) {
@@ -399,6 +412,9 @@ function modelErrorMessage(error, action) {
       return t('无法切换推理等级。当前模型或推理等级不可用。');
     }
     return t('无法切换到该模型。模型当前不可用，或不支持当前会话中的图片。');
+  }
+  if (code === 'model-not-allowed') {
+    return t('该模型不在机器人的可选模型列表内，请发送 /models 查看可选模型。');
   }
   if (code === WORKSPACE_SESSION_STALE || code === 'workspace-bot-not-found') {
     return t('工作区或机器人状态已发生变化，请重试。');

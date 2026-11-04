@@ -137,6 +137,10 @@ function sanitizePublic(value) {
 function operationError(channel, error) {
   const workspaceError = publicWorkspaceError(error);
   if (workspaceError) return workspaceError;
+  if (error?.code === 'model-not-allowed') {
+    // 「可选模型列表」拒绝：给设置页一条明确原因，而不是笼统的操作失败。
+    return { code: 'model-not-allowed', message: error.message };
+  }
   if (error?.code === 'webhook-configured') {
     return { code: 'webhook-configured', message: error.message };
   }

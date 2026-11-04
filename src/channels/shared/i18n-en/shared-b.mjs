@@ -222,6 +222,9 @@ export default {
     'Please handle the current request first, or send /stop to stop the task.',
   '没有找到模型：{model}': 'Model not found: {model}',
   '请发送 /models 查看可用模型。': 'Please send /models to view available models.',
+  '当前模型不在可选列表：{model}': 'Current model is not in the allowed list: {model}',
+  '该模型不在机器人的可选模型列表内，请发送 /models 查看可选模型。':
+    'This model is not in the bot\'s allowed model list. Send /models to view the allowed models.',
   '模型不支持推理等级：{effort}': 'The model does not support reasoning effort: {effort}',
   '该模型不提供可切换的推理等级。':
     'This model does not provide switchable reasoning efforts.',

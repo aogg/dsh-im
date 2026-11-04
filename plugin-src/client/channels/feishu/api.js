@@ -10,7 +10,7 @@ import { normalizeBotAlias } from '../../../../src/channels/shared/bot-alias.mjs
  */
 
 import { normalizeAgentPresetCatalog, normalizeAgentPresetId } from "../../agent-preset.js";
-import { normalizeModelCatalog, normalizeModelSelection, SET_MODEL_ENDPOINT } from "../../model-setting.js";
+import { normalizeModelCatalog, normalizeModelOptions, normalizeModelSelection, SET_MODEL_ENDPOINT } from "../../model-setting.js";
 import { normalizeLastMessageError } from "../../last-message-error.js";
 import { normalizeAccessPolicy } from "../../../../src/channels/shared/access-policy.mjs";
 import { normalizeContextEnhancementConfig } from "../../../../src/channels/shared/context-enhancement.mjs";
@@ -230,6 +230,7 @@ export function normalizeBotConnection(value, fallbackBotId) {
     conversationDirectory: normalizeConversationDirectory(value.conversationDirectory),
     conversationDirectoryOverride: normalizeConversationDirectory(value.conversationDirectoryOverride),
     model: normalizeModelSelection(value.model),
+    modelOptions: normalizeModelOptions(value.modelOptions),
     agentPreset: normalizeAgentPresetId(value.agentPreset),
     busyMessageMode: normalizeBusyMessageMode(value.busyMessageMode),    contextEnhancement: normalizeContextEnhancementConfig(value.contextEnhancement),
     ...(Object.hasOwn(value, "accessPolicy")

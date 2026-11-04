@@ -1,4 +1,5 @@
 import { ConnectionError } from './connection-error.js';
+import { ModelCatalogContext } from './model-setting.js';
 import * as React from 'react';
 
 import { h, imLocale } from './i18n.js';
@@ -29,9 +30,14 @@ export function BotSettingsButton({
   botName,
   connected,
   accessPolicy,
+  modelOptions,
   channelSettings,
 }) {
   const { openBotSettings } = React.useContext(BotSettingsContext);
+  // 渠道页把全模型目录放在 ModelCatalogContext 里；机器人设置内的「可选模型」
+  // 区块需要同一份目录做勾选来源，这里随设置上下文一起带过去，避免给每个
+  // 渠道新增 RPC。
+  const modelCatalog = React.useContext(ModelCatalogContext);
   return h('span', { className: 'dim-botSettingsAction' },
     h('button', {
       type: 'button',
@@ -45,6 +51,8 @@ export function BotSettingsButton({
         botName,
         connected: Boolean(connected),
         accessPolicy,
+        modelCatalog,
+        modelOptions,
       }),
     }, h(SettingsGlyph), h('span', null, '更多设置'),
     h('span', { className: 'dim-moreSettingsChevron', 'aria-hidden': 'true' })));

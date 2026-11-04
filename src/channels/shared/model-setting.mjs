@@ -78,6 +78,82 @@ export function modelSelectionId(value) {
   return selection ? `${selection.provider}/${selection.model}` : '';
 }
 
+// 「可选模型列表」条目上限：元素是稳定的 `provider/model` id，顺序即展示顺序。
+// 上限只约束配置条数，不校验目录里是否真的存在该模型（目录是运行时数据）。
+export const MAX_MODEL_OPTIONS = 200;
+
+const MAX_MODEL_OPTION_LENGTH = MAX_PROVIDER_ID_LENGTH + 1 + MAX_MODEL_ID_LENGTH;
+
+/**
+ * One stable `provider/model` option id. The provider and model parts reuse the
+ * same cleaning rules as a model selection, so an option stored today keeps
+ * matching a catalog entry with the identical id later.
+ */
+export function normalizeModelOption(value) {
+  if (typeof value !== 'string') return null;
+  const option = value.trim();
+  if (!option || option.length > MAX_MODEL_OPTION_LENGTH) return null;
+  const separator = option.indexOf('/');
+  if (separator <= 0 || separator === option.length - 1) return null;
+  const provider = cleanId(option.slice(0, separator), MAX_PROVIDER_ID_LENGTH);
+  const model = cleanId(option.slice(separator + 1), MAX_MODEL_ID_LENGTH);
+  if (!provider || !model) return null;
+  return `${provider}/${model}`;
+}
+
+/**
+ * Lenient read-side normalization: keep valid options in order, drop invalid
+ * ones, deduplicate, cap at MAX_MODEL_OPTIONS. Absent or unusable input reads
+ * back as `[]` — an empty list means "no restriction, all models".
+ */
+export function normalizeModelOptions(value) {
+  const options = [];
+  if (!Array.isArray(value)) return options;
+  const seen = new Set();
+  for (const candidate of value) {
+    if (options.length >= MAX_MODEL_OPTIONS) break;
+    const option = normalizeModelOption(candidate);
+    if (!option || seen.has(option)) continue;
+    seen.add(option);
+    options.push(option);
+  }
+  return options;
+}
+
+/**
+ * Strict write-side validation for a stored/persisted options payload: the
+ * value must be an array whose every element is a valid option id, without
+ * duplicates and within MAX_MODEL_OPTIONS. Duplicates are collapsed (the list
+ * is a set of selections, not a multiset); anything structural fails closed.
+ */
+export function validateModelOptions(value) {
+  if (!Array.isArray(value)) {
+    const error = new Error('可选模型列表无效。');
+    error.code = 'model-options-invalid';
+    throw error;
+  }
+  const options = [];
+  const seen = new Set();
+  for (const candidate of value) {
+    const option = normalizeModelOption(candidate);
+    if (!option) {
+      const error = new Error('可选模型列表包含无效的模型标识。');
+      error.code = 'model-options-invalid';
+      throw error;
+    }
+    if (!seen.has(option)) {
+      seen.add(option);
+      options.push(option);
+    }
+  }
+  if (options.length > MAX_MODEL_OPTIONS) {
+    const error = new Error(`可选模型列表最多包含 ${MAX_MODEL_OPTIONS} 个模型。`);
+    error.code = 'model-options-invalid';
+    throw error;
+  }
+  return options;
+}
+
 export function normalizeModelCatalog(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return { groups: [], failures: [] };

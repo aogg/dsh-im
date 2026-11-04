@@ -98,6 +98,7 @@ export function createTokenChannelSettings(definition) {
             botName: account.bot.name,
             connected: account.connected,
             accessPolicy: account.accessPolicy,
+            modelOptions: account.modelOptions,
           }),
           id: `tok-settings-${account.botId.replace(/[^a-zA-Z0-9_-]/g, '-')}`,
           header: h('div', { className: 'ddt-accountTop dim-botCardTop' },
@@ -129,6 +130,7 @@ export function createTokenChannelSettings(definition) {
           }),
         h(ModelEditor, {
           model: account.model,
+          allowedModels: account.modelOptions,
           disabled: Boolean(busy),
           onSave: onModelSave,
         }),

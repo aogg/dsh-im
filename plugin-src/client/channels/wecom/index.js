@@ -194,6 +194,7 @@ export function AccountCard({
           botName: account.bot.name,
           connected: account.connected,
           accessPolicy: account.accessPolicy,
+          modelOptions: account.modelOptions,
         }),
         id: `wec-settings-${account.botId.replace(/[^a-zA-Z0-9_-]/g, '-')}`,
         header: h('div', { className: 'ddt-accountTop dim-botCardTop' },
@@ -224,6 +225,7 @@ export function AccountCard({
       }),
       h(ModelEditor, {
         model: account.model,
+        allowedModels: account.modelOptions,
         disabled: Boolean(busy),
         onSave: onModelSave,
       }),

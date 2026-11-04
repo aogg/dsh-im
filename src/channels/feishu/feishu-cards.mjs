@@ -749,7 +749,11 @@ export function modelCard(catalog, { offset } = {}) {
       to: windowStart + visibleModels.length,
       total,
     })) });
-    if (currentUnavailable) {
+    if (currentUnavailable && catalog.modelOptionsRestricted === true) {
+      // 当前模型被机器人的「可选模型列表」排除：只标注状态，不误报成
+      // 「模型不可用」——已存在的会话仍按当前模型继续运行。
+      elements.push({ tag: 'div', text: markdown(t('当前模型不在可选列表：{model}', { model: currentId })) });
+    } else if (currentUnavailable) {
       elements.push({ tag: 'div', text: markdown(t('当前模型不可用：{model}', { model: currentId })) });
     } else if (currentOffPage) {
       // 当前模型不在本窗口时补一行提示，翻页后当前模型依旧可见。
