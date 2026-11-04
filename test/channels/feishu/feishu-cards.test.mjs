@@ -17,6 +17,7 @@ import {
   menuCard,
   menuHelpText,
   modelCard,
+  notificationCard,
   presetCard,
   questionCard,
   resolveModelWindowOffset,
@@ -1035,4 +1036,30 @@ test('workspace list cards skip pagination while all workspaces fit one page', (
   const workspaceButtons = buttons(card).filter((element) => element.behaviors[0].value.action.startsWith('workspace:'));
   assert.deepEqual(workspaceButtons.map((element) => element.text.content),
     paths.map((path, index) => `${index + 1}. ws-${index + 1}${index === 2 ? '（当前）' : ''}`));
+});
+
+test('notification cards lay buttons out two per row and degrade to a body-only card', () => {
+  const buttons = [
+    { label: '继续', style: 'primary', kind: 'command', data: 'nx1|n1|continue' },
+    { label: '状态', style: 'secondary', kind: 'command', data: 'nx1|n1|status' },
+    { label: '查看日志', style: 'secondary', kind: 'url', url: 'https://ci.example.com/j/42' },
+    { label: '重跑构建', style: 'danger', kind: 'callback', data: 'nx1|n1|rerun' },
+  ];
+  const card = JSON.parse(notificationCard({ text: '✅ 任务完成', buttons }));
+  assert.equal(card.schema, '2.0');
+  assert.deepEqual(card.body.elements[0], { tag: 'markdown', content: '✅ 任务完成' });
+  const rows = card.body.elements.filter((element) => element.tag === 'column_set');
+  assert.equal(rows.length, 2, 'four buttons become two rows');
+  assert.deepEqual(rows.map((row) => row.columns.length), [2, 2]);
+  const rendered = rows.flatMap((row) => row.columns.map((column) => column.elements[0]));
+  assert.deepEqual(rendered.map((button) => button.text.content), ['继续', '状态', '查看日志', '重跑构建']);
+  assert.deepEqual(rendered.map((button) => button.type), ['primary', 'default', 'default', 'danger']);
+  assert.deepEqual(rendered[0].behaviors, [{ type: 'callback', value: { action: 'nx1|n1|continue' } }]);
+  assert.deepEqual(rendered[2].behaviors, [{
+    type: 'open_url', default_url: 'https://ci.example.com/j/42',
+  }]);
+  // Empty buttons is exactly the body-only card a retired keyboard reuses.
+  const retired = JSON.parse(notificationCard({ text: '✅ 任务完成', buttons: [] }));
+  assert.deepEqual(retired.body.elements, [{ tag: 'markdown', content: '✅ 任务完成' }]);
+  assert.deepEqual(JSON.parse(notificationCard({ text: '✅ 任务完成' })).body.elements.length, 1);
 });
