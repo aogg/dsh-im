@@ -109,9 +109,29 @@ export function createImHostPlugin(internals = {}) {
         .map(([channel]) => channel)
         .filter((channel) => channel !== 'office'
           && config[channel]?.harnessBaseUrl !== undefined);
+      // The archive has to exist before the delivery service: question delivery
+      // reads archived conversation origins from it as the fallback when the
+      // live chat binding has moved on, and the Feishu adapter records origins
+      // into it at bind/adopt time. A missing Host event bus only loses that
+      // enhancement; the registry's own install guard stays in charge.
+      let botSessionArchive = null;
+      if (typeof ctx?.on === 'function') {
+        try {
+          botSessionArchive = installBotSessionRegistry(ctx, {
+            file: join(
+              resolve(config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')),
+              'integrations', 'dsh-im', 'bot-sessions.json',
+            ),
+            logger,
+          });
+        } catch (error) {
+          logger.error?.('[dsh-im] failed to activate the bot session registry; channel origins fall back to titles only', error);
+        }
+      }
       const deliveryService = makeDeliveryService({
         unavailableSessionSyncChannels: unavailableSessionSyncChannels.map((channel) => channel === 'wecomApp' ? 'wecom-app' : channel),
         dsBot: createDsBotClient(ctx),
+        sessionOriginArchive: botSessionArchive,
       });
       /** Sessions already reported, so the log stays one line per session. */
       const describedSessions = new Set();
@@ -151,7 +171,7 @@ export function createImHostPlugin(internals = {}) {
         }));
       }
       const activate = async (readyCtx) => {
-        await activateChannels(readyCtx, config, deliveryService);
+        await activateChannels(readyCtx, config, deliveryService, botSessionArchive);
       };
       if (typeof ctx?.inject === 'function') {
         await ctx.inject(
@@ -170,7 +190,7 @@ export function createImHostPlugin(internals = {}) {
     },
   });
 
-  async function activateChannels(ctx, config, deliveryService) {
+  async function activateChannels(ctx, config, deliveryService, botSessionRegistry = null) {
     // Bind the bot message language before any channel connects, so the first
     // command menu a platform stores is already in the interface language.
     const hostLanguage = startHostLanguage(ctx, config);
@@ -190,8 +210,10 @@ export function createImHostPlugin(internals = {}) {
     // Session after a Web re-run fork stripped the prefixed title. It mirrors
     // the title decorator's event judgment and its dshHome JSON conventions;
     // like the Session sync coordinator it listens on the activation context.
-    let botSessionRegistry = null;
-    if (typeof ctx?.on === 'function') {
+    // The instance itself is created in apply() before the delivery service so
+    // question delivery can read archived conversation origins from it; this
+    // side only reuses it for the Session listing RPC.
+    if (!botSessionRegistry && typeof ctx?.on === 'function') {
       try {
         botSessionRegistry = installBotSessionRegistry(ctx, {
           file: join(

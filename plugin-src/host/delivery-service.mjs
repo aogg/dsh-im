@@ -180,6 +180,9 @@ export class DeliveryService {
     }
     this.#unavailableSessionSyncChannels = new Set(unavailableSessionSyncChannels);
     this.dsBot = dsBot;
+    // 会话来源档案（bot-session-registry）：聊天切走、活绑定消失后的反查兜底。
+    // 缺省 null 只丢「按来源回投提问」这一增强，其余行为完全不变。
+    this.#sessionOriginArchive = sessionOriginArchive;
   }
 
   async listDsBotSessions() {
@@ -745,6 +748,87 @@ export class DeliveryService {
       match.botId, match.target, text, { signal },
     )));
     return results.some((result) => result.status === 'fulfilled');
+  }
+
+  /**
+   * Offer a pending Host question in the chat that created the Session (the
+   * origin conversation of a bot-created Session), so the question travels back
+   * to where the conversation started instead of only reaching workspace event
+   * notification targets. The reverse lookup prefers the live chat binding and
+   * falls back to the archived origin; either way the interactive card is keyed
+   * by interactionId, so answering never requires the chat to still be bound.
+   * Pure enhancement: any failure answers `false` and the caller's next
+   * delivery step (workspace notification targets, then withdraw) runs as
+   * before.
+   */
+  async presentConversationQuestion(sessionId, interaction, options = {}) {
+    const { signal } = options;
+    if (typeof sessionId !== 'string' || !sessionId || signal?.aborted) return false;
+    // 1) 活绑定反查：会话仍挂在某个聊天上时描述就是权威答案。
+    let described = null;
+    try {
+      described = await this.describeConversation(sessionId);
+    } catch {
+      described = null;
+    }
+    // 2) 档案反查：聊天已切走（活绑定消失）时回退到绑定/采纳成功时记下的
+    //    来源档案。档案只是「曾经绑定在这里」的记忆，可能已过期——渠道层会
+    //    以当前的呈现成败为准。
+    let archived = null;
+    if (!described && typeof this.#sessionOriginArchive?.originOf === 'function') {
+      try {
+        archived = this.#sessionOriginArchive.originOf(sessionId);
+      } catch {
+        archived = null;
+      }
+    }
+    const botId = described?.botId ?? archived?.botId ?? null;
+    const conversationKey = described?.conversationKey ?? archived?.conversationKey ?? null;
+    if (!botId || !conversationKey) return false;
+    let adapter;
+    try {
+      adapter = await this.#adapterFor(botId);
+    } catch {
+      return false;
+    }
+    if (typeof adapter.presentConversationQuestion !== 'function') return false;
+    try {
+      return await adapter.presentConversationQuestion(botId, {
+        channel: described?.channel ?? archived?.channel ?? adapter.channel,
+        botId,
+        conversationKey,
+        ...(described ? {
+          chatType: described.chatType ?? null,
+          chatId: described.chatId ?? null,
+          threadId: described.threadId ?? null,
+        } : {}),
+      }, interaction, options) === true;
+    } catch (error) {
+      if (!signal?.aborted) {
+        console.warn('[dsh-im] conversation question delivery unavailable:', error?.code ?? error?.name);
+      }
+      return false;
+    }
+  }
+
+  /**
+   * Archive one channel conversation's current Session binding (recorded by the
+   * channel adapter at bind/adopt time), so the origin chat of a bot-created
+   * Session stays findable after the chat moved on. Best effort: the archive
+   * never blocks the binding itself.
+   */
+  rememberConversationSession(botId, channel, conversationKey, sessionId) {
+    const archive = this.#sessionOriginArchive;
+    if (typeof archive?.record !== 'function') return false;
+    if (typeof botId !== 'string' || !botId
+      || typeof channel !== 'string' || !channel
+      || typeof conversationKey !== 'string' || !conversationKey
+      || typeof sessionId !== 'string' || !sessionId) return false;
+    try {
+      return archive.record(sessionId, channel, { botId, conversationKey }) !== false;
+    } catch {
+      return false;
+    }
   }
 
   #assertRegistered(registration) {

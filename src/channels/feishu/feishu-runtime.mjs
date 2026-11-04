@@ -8,7 +8,7 @@ import {
   splitNoticeBodyMarkdown,
 } from './feishu-cards.mjs';
 import { VerifiedFeishuChannel, waitForFeishuOperation } from './feishu-channel.mjs';
-import { normalizeFeishuGroupResponseMode } from './group-response-mode.mjs';
+import { normalizeFeishuGroupResponseMode, FEISHU_GROUP_RESPONSE_MODES } from './group-response-mode.mjs';
 import { normalizeFeishuStepPushMode, normalizeFeishuStepCardPanels } from './step-push-mode.mjs';
 import { createVoice } from './voice.mjs';
 import {
@@ -724,16 +724,35 @@ export class FeishuRuntime {
   }
 
   async presentSessionSyncQuestion(target, interaction, options = {}) {
-    if (!this.#status.ready || !this.#bridge || target?.kind !== 'user') return false;
-    const actor = nonEmptyString(target.route?.openId);
-    if (!actor) return false;
+    if (!this.#status.ready || !this.#bridge) return false;
+    // DM 目标：保持既有语义——open_id 收件，作答资格沿用 validate 的收件人校验。
+    if (target?.kind === 'user') {
+      const actor = nonEmptyString(target.route?.openId);
+      if (!actor) return false;
+      return this.#bridge.presentSessionSyncQuestion(interaction, {
+        key: options.key, actor, validate: options.validate,
+        chatId: actor, receiveIdType: 'open_id', requiresMention: false,
+      }, options);
+    }
+    // 群/话题目标：同样发交互提问卡（chat_id 收件）。此前在这里被
+    // `kind !== 'user'` 一刀切拒绝，事件通知/来源回投的提问在群里只能
+    // 降级成纯文本，无法点按钮或文字作答。
+    if (target?.kind !== 'group') return false;
+    const chatId = nonEmptyString(target.route?.chatId);
+    if (!chatId) return false;
+    // pending 必须挂在该群 scope key（group:<chatId>）上：消息管线按消息
+    // 推导的 conversation key 命中待答，群成员的文字回复才能路由到这道题；
+    // 按钮作答按 interactionId 关联，与此 key 无关。需要 @ 的群沿用既有
+    // 群消息规则，纯文本兜底提示 @机器人 后作答。
     return this.#bridge.presentSessionSyncQuestion(interaction, {
-      key: options.key, actor, validate: options.validate,
-      chatId: actor, receiveIdType: 'open_id', requiresMention: false,
+      key: `group:${chatId}`,
+      actor: '', group: true, validate: options.validate,
+      chatId, receiveIdType: 'chat_id',
+      requiresMention: this.#groupResponseMode !== FEISHU_GROUP_RESPONSE_MODES.ALL,
     }, options);
   }
 
-  async sendProactiveText(target, text, { signal, format = 'plain', receipt = false } = {}) {
+  async sendProactiveText(target, text, { signal, format = 'plain', receipt = false, notice = null } = {}) {
     if (!this.#status.ready || !this.#client) {
       const error = new Error('飞书机器人尚未连接');
       error.code = 'bot-not-connected';

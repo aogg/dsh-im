@@ -13,6 +13,17 @@ function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function validOrigin(value) {
+  return isRecord(value)
+    && typeof value.botId === 'string' && value.botId && value.botId.length <= 128
+    && typeof value.conversationKey === 'string' && value.conversationKey
+    && value.conversationKey.length <= 1_024;
+}
+
+function normalizedOrigin(value) {
+  return { botId: value.botId, conversationKey: value.conversationKey };
+}
+
 /**
  * A durable "this Session once spoke through an IM channel" archive. Title
  * prefixes only survive while the title survives: a Web fork (重新运行/编辑
@@ -21,6 +32,9 @@ function isRecord(value) {
  * the one authoritative signal — an accepted `user/message` whose
  * `source.rpcId` matches the IM RPC id — into `$DSH_HOME/integrations/dsh-im/
  * bot-sessions.json`, so grouping can still attribute the Session later.
+ * An entry may also carry the conversation origin (`{ botId, conversationKey }`)
+ * recorded by a channel adapter at bind/adopt time, so question notifications
+ * can still find the originating chat after the live binding disappeared.
  *
  * Lookups are synchronous by design: grouping runs inside a synchronous pure
  * function and the archive is small (≤5000 entries), so the lazy load is one
@@ -68,6 +82,9 @@ export function createBotSessionRegistry({ file, logger = console } = {}) {
       sessions.set(sessionId, {
         channel: entry.channel,
         lastSeen: Number.isFinite(lastSeen) ? lastSeen : 0,
+        // origin 是后加的字段（提问来源反查用）：旧档案没有它要能照常读入，
+        // 新档案多出的字段对旧读方也只是被忽略。
+        ...(validOrigin(entry.origin) ? { origin: normalizedOrigin(entry.origin) } : {}),
       });
     }
   };
@@ -111,16 +128,32 @@ export function createBotSessionRegistry({ file, logger = console } = {}) {
   };
 
   return {
-    record(sessionId, channel) {
+    /**
+     * Record one Session's channel, optionally with the conversation origin
+     * ({ botId, conversationKey }) a question notification can fall back to
+     * when the live chat binding has since moved on. `origin` is validated and
+     * upserted; an invalid one leaves the plain channel record untouched.
+     */
+    record(sessionId, channel, origin) {
       if (typeof sessionId !== 'string' || !sessionId
         || typeof channel !== 'string' || !channel) return false;
+      let normalized = null;
+      if (origin !== undefined) {
+        if (!validOrigin(origin)) return false;
+        normalized = normalizedOrigin(origin);
+      }
       ensureLoaded();
       const previous = sessions.get(sessionId);
       if (previous) {
         previous.lastSeen = Date.now();
         if (previous.channel !== channel) previous.channel = channel;
+        if (normalized) previous.origin = normalized;
       } else {
-        sessions.set(sessionId, { channel, lastSeen: Date.now() });
+        sessions.set(sessionId, {
+          channel,
+          lastSeen: Date.now(),
+          ...(normalized ? { origin: normalized } : {}),
+        });
         evict();
       }
       dirty = true;
@@ -130,6 +163,16 @@ export function createBotSessionRegistry({ file, logger = console } = {}) {
     channelOf(sessionId) {
       ensureLoaded();
       return sessions.get(sessionId)?.channel ?? null;
+    },
+    /**
+     * The archived conversation origin of one Session, or null. A best-effort
+     * memory: the conversation may have moved on to another Session since the
+     * record was written, so callers keep the live binding lookup in front.
+     */
+    originOf(sessionId) {
+      ensureLoaded();
+      const entry = sessions.get(sessionId);
+      return entry?.origin ? { channel: entry.channel, ...entry.origin } : null;
     },
     /** A `sessionId → channel` copy for callers that snapshot the archive. */
     channelMap() {
