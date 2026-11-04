@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { createDeliveryAdapter } from '../plugin-src/host/delivery-adapter.mjs';
+import { t } from '../src/channels/shared/i18n.mjs';
+import { createNotificationActionProviders } from '../plugin-src/host/notification-action-providers.mjs';
 import { createDeliveryService } from '../plugin-src/host/delivery-service.mjs';
 
 function memoryAdapter({ channel = 'telegram', botId = 'bot_one' } = {}) {
@@ -556,4 +558,185 @@ test('an unresolved second binding cannot make the first chat look unique', asyn
     completion: new Promise(() => {}),
   }), false);
   assert.equal(first.offers.length + second.offers.length, 0);
+});
+
+// ── 无按钮渠道的文字降级（方案 §4.7 / 附录 C-2） ──────────────────────────
+
+const NOTICE_TEXT = '✅[完成] 任务完成\n工作区：dsh-im\nSession ID：session-1';
+
+/** A normalized action bag with the three built-in style command buttons. */
+function noticeActions(overrides = {}) {
+  return {
+    notificationId: 'notice-1',
+    sessionId: 'session-1',
+    buttons: [
+      { id: 'continue', label: '继续', kind: 'command', command: 'continue' },
+      { id: 'open-session', label: '打开会话', kind: 'command', command: 'open-session' },
+      { id: 'status', label: '状态', kind: 'command', command: 'status' },
+    ],
+    ...overrides,
+  };
+}
+
+const TARGET = Object.freeze({ targetId: 'daily-report', kind: 'chat', route: { chatId: '123' } });
+
+function noticeFixture() {
+  const service = createDeliveryService({ actionProviders: createNotificationActionProviders() });
+  const adapter = memoryAdapter();
+  service.registerAdapter(adapter);
+  return { service, adapter };
+}
+
+test('a channel without cards receives the exact notice plus one shared action line', async () => {
+  const plain = noticeFixture();
+  await plain.service.createTarget('bot_one', TARGET);
+  await plain.service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, { format: 'markdown' });
+  assert.equal(plain.adapter.sends.length, 1);
+  const [plainBot, plainTarget, plainBody, plainOptions] = plain.adapter.sends[0];
+  assert.equal(plainBody, NOTICE_TEXT, 'without actions the body is byte-identical');
+
+  const degraded = noticeFixture();
+  await degraded.service.createTarget('bot_one', TARGET);
+  await degraded.service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    format: 'markdown', actions: noticeActions(),
+  });
+  assert.equal(degraded.adapter.sends.length, 1);
+  const [bot, target, body, options] = degraded.adapter.sends[0];
+
+  assert.equal(bot, plainBot);
+  assert.deepEqual(target, plainTarget);
+  assert.deepEqual(options, plainOptions, 'the adapter call shape is unchanged');
+  assert.deepEqual(
+    body,
+    `${NOTICE_TEXT}\n\n${t('操作：{actions}', {
+      actions: '/steer 继续 ｜ /session session-1 ｜ /status',
+    })}\n${t('也可以直接回复「继续」或「重试」。')}`,
+    'the notice keeps its bytes and only gains the appended action line',
+  );
+  assert.ok(body.startsWith(`${NOTICE_TEXT}\n\n`));
+});
+
+test('a callback-only keyboard degrades to nothing, so the body stays byte-identical', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  service.actionProviders.register({
+    id: 'ci-pipeline',
+    handle: async () => ({ ok: true }),
+  });
+  await service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    actions: {
+      notificationId: 'notice-2',
+      buttons: [{ id: 'rerun', label: '重跑构建', kind: 'callback', owner: 'ci-pipeline' }],
+    },
+  });
+  assert.equal(adapter.sends[0][2], NOTICE_TEXT);
+});
+
+test('url buttons degrade to a bare link line', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  await service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    actions: {
+      notificationId: 'notice-3',
+      buttons: [{ id: 'log', label: '查看日志', kind: 'url', url: 'https://ci.example.com/j/42' }],
+    },
+  });
+  assert.equal(adapter.sends[0][2], `${NOTICE_TEXT}\n\nhttps://ci.example.com/j/42`);
+});
+
+test('actions are validated before anything is sent', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  await assert.rejects(service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    actions: noticeActions({
+      buttons: [{ id: 'Bad Id', label: '坏的', kind: 'command', command: 'status' }],
+    }),
+  }), { code: 'action-invalid' });
+  assert.equal(adapter.sends.length, 0, 'a rejected button never reaches the channel as plain text');
+});
+
+test('a card-capable channel keeps the body on the card and skips the text path', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  const cards = [];
+  adapter.sendProactiveCard = async (botId, target, payload, options) => {
+    cards.push({ botId, target, payload, options });
+    return { sent: true, messageId: '77' };
+  };
+  const actions = noticeActions();
+  await service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, { format: 'markdown', actions });
+
+  assert.equal(adapter.sends.length, 0, 'the plain-text fallback is not used');
+  assert.equal(adapter.sends.length + cards.length, 1);
+  assert.equal(cards[0].payload.text, NOTICE_TEXT, 'the card body never carries the degraded line');
+  assert.equal(cards[0].payload.notificationId, 'notice-1');
+  assert.equal(cards[0].payload.sessionId, 'session-1');
+  assert.deepEqual(cards[0].payload.actions.buttons.map((entry) => entry.id), [
+    'continue', 'open-session', 'status',
+  ]);
+  assert.equal(cards[0].payload.actions.buttons[0].once, false);
+  assert.deepEqual(cards[0].options, { signal: undefined, format: 'markdown' });
+});
+
+test('a card-capable channel that declines the card still degrades to the text line', async () => {
+  const { service, adapter } = noticeFixture();
+  await service.createTarget('bot_one', TARGET);
+  adapter.sendProactiveCard = async () => null;
+  await service.sendWorkspaceNotice('bot_one', TARGET, NOTICE_TEXT, {
+    format: 'markdown', actions: noticeActions({ buttons: [
+      { id: 'status', label: '状态', kind: 'command', command: 'status' },
+    ] }),
+  });
+  assert.equal(adapter.sends.length, 1);
+  assert.equal(
+    adapter.sends[0][2],
+    `${NOTICE_TEXT}\n\n${t('操作：{actions}', { actions: '/status' })}\n${t('也可以直接回复「继续」或「重试」。')}`,
+  );
+});
+
+test('ctx.dshIm.send and sendChecked inherit the same degraded action line', async () => {
+  const fx = noticeFixture();
+  await fx.service.createTarget('bot_one', TARGET);
+  await fx.service.send('bot_one', 'daily-report', NOTICE_TEXT, {
+    format: 'markdown', actions: noticeActions(),
+  });
+  assert.equal(fx.adapter.sends.length, 1);
+  assert.equal(
+    fx.adapter.sends[0][2],
+    `${NOTICE_TEXT}\n\n${t('操作：{actions}', {
+      actions: '/steer 继续 ｜ /session session-1 ｜ /status',
+    })}\n${t('也可以直接回复「继续」或「重试」。')}`,
+  );
+
+  const checked = checkedFixture();
+  checked.service.registerAdapter(checked.adapter);
+  const digest = await checkedTarget(checked);
+  await checked.service.sendChecked('bot_one', 'self', NOTICE_TEXT, {
+    expectedFingerprint: checked.fingerprint,
+    expectedTargetDigest: digest,
+    actions: noticeActions(),
+  });
+  assert.equal(checked.adapter.sends.length, 1);
+  assert.equal(
+    checked.adapter.sends[0][2],
+    `${NOTICE_TEXT}\n\n${t('操作：{actions}', {
+      actions: '/steer 继续 ｜ /session session-1 ｜ /status',
+    })}\n${t('也可以直接回复「继续」或「重试」。')}`,
+  );
+});
+
+test('without actions the plain-text path is unchanged for send() and sendChecked()', async () => {
+  const fx = noticeFixture();
+  await fx.service.createTarget('bot_one', TARGET);
+  await fx.service.send('bot_one', 'daily-report', NOTICE_TEXT, { format: 'markdown' });
+  assert.equal(fx.adapter.sends[0][2], NOTICE_TEXT);
+
+  const checked = checkedFixture();
+  checked.service.registerAdapter(checked.adapter);
+  const digest = await checkedTarget(checked);
+  await checked.service.sendChecked('bot_one', 'self', NOTICE_TEXT, {
+    expectedFingerprint: checked.fingerprint,
+    expectedTargetDigest: digest,
+  });
+  assert.equal(checked.adapter.sends[0][2], NOTICE_TEXT);
 });
