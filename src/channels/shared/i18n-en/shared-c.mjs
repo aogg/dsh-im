@@ -160,6 +160,12 @@ export default {
 
   // agent-preset.mjs
   'Agent Preset 无效。': 'Invalid Agent Preset.',
+  // Built-in preset display names mirrored from the dsh web UI locale table
+  // (dsh-client-ui-agent-preset, byte-identical copy).
+  '标准模式': 'Standard mode',
+  'PTC 模式': 'PTC mode',
+  '极简模式': 'Minimal mode',
+  '创造模式': 'Creator mode',
 
   // batch-input.mjs
   '/batch  开始批量输入（仅私聊，最多 10 条文字）':

@@ -3,6 +3,25 @@ import { t } from './i18n.mjs';
 /** Matches DeepSeek Harness agent-preset directory ids. */
 export const AGENT_PRESET_ID = /^[a-z0-9][a-z0-9-]*$/;
 
+/**
+ * 内置预设（dsh 出厂四件套）的显示名不在宿主名录里：registry 的 list() 对这
+ * 四行只发布 id（无 name 字段），dsh 网页端的名字来自客户端本地化表
+ * （dsh-client-ui-agent-preset 的 presetDisplayText/BUILT_IN_PRESET_KEYS，
+ * 中文文案为「标准模式 / PTC 模式 / 极简模式 / 创造模式」，与该表逐字节
+ * 一致）。这里经 t() 镜像同一解析：各语言显示 dsh 界面同款名字，而不是把
+ * 英文 id 当标签漏进 IM 菜单。声明了 name 的条目不经过此表（与 dsh 的
+ * 「声明自带名字时归声明所有」一致）；name/label 都缺失时才回退到这里。
+ */
+function builtInPresetLabel(id) {
+  switch (id) {
+    case 'standard': return t('标准模式');
+    case 'ptc': return t('PTC 模式');
+    case 'minimal': return t('极简模式');
+    case 'cordis': return t('创造模式');
+    default: return null;
+  }
+}
+
 export const EMPTY_AGENT_PRESET_CATALOG = Object.freeze({
   defaultId: '',
   items: Object.freeze([]),
@@ -29,7 +48,7 @@ export function validateAgentPresetId(value) {
 function catalogItem(value) {
   if (typeof value === 'string') {
     const id = normalizeAgentPresetId(value);
-    return id ? { id, label: id } : null;
+    return id ? { id, label: builtInPresetLabel(id) ?? id } : null;
   }
   if (!value || typeof value !== 'object') return null;
   if (value.broken !== undefined) return null;
@@ -39,7 +58,7 @@ function catalogItem(value) {
     ? value.name.trim().slice(0, 128)
     : typeof value.label === 'string' && value.label.trim()
       ? value.label.trim().slice(0, 128)
-      : id;
+      : builtInPresetLabel(id) ?? id;
   return { id, label };
 }
 
