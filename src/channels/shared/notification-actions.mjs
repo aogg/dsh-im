@@ -107,6 +107,30 @@ function delay(ms, value) {
   });
 }
 
+/**
+ * The raw `nx1|<nonce>|<actionId>` payload carried by a platform button value.
+ * Channels store it either as the value itself (Feishu `value.action`) or as
+ * a nested field, so both shapes resolve to the same string.
+ */
+export function notificationActionPayload(value) {
+  if (typeof value === 'string') return value;
+  if (isRecord(value) && typeof value.action === 'string') return value.action;
+  return null;
+}
+
+/**
+ * Parse one platform button value into `{ nonce, action, data }`; null means
+ * "not a notification press" and lets the channel fall back to its own card
+ * branches unchanged. `data` is the raw encoded string the shared press
+ * pipeline re-parses, so a caller never has to reconstruct it.
+ */
+export function parseNotificationActionPress(value) {
+  const data = notificationActionPayload(value);
+  if (data === null) return null;
+  const parsed = NOTIFICATION_ACTION_CALLBACK_NAMESPACE.parse(data);
+  return parsed ? { ...parsed, data } : null;
+}
+
 /** The command text one button executes, or null when it cannot be resolved. */
 export function notificationCommandText(button, { sessionId = null } = {}) {
   const definition = NOTIFICATION_ACTION_COMMANDS[button?.command];

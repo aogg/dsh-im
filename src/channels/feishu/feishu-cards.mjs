@@ -1752,3 +1752,74 @@ export function answeredQuestionCard({ interactionId, header, question, detail, 
   elements.push({ tag: 'div', text: markdown(t('回答已提交，对话将继续。')) });
   return cardWith(t('✅ 已回答{progress}', { progress }), elements);
 }
+
+// ── Notification action cards ─────────────────────────────────────────────
+
+/**
+ * 主动通知卡的最大正文字符数。超过它就不发带按钮的卡，交回既有 markdown
+ * 主动投递路径（按钮丢失、正文照发），与本仓库流式卡 28 000 字符的上限
+ * 保持同一量级并留出余量。飞书对卡片 JSON 的体积上限属平台侧参数〔待确认〕，
+ * 这里取的是保守值：短通知不受影响，超长正文宁可丢掉按钮也不能抛错。
+ */
+export const FEISHU_NOTIFICATION_CARD_MAX_CHARS = 20_000;
+
+/**
+ * 通知卡按钮的样式映射：通知动作描述符只表达语义
+ * （primary / secondary / danger），飞书按钮类型在这里翻译。
+ */
+const NOTIFICATION_BUTTON_TYPES = Object.freeze({
+  primary: 'primary',
+  secondary: 'default',
+  danger: 'danger',
+});
+
+/**
+ * 一个通知动作按钮。`data` 是已经编码好的 `nx1|<nonce>|<actionId>`
+ * 回调值（编码与校验在渠道层完成，本构件不接触 nonce）；`kind: 'url'`
+ * 的按钮用 open_url 行为直接打开外部链接。
+ */
+function notificationButton(button) {
+  const behavior = button.kind === 'url'
+    ? { type: 'open_url', default_url: String(button.url) }
+    : { type: 'callback', value: { action: String(button.data) } };
+  return {
+    tag: 'button',
+    text: plainText(String(button.label)),
+    type: NOTIFICATION_BUTTON_TYPES[button.style] ?? 'default',
+    width: 'fill',
+    behaviors: [behavior],
+  };
+}
+
+/**
+ * One row of notification buttons inside a `column_set`. Two per row keeps the
+ * labels readable on a phone while the shared budget still allows four.
+ */
+function notificationButtonRow(buttons) {
+  return {
+    tag: 'column_set',
+    flex_mode: 'none',
+    columns: buttons.map((button) => ({
+      tag: 'column',
+      width: 'weighted',
+      weight: 1,
+      elements: [notificationButton(button)],
+    })),
+  };
+}
+
+/**
+ * 通知动作卡：正文 markdown 元素 + 按钮区（column_set 包 button）。返回
+ * `im.message.create` 在 `msg_type: 'interactive'` 下需要的 JSON 字符串，
+ * 与既有主动 markdown 卡同一 schema 2.0 / 无 header 形态，只多了按钮区。
+ * `buttons` 为空时就是一张纯正文卡——通知卡退役键盘时复用它。
+ */
+export function notificationCard({ text, buttons = [] } = {}) {
+  const elements = [{ tag: 'markdown', content: String(text ?? '') }];
+  const actionable = (Array.isArray(buttons) ? buttons : [])
+    .filter((button) => button && typeof button.label === 'string' && button.label);
+  for (let index = 0; index < actionable.length; index += 2) {
+    elements.push(notificationButtonRow(actionable.slice(index, index + 2)));
+  }
+  return JSON.stringify({ schema: '2.0', body: { elements } });
+}

@@ -95,6 +95,16 @@ import {
   COMMAND_PERMISSION_DENIED_MESSAGE,
   evaluateInboundAccess,
 } from '../shared/inbound-access.mjs';
+import {
+  ACTION_CARD_STATUS,
+  ActionCardRegistry,
+} from '../shared/action-card.mjs';
+import {
+  NOTIFICATION_ACTION_CALLBACK_NAMESPACE,
+  evaluateNotificationPressAccess,
+  handleNotificationPress,
+  parseNotificationActionPress,
+} from '../shared/notification-actions.mjs';
 import { isSharedLocalCommand } from '../shared/command-permission.mjs';
 import {
   MENU_MORE_SENTINELS,
@@ -106,10 +116,12 @@ import {
   approvalCard,
   completionCard,
   customSteerCard,
+  FEISHU_NOTIFICATION_CARD_MAX_CHARS,
   helpCard,
   menuCard,
   menuHelpText,
   modelCard,
+  notificationCard,
   presetCard,
   resolveModelWindowOffset,
   answeredQuestionCard,
@@ -456,6 +468,23 @@ function nonEmptyString(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
+/**
+ * The receive-id pair one proactive notification target resolves to, or null
+ * when the target shape is not deliverable. Notifications only ever address a
+ * user (open_id) or a group (chat_id), exactly like `sendProactiveText`.
+ */
+function notificationTargetOf(target) {
+  if (target?.kind === 'user') {
+    const openId = nonEmptyString(target?.route?.openId);
+    return openId ? { receiveIdType: 'open_id', receiveId: openId } : null;
+  }
+  if (target?.kind === 'group') {
+    const chatId = nonEmptyString(target?.route?.chatId);
+    return chatId ? { receiveIdType: 'chat_id', receiveId: chatId } : null;
+  }
+  return null;
+}
+
 /** Accept SDK payload fields that may already be objects or JSON strings. */
 function callbackObject(value) {
   if (value && typeof value === 'object' && !Array.isArray(value)) return value;
@@ -743,6 +772,22 @@ export class FeishuHarnessBridge {
   #menus = new Map();
   /** Interactive-card message id → route context for button callbacks. */
   #cardKeys = new Map();
+  /**
+   * Notification action cards keep their own nonce registry: a notification
+   * card must never supersede a pending approval/question card or vice versa.
+   * The shared press pipeline owns claim/settle; this map only remembers the
+   * delivery route a nonce was rendered for.
+   */
+  #notificationCards = new ActionCardRegistry();
+  /** nonce → { nonce, notificationId, key, chatId, targetKind, messageId, … } */
+  #notificationCardRoutes = new Map();
+  /** notificationId → Set<nonce>, for the sibling-keyboard retirement (§4.6). */
+  #notificationCardsByNotice = new Map();
+  /**
+   * In-process notification action provider lookup, injected by the Host
+   * plugin. A press without it answers "unknown provider" instead of guessing.
+   */
+  #resolveNotificationProvider = null;
   /** The global event-mux watcher (one per bridge). */
   #eventWatcher = null;
   #deferred;
@@ -806,6 +851,7 @@ export class FeishuHarnessBridge {
     interactionCards = true,
     sessionSyncTargetsFor = null,
     runningSessionsFor = null,
+    resolveNotificationProvider = null,
     logger = console,
     voice = null,
     signal,
@@ -874,6 +920,9 @@ export class FeishuHarnessBridge {
       : null;
     this.#runningSessionsFor = typeof runningSessionsFor === 'function'
       ? runningSessionsFor
+      : null;
+    this.#resolveNotificationProvider = typeof resolveNotificationProvider === 'function'
+      ? resolveNotificationProvider
       : null;
     this.#logger = logger;
     this.#approvals = new HarnessApprovalQueue({ label: 'Feishu', logger });
@@ -1747,6 +1796,305 @@ export class FeishuHarnessBridge {
         && this.#pendingCompensations.size === 0
         && ![...this.#pendingInteractions.values()].some((pending) => pending.queue)) return;
     }
+  }
+
+
+  // ── Notification action cards (phase 2) ──────────────────────────────────
+
+  /**
+   * Render and send one notification as a Feishu interactive card carrying the
+   * notification's action buttons. `payload.actions` arrives already normalized
+   * by the Host delivery service; this method only handles presentation,
+   * nonce registration and the messageId → route bookkeeping.
+   *
+   * Returns null — never throws — when the card cannot be presented (no
+   * buttons, no target, oversized body, no message id): the delivery layer then
+   * falls back to the existing markdown send, buttons dropped, body unchanged.
+   * Only an actual send failure throws, after retiring the nonce, so the
+   * caller's fallback can never leave a pressable keyboard behind.
+   */
+  async sendProactiveCard(target, payload = {}, options = {}) {
+    options.signal?.throwIfAborted();
+    const actions = payload?.actions;
+    const buttons = Array.isArray(actions?.buttons) ? actions.buttons : [];
+    const text = typeof payload?.text === 'string' ? payload.text : '';
+    const notificationId = typeof actions?.notificationId === 'string' && actions.notificationId
+      ? actions.notificationId
+      : (typeof payload?.notificationId === 'string' && payload.notificationId
+        ? payload.notificationId : null);
+    const route = notificationTargetOf(target);
+    if (!notificationId || !route || !text || buttons.length === 0) return null;
+    // A body this large keeps the existing markdown path: the buttons are lost,
+    // but a card that might exceed Feishu's payload budget never throws.
+    if (text.length > FEISHU_NOTIFICATION_CARD_MAX_CHARS) return null;
+    const ttlMs = Number.isFinite(actions?.ttlMs) && actions.ttlMs > 0 ? actions.ttlMs : undefined;
+    const sessionId = typeof actions?.sessionId === 'string' ? actions.sessionId : null;
+    // Stable per target: a repeated notification never shares a nonce, while the
+    // route key stays greppable as `notif:<notificationId>:<botId>:<targetId>`.
+    const key = nonEmptyString(options.key)
+      ?? `notif:${notificationId}:${this.#botId ?? 'bot'}:${nonEmptyString(target?.targetId) ?? route.receiveId}`;
+    const entry = this.#notificationCards.issue({
+      conversationKey: key,
+      kind: 'notification',
+      // Notifications stack: two finished turns must both stay pressable.
+      supersede: false,
+      ...(ttlMs !== undefined ? { ttlMs } : {}),
+      payload: { notificationId, buttons, sessionId, text, messageId: null },
+    });
+    let messageId;
+    try {
+      messageId = await this.#sendCard(route.receiveId, notificationCard({
+        text,
+        buttons: this.#notificationCardButtons({ nonce: entry.nonce, buttons }),
+      }), { key, receiveIdType: route.receiveIdType });
+    } catch (error) {
+      // The keyboard never became visible: retire the nonce so a replayed press
+      // gets the shared "unknown" notice instead of a ghost dispatch.
+      this.#notificationCards.settle(entry.nonce, ACTION_CARD_STATUS.REVOKED);
+      throw error;
+    }
+    const cardMessageId = nonEmptyString(messageId);
+    if (!cardMessageId) {
+      // Without a message id the card can never be edited or retired later.
+      this.#notificationCards.settle(entry.nonce, ACTION_CARD_STATUS.REVOKED);
+      return null;
+    }
+    entry.payload.messageId = cardMessageId;
+    this.#rememberNotificationCard(entry.nonce, {
+      nonce: entry.nonce,
+      notificationId,
+      key,
+      chatId: route.receiveId,
+      targetKind: target?.kind ?? null,
+      messageId: cardMessageId,
+      buttons,
+      text,
+      retired: false,
+    });
+    return {
+      sent: true,
+      messageId: cardMessageId,
+      cardRef: { nonce: entry.nonce, notificationId, messageId: cardMessageId },
+    };
+  }
+
+  /**
+   * Rewrite or retire one previously delivered notification card. `text`
+   * replaces the body (receipt append), `retireKeyboard: true` drops the
+   * button area without touching the body — the sibling retirement of a
+   * multi-target fan-out uses exactly that. An unknown card answers
+   * `updated: false` instead of guessing a target.
+   */
+  async editProactiveCard(cardRef, payload = {}, options = {}) {
+    options.signal?.throwIfAborted();
+    const nonce = nonEmptyString(cardRef?.nonce);
+    const record = nonce ? this.#notificationCardRoutes.get(nonce) : null;
+    if (!record) return { updated: false };
+    const messageId = nonEmptyString(cardRef?.messageId) ?? record.messageId;
+    return {
+      updated: await this.#editNotificationCard(record, messageId, {
+        text: typeof payload?.text === 'string' ? payload.text : undefined,
+        retireKeyboard: payload?.retireKeyboard === true,
+      }),
+    };
+  }
+
+  /** Encode one record's buttons into `nx1|<nonce>|<actionId>` callback values. */
+  #notificationCardButtons(record) {
+    return (Array.isArray(record?.buttons) ? record.buttons : []).map((button) => ({
+      label: button.label,
+      style: button.style,
+      kind: button.kind,
+      ...(typeof button.url === 'string' ? { url: button.url } : {}),
+      data: NOTIFICATION_ACTION_CALLBACK_NAMESPACE.encode({
+        nonce: record.nonce,
+        action: button.id,
+      }),
+    }));
+  }
+
+  /**
+   * Rebuild one notification card and patch it in place. `text` empty keeps the
+   * stored body; `retireKeyboard` renders the card without any button row.
+   */
+  async #editNotificationCard(record, messageId, { text, retireKeyboard = false } = {}) {
+    const targetMessageId = nonEmptyString(messageId) ?? record?.messageId;
+    if (!record || !targetMessageId) return false;
+    const nextText = typeof text === 'string' && text ? text : record.text;
+    let cardJson;
+    try {
+      cardJson = notificationCard({
+        text: nextText,
+        buttons: retireKeyboard ? [] : this.#notificationCardButtons(record),
+      });
+    } catch (error) {
+      this.#logger.warn?.('[dsh-feishu] could not rebuild a notification card:', error?.message ?? error);
+      return false;
+    }
+    const patched = await this.#patchCardMessage(record.chatId, targetMessageId, cardJson);
+    if (!patched) return false;
+    if (typeof text === 'string' && text) record.text = text;
+    if (retireKeyboard) record.retired = true;
+    return true;
+  }
+
+  async #editNotificationCardByNonce(nonce, messageId, { text, retireKeyboard } = {}) {
+    const record = this.#notificationCardRoutes.get(nonce);
+    if (!record) return false;
+    return this.#editNotificationCard(record, messageId, { text, retireKeyboard });
+  }
+
+  /** Retire the keyboards of the sibling cards fanned out for one notification. */
+  async #retireNotificationCards(notificationId, exceptNonce = null) {
+    if (typeof notificationId !== 'string' || !notificationId) return;
+    for (const nonce of this.#notificationCardsByNotice.get(notificationId) ?? []) {
+      if (nonce === exceptNonce) continue;
+      const record = this.#notificationCardRoutes.get(nonce);
+      if (!record || record.retired) continue;
+      try {
+        await this.#editNotificationCard(record, record.messageId, { retireKeyboard: true });
+      } catch (error) {
+        // One failed sibling must not break the pressed card's receipt.
+        this.#logger.warn?.(
+          '[dsh-feishu] could not retire a sibling notification card:',
+          error?.message ?? error,
+        );
+      }
+    }
+  }
+
+  #rememberNotificationCard(nonce, record) {
+    this.#notificationCardRoutes.set(nonce, record);
+    const siblings = this.#notificationCardsByNotice.get(record.notificationId) ?? new Set();
+    siblings.add(nonce);
+    this.#notificationCardsByNotice.set(record.notificationId, siblings);
+    // Drop bookkeeping whose registry entry is already gone (TTL/capacity).
+    for (const [key, value] of this.#notificationCardRoutes) {
+      if (this.#notificationCards.get(key)) continue;
+      this.#notificationCardRoutes.delete(key);
+      this.#notificationCardsByNotice.get(value.notificationId)?.delete(key);
+    }
+    for (const [id, nonces] of this.#notificationCardsByNotice) {
+      if (nonces.size === 0) this.#notificationCardsByNotice.delete(id);
+    }
+  }
+
+  /** The live provider for one press, if the Host registry is wired. */
+  #notificationProviderFor(owner) {
+    const lookup = this.#resolveNotificationProvider;
+    if (typeof lookup !== 'function') return null;
+    try {
+      return lookup(owner) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Replay one whitelisted notification command exactly like the typed
+   * command: the shared command table is the only source of texts, so a button
+   * can never express anything a user could not type. Unknown texts are
+   * ignored (the pipeline already proved they came from our table).
+   */
+  async #replayNotificationCommand(commandText, { chatId, key, messageId, actor = null } = {}) {
+    if (typeof commandText !== 'string' || !commandText) return;
+    if (!chatId || !key) return;
+    if (commandText === '/status') {
+      await this.#showStatusText(key, chatId, messageId);
+      return;
+    }
+    if (commandText === '/menu') {
+      await this.#sendMenuCard(key, chatId, { replyTo: messageId });
+      return;
+    }
+    if (commandText === '/help') {
+      await this.#send(chatId, menuHelpText(), { replyTo: messageId });
+      return;
+    }
+    if (/^\/session(?:\s|$)/iu.test(commandText)) {
+      const result = await runWorkspaceCommand(commandText, this.#harness, key);
+      for (const reply of result?.messages ?? [result?.message]) {
+        if (reply) await this.#send(chatId, reply, { replyTo: messageId });
+      }
+      return;
+    }
+    if (/^\/steer(?:\s|$)/iu.test(commandText)) {
+      await this.#sendSteer({ key, chatId, messageId, actor }, commandText.replace(/^\/steer\s*/iu, ''));
+      return;
+    }
+    this.#logger.warn?.('[dsh-feishu] ignored a notification command outside the whitelist');
+  }
+
+  /**
+   * Handle one notification-card press (the `nx1|<nonce>|<actionId>` button
+   * value). The shared pipeline owns ack → access check → synchronous claim →
+   * dispatch; this method supplies the Feishu primitives and returns the
+   * callback response (`{ toast }`) the long-connection dispatcher sends back.
+   */
+  async #handleNotificationCardPress(event, { parsed, messageId, operatorOpenId }) {
+    const record = this.#notificationCardRoutes.get(parsed.nonce) ?? null;
+    const chatId = record?.chatId
+      ?? nonEmptyString(event?.context?.open_chat_id)
+      ?? nonEmptyString(event?.open_chat_id)
+      ?? nonEmptyString(event?.chat_id);
+    const conversationType = record?.targetKind === 'user' ? 'direct'
+      : record?.targetKind === 'group' ? 'group'
+        : record?.key?.startsWith('p2p:') ? 'direct'
+          : record?.key?.startsWith('group:') ? 'group' : null;
+    const access = evaluateNotificationPressAccess(this.#accessPolicy, {
+      conversationType,
+      senderIds: [operatorOpenId],
+    });
+    // Without a unified policy this bridge still has its legacy allowlist: it
+    // is the same "recognized owner" set, so callback buttons keep working on
+    // a fixture bridge while a stranger still gets the owner-only notice.
+    if (!this.#accessPolicy) {
+      access.callbackAllowed = this.#allowedSenderOpenIds?.has('*') === true
+        || this.#allowedSenderOpenIds?.has(operatorOpenId) === true;
+    }
+    let toastText = null;
+    let result;
+    try {
+      result = await handleNotificationPress({
+        press: {
+          data: parsed.data,
+          nonce: parsed.nonce,
+          actionId: parsed.action,
+          senderId: operatorOpenId,
+          providerMessageId: messageId,
+        },
+        registry: this.#notificationCards,
+        access,
+        // Feishu acknowledges a press with the callback response's toast; a
+        // toast outside the shared 800ms window is simply omitted and the
+        // outcome travels through the card edit instead.
+        answer: (text) => {
+          if (typeof text === 'string' && text.trim()) toastText = text;
+        },
+        runCommand: (commandText) => this.#replayNotificationCommand(commandText, {
+          chatId,
+          key: record?.key ?? null,
+          messageId,
+          actor: operatorOpenId,
+        }),
+        editCard: ({ nonce, messageId: cardMessageId, text, retireKeyboard }) => (
+          this.#editNotificationCardByNonce(nonce, cardMessageId, { text, retireKeyboard })
+        ),
+        retireRelatedCards: ({ notificationId, exceptNonce }) => (
+          this.#retireNotificationCards(notificationId, exceptNonce)
+        ),
+        resolveProvider: (owner) => this.#notificationProviderFor(owner),
+        logger: this.#logger,
+      });
+    } catch (error) {
+      this.#logger.error?.(
+        '[dsh-feishu] failed to handle a notification action press:',
+        error?.message ?? error,
+      );
+      return {};
+    }
+    if (!result?.handled) return undefined;
+    return toastText ? { toast: { type: 'info', content: toastText } } : {};
   }
 
   #cardDataSignal() {
@@ -2683,6 +3031,17 @@ export class FeishuHarnessBridge {
     const messageId = nonEmptyString(event?.context?.open_message_id)
       ?? nonEmptyString(event?.open_message_id)
       ?? nonEmptyString(event?.message_id);
+    // 通知动作卡把按下编码成 `nx1|<nonce>|<actionId>`：它自带 nonce 注册表，
+    // 访问校验/首按领取/分派都在共享按压管线里完成，这里先认领再落到既有分支。
+    // 认领在查 #cardKeys 之前，通知卡因此不依赖菜单卡路由容量（>200 淘汰）。
+    const notificationPress = parseNotificationActionPress(event?.action?.value);
+    if (notificationPress) {
+      return this.#handleNotificationCardPress(event, {
+        parsed: notificationPress,
+        messageId,
+        operatorOpenId,
+      });
+    }
     const route = messageId ? this.#cardKeys.get(messageId) : null;
     // 卡片交互算一次活动：运行中区块的静默刷新按「10 分钟无刷新/交互」停止。
     if (route?.chatId) this.#touchRunningRefresh(route.chatId);

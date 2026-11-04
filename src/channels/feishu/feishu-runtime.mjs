@@ -17,6 +17,7 @@ import {
   sendRememberedConnectionTest,
 } from '../shared/connection-test.mjs';
 import { t } from '../shared/i18n.mjs';
+import { parseNotificationActionPress } from '../shared/notification-actions.mjs';
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
 const CALLBACK_PROBE_SUCCESS_NOTICE = '✅ 修复完成：已实测收到 card.action.trigger，菜单按钮现在可用。';
@@ -123,6 +124,8 @@ export class FeishuRuntime {
   #voice = null;
   #sessionSyncTargetsFor;
   #runningSessionsFor = null;
+  /** In-process notification action provider lookup (host plugin registry). */
+  #resolveNotificationProvider = null;
   #ownerOpenIds;
   #harness;
   #state;
@@ -178,6 +181,7 @@ export class FeishuRuntime {
     voice = null,
     sessionSyncTargetsFor = null,
     runningSessionsFor = null,
+    resolveNotificationProvider = null,
     ownerOpenId,
     ownerOpenIds,
     harness,
@@ -231,6 +235,9 @@ export class FeishuRuntime {
       : null;
     this.#runningSessionsFor = typeof runningSessionsFor === 'function'
       ? runningSessionsFor
+      : null;
+    this.#resolveNotificationProvider = typeof resolveNotificationProvider === 'function'
+      ? resolveNotificationProvider
       : null;
     this.#ownerOpenIds = normalizedOwners;
     this.#harness = harness;
@@ -393,6 +400,7 @@ export class FeishuRuntime {
         voice: this.#voice,
         sessionSyncTargetsFor: this.#sessionSyncTargetsFor,
         runningSessionsFor: this.#runningSessionsFor,
+        resolveNotificationProvider: this.#resolveNotificationProvider,
         repair: this.#repair,
         requestTimeoutMs: this.#requestTimeoutMs,
         replyTimeoutMs: this.#replyTimeoutMs,
@@ -425,7 +433,15 @@ export class FeishuRuntime {
           if (!isCurrentStart() || this.#consumerMode === 'external-consumer') return;
           this.#status.cardActionsReceived += 1;
           this.#status.lastCardActionAt = new Date().toISOString();
-          if (!this.#consumeCardActionProbe(event)) void bridge.onCardAction(event);
+          if (this.#consumeCardActionProbe(event)) return;
+          const handled = bridge.onCardAction(event);
+          // Notification presses answer with a toast, and the dispatcher's
+          // return value is that callback response: awaiting them keeps the
+          // client spinner honest. Every other card action stays
+          // fire-and-forget, because an approval flow can take far longer than
+          // Feishu's callback response window.
+          if (parseNotificationActionPress(event?.action?.value)) return handled;
+          void handled;
         },
       });
 
@@ -786,6 +802,43 @@ export class FeishuRuntime {
     if (typeof messageId !== 'string' || !messageId || messageId.length > 512 || conversationId !== receiveId)
       throw Object.assign(new Error('send-result-unknown'), { code: 'send-result-unknown' });
     return { sent: true, receipt: { version: 1, messageId, conversationId } };
+  }
+
+
+  /**
+   * Deliver one notification as an interactive card carrying its action
+   * buttons. `payload.actions` is already normalized by the Host delivery
+   * service; presentation and the messageId → nonce route live in the bridge.
+   *
+   * Returns null when this runtime cannot present a card (not connected, no
+   * bridge, no buttons, oversized body): the delivery layer then falls back to
+   * the existing markdown send, buttons dropped. A send failure is logged and
+   * also answered with null, because the bridge has already retired the nonce
+   * — the fallback must never leave a pressable keyboard behind.
+   */
+  async sendProactiveCard(target, payload = {}, options = {}) {
+    options.signal?.throwIfAborted();
+    const bridge = this.#bridge;
+    if (!this.#status.ready || !bridge || typeof bridge.sendProactiveCard !== 'function') return null;
+    try {
+      return await bridge.sendProactiveCard(target, payload, options);
+    } catch (error) {
+      if (options.signal?.aborted) throw options.signal.reason ?? error;
+      this.#logger.warn?.(
+        '[dsh-feishu] unable to send a notification card; the notice continues as plain text:',
+        error?.message ?? error,
+      );
+      return null;
+    }
+  }
+
+  /** Rewrite or retire one previously delivered notification card. */
+  async editProactiveCard(target, cardRef, payload = {}, options = {}) {
+    void target;
+    options.signal?.throwIfAborted();
+    const bridge = this.#bridge;
+    if (!bridge || typeof bridge.editProactiveCard !== 'function') return { updated: false };
+    return bridge.editProactiveCard(cardRef, payload, options);
   }
 
   async historyChecked(identity, route, query, { signal } = {}) {
