@@ -270,6 +270,22 @@ function normalizeActionButton(raw, index, { hasProvider, sessionId }) {
   return Object.freeze(button);
 }
 
+/**
+ * Control characters are checked on the payload value itself, not on its JSON
+ * text: `JSON.stringify` escapes U+0000-U+001F into `\u00XX`, so a text-level
+ * regex can never see them. Object keys count as well — a key may carry them
+ * after an `\u` escape in the serialized form.
+ */
+function payloadCarriesControlCharacters(value) {
+  if (typeof value === 'string') return /[\u0000-\u001f]/u.test(value);
+  if (Array.isArray(value)) return value.some(payloadCarriesControlCharacters);
+  if (isRecord(value)) {
+    return Object.keys(value).some((key) => /[\u0000-\u001f]/u.test(key))
+      || Object.values(value).some(payloadCarriesControlCharacters);
+  }
+  return false;
+}
+
 /** Payloads are JSON values of at most 512 serialized bytes, control-char free. */
 function normalizeActionPayload(payload, index) {
   if (payload === undefined || payload === null) return Object.freeze({});
@@ -282,11 +298,15 @@ function normalizeActionPayload(payload, index) {
   if (serialized === undefined) {
     throw actionError('action-invalid', `buttons[${index}].payload must be JSON-serializable`);
   }
+  // Validate the JSON round-trip: this is the exact value the provider will
+  // receive, with `toJSON` applied and control characters restored to their
+  // real code points, so the check sees what the JSON text cannot show.
+  const value = JSON.parse(serialized);
   if (Buffer.byteLength(serialized, 'utf8') > NOTIFICATION_ACTION_PAYLOAD_MAX_BYTES
-    || /[\u0000-\u001f]/u.test(serialized)) {
+    || payloadCarriesControlCharacters(value)) {
     throw actionError('action-invalid', `buttons[${index}].payload is too large or contains control characters`);
   }
-  return Object.freeze(JSON.parse(serialized));
+  return Object.freeze(value);
 }
 
 /** Only https URLs without embedded credentials are accepted. */
@@ -457,7 +477,7 @@ export async function handleNotificationPress({
   if (button.kind === 'command') {
     return dispatchCommandPress({
       button, entry, nonce, press, ack, runCommand, editCard, retireRelatedCards, logger,
-      access,
+      registry, access,
     });
   }
   if (button.kind === 'url') {
@@ -473,13 +493,16 @@ export async function handleNotificationPress({
 /** Command presses replay the whitelisted text through the channel. */
 async function dispatchCommandPress({
   button, entry, nonce, press, ack, runCommand, editCard, retireRelatedCards, logger,
-  access,
+  registry, access,
 }) {
   const commandText = notificationCommandText(button, { sessionId: entry.payload?.sessionId });
   if (!commandText) {
-    // Unresolvable at press time (session id lost): retire instead of guessing.
+    // Unresolvable at press time (session id lost or malformed): the button can
+    // never run, so retire the card instead of guessing. This is a terminal
+    // stale outcome with the same "no longer exists" notice as every other
+    // unresolvable card, and it must not throw on the way.
     registry.settle(nonce, ACTION_CARD_STATUS.STALE);
-    await ack(actionCardStateText(ACTION_CARD_STATUS.STALE));
+    await ack(actionCardStateText(ACTION_CARD_STATUS.UNKNOWN));
     await editCard?.({ nonce, messageId: press?.providerMessageId, retireKeyboard: true }).catch(() => undefined);
     return { handled: true, status: ACTION_CARD_STATUS.STALE };
   }
