@@ -780,3 +780,245 @@ test('without actions the plain-text path is unchanged for send() and sendChecke
   });
   assert.equal(checked.adapter.sends[0][2], NOTICE_TEXT);
 });
+function originQuestionAdapter({
+  described = null,
+  describeThrows = false,
+  synced = [],
+  presentResult = true,
+  presentThrows = null,
+  withCapability = true,
+} = {}) {
+  const adapter = memoryAdapter({ channel: 'feishu' });
+  const calls = { described: 0, syncTargets: 0, presented: [] };
+  adapter.describeConversationBySession = async (sessionId) => {
+    calls.described += 1;
+    if (describeThrows) throw new Error('binding lookup failed');
+    return described;
+  };
+  adapter.setSessionSync = () => {};
+  adapter.listSessionSyncTargets = async (sessionId) => {
+    calls.syncTargets += 1;
+    assert.equal(typeof sessionId, 'string');
+    return synced;
+  };
+  adapter.sendSessionSyncText = async () => {};
+  if (withCapability) {
+    adapter.presentConversationQuestion = async (...args) => {
+      calls.presented.push(args);
+      if (presentThrows) throw presentThrows;
+      return presentResult;
+    };
+  }
+  return { adapter, calls };
+}
+
+const ORIGIN_DESCRIPTION = {
+  channel: 'feishu',
+  botId: 'bot_one',
+  botName: 'DSH Assistant',
+  conversationKey: 'group:oc_live',
+  chatType: 'group',
+  chatId: 'oc_live',
+  threadId: null,
+  senderId: null,
+};
+
+test('a live binding presents the conversation question through its adapter', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({ described: ORIGIN_DESCRIPTION });
+  service.registerAdapter(adapter);
+  const interaction = { kind: 'question', interactionId: 'i-live' };
+  const signal = new AbortController().signal;
+
+  assert.equal(await service.presentConversationQuestion('session-live', interaction, { signal }), true);
+  assert.equal(calls.described, 1);
+  assert.equal(calls.syncTargets, 1, 'the letting-go check still runs once per live binding');
+  assert.deepEqual(calls.presented, [[
+    'bot_one',
+    {
+      channel: 'feishu',
+      botId: 'bot_one',
+      conversationKey: 'group:oc_live',
+      chatType: 'group',
+      chatId: 'oc_live',
+      threadId: null,
+    },
+    interaction,
+    { signal },
+  ]]);
+});
+
+test('a live binding covered by a same-bot session sync target yields without presenting', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({
+    described: ORIGIN_DESCRIPTION,
+    synced: [{ botId: 'bot_one', targetId: 'direct' }],
+  });
+  service.registerAdapter(adapter);
+
+  assert.equal(await service.presentConversationQuestion('session-live', { kind: 'question' }), false);
+  assert.equal(calls.presented.length, 0, 'the same chat must not receive a second card');
+  assert.equal(calls.described, 1);
+});
+
+test('a session sync target of another bot does not make the origin chat yield', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({
+    described: ORIGIN_DESCRIPTION,
+    synced: [{ botId: 'bot_two', targetId: 'direct' }],
+  });
+  service.registerAdapter(adapter);
+
+  assert.equal(await service.presentConversationQuestion('session-live', { kind: 'question' }), true);
+  assert.equal(calls.presented.length, 1);
+});
+
+test('a missing live binding falls back to the archived conversation origin', async () => {
+  const service = createDeliveryService();
+  const archive = {
+    originOf: (sessionId) => (sessionId === 'session-archived'
+      ? { channel: 'feishu', botId: 'bot_one', conversationKey: 'p2p:ou_old' }
+      : null),
+  };
+  service.attachSessionOriginArchive(archive);
+  const { adapter, calls } = originQuestionAdapter({ described: null });
+  service.registerAdapter(adapter);
+  const interaction = { kind: 'question', interactionId: 'i-archived' };
+
+  assert.equal(await service.presentConversationQuestion('session-archived', interaction), true);
+  assert.deepEqual(calls.presented, [[
+    'bot_one',
+    {
+      channel: 'feishu',
+      botId: 'bot_one',
+      conversationKey: 'p2p:ou_old',
+    },
+    interaction,
+    {},
+  ]], 'an archived origin carries no live chatType/chatId/threadId dimensions');
+  // A failed binding lookup falls through to the archive as well.
+  const failing = createDeliveryService();
+  failing.attachSessionOriginArchive(archive);
+  const failingAdapter = originQuestionAdapter({ describeThrows: true });
+  failing.registerAdapter(failingAdapter.adapter);
+  assert.equal(await failing.presentConversationQuestion('session-archived', interaction), true);
+  assert.equal(failingAdapter.calls.presented.length, 1);
+});
+
+test('a failed same-bot sync lookup does not hide the archived origin fallback', async () => {
+  const service = createDeliveryService();
+  service.attachSessionOriginArchive({
+    originOf: () => ({ channel: 'feishu', botId: 'bot_one', conversationKey: 'p2p:ou_old' }),
+  });
+  const { adapter, calls } = originQuestionAdapter({ described: null });
+  adapter.listSessionSyncTargets = async () => { throw new Error('sync registry unavailable'); };
+  service.registerAdapter(adapter);
+
+  assert.equal(await service.presentConversationQuestion('session-archived', { kind: 'question' }), true);
+  assert.equal(calls.presented.length, 1);
+});
+
+test('no live binding and no archived origin answers false without presenting', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({ described: null });
+  service.registerAdapter(adapter);
+  service.attachSessionOriginArchive({ originOf: () => null });
+
+  assert.equal(await service.presentConversationQuestion('session-unknown', { kind: 'question' }), false);
+  assert.equal(calls.presented.length, 0);
+  // Without any attached archive the behavior is identical.
+  const bare = createDeliveryService();
+  const bareAdapter = originQuestionAdapter({ described: null });
+  bare.registerAdapter(bareAdapter.adapter);
+  assert.equal(await bare.presentConversationQuestion('session-unknown', { kind: 'question' }), false);
+  assert.equal(bareAdapter.calls.presented.length, 0);
+  assert.equal(bareAdapter.calls.described, 1);
+});
+
+test('an adapter without the conversation question capability answers false', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({ described: ORIGIN_DESCRIPTION, withCapability: false });
+  service.registerAdapter(adapter);
+
+  assert.equal(await service.presentConversationQuestion('session-live', { kind: 'question' }), false);
+  assert.equal(calls.described, 1, 'the lookup ran, the channel just cannot present');
+  assert.equal(calls.presented.length, 0);
+});
+
+test('a throwing presentation is reported as false instead of failing the caller', async () => {
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args);
+  try {
+    const service = createDeliveryService();
+    const { adapter, calls } = originQuestionAdapter({
+      described: ORIGIN_DESCRIPTION,
+      presentThrows: Object.assign(new Error('channel offline'), { code: 'channel-offline' }),
+    });
+    service.registerAdapter(adapter);
+    assert.equal(await service.presentConversationQuestion('session-live', { kind: 'question' }), false);
+    assert.equal(calls.presented.length, 1);
+    assert.ok(warnings.some(([message]) => String(message).includes('conversation question delivery unavailable')));
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test('an aborted or empty request never starts a conversation question lookup', async () => {
+  const service = createDeliveryService();
+  const { adapter, calls } = originQuestionAdapter({ described: ORIGIN_DESCRIPTION });
+  service.registerAdapter(adapter);
+  const aborted = new AbortController();
+  aborted.abort();
+
+  assert.equal(await service.presentConversationQuestion('session-live', { kind: 'question' }, {
+    signal: aborted.signal,
+  }), false);
+  assert.equal(await service.presentConversationQuestion('', { kind: 'question' }), false);
+  assert.equal(await service.presentConversationQuestion(undefined, { kind: 'question' }), false);
+  assert.deepEqual(calls, { described: 0, syncTargets: 0, presented: [] });
+});
+
+test('rememberConversationSession archives the origin through the attached registry', async () => {
+  const recorded = [];
+  const service = createDeliveryService();
+  service.attachSessionOriginArchive({
+    record: (sessionId, channel, origin) => {
+      recorded.push([sessionId, channel, origin]);
+      return true;
+    },
+  });
+  assert.equal(service.rememberConversationSession('bot_one', 'feishu', 'p2p:ou_user', 'session-1'), true);
+  assert.deepEqual(recorded, [['session-1', 'feishu', { botId: 'bot_one', conversationKey: 'p2p:ou_user' }]]);
+
+  for (const args of [
+    [undefined, 'feishu', 'p2p:ou_user', 'session-1'],
+    ['bot_one', undefined, 'p2p:ou_user', 'session-1'],
+    ['bot_one', 'feishu', '', 'session-1'],
+    ['bot_one', 'feishu', 'p2p:ou_user', ''],
+    [42, 'feishu', 'p2p:ou_user', 'session-1'],
+  ]) {
+    assert.equal(service.rememberConversationSession(...args), false, `expected refusal for ${JSON.stringify(args)}`);
+  }
+  assert.equal(recorded.length, 1);
+
+  const throwing = createDeliveryService();
+  throwing.attachSessionOriginArchive({ record: () => { throw new Error('disk full'); } });
+  assert.equal(throwing.rememberConversationSession('bot_one', 'feishu', 'p2p:ou_user', 'session-1'), false);
+
+  const bare = createDeliveryService();
+  assert.equal(bare.rememberConversationSession('bot_one', 'feishu', 'p2p:ou_user', 'session-1'), false);
+  const archivelessRecord = createDeliveryService();
+  archivelessRecord.attachSessionOriginArchive({});
+  assert.equal(archivelessRecord.rememberConversationSession('bot_one', 'feishu', 'p2p:ou_user', 'session-1'), false);
+});
+
+test('a non-object archive attachment behaves like no archive', async () => {
+  const service = createDeliveryService();
+  service.attachSessionOriginArchive('not-an-archive');
+  const { adapter, calls } = originQuestionAdapter({ described: null });
+  service.registerAdapter(adapter);
+  assert.equal(await service.presentConversationQuestion('session-unknown', { kind: 'question' }), false);
+  assert.equal(service.rememberConversationSession('bot_one', 'feishu', 'p2p:ou_user', 'session-1'), false);
+  assert.equal(calls.presented.length, 0);
+});

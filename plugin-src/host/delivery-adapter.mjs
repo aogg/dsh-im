@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   deliverySuggestionsFromSessions,
+  deliverySuggestionFromConversationKey,
   privateConversationKeyMatchesTarget,
   privateDeliverySuggestionFromConversationKey,
   resolvePrivateConversationKey,
@@ -325,6 +326,34 @@ function sessionSyncView(channel, target, sessions, configured) {
   return { enabled: false, state: conversationKey ? 'off' : 'unavailable' };
 }
 
+/**
+ * Derive a proactive-delivery target from one conversation key, for presenting
+ * a question back in the chat that created a Session. Plain private/group keys
+ * map through the shared suggestion table; thread / managed-topic keys carry a
+ * topic dimension no proactive send can address, so they fall back to their
+ * chat scope — the topic root may be gone, but the chat itself stays reachable.
+ * The returned `conversationKey` is that chat-scope key, and it doubles as the
+ * bridge pending key: the message pipeline derives the same key from every
+ * message in the chat, so plain-text answers route back to the pending, and the
+ * bridge's one-pending-per-key guard keeps one question card per chat across
+ * routes and sessions.
+ */
+function originConversationTarget(channel, conversationKey) {
+  const direct = deliverySuggestionFromConversationKey(channel, conversationKey);
+  if (direct) return { targetId: '__origin__', conversationKey, ...direct };
+  if (typeof conversationKey !== 'string' || !conversationKey) return null;
+  // 与飞书 message-utils 的 conversationScopeOfKey 同语义：去掉最后一段
+  // `:thread:` / `:managed:` 话题维度，只保留聊天 scope。
+  const markers = [conversationKey.lastIndexOf(':thread:'), conversationKey.lastIndexOf(':managed:')]
+    .filter((index) => index > 0);
+  const scope = markers.length
+    ? conversationKey.slice(0, Math.min(...markers))
+    : null;
+  if (!scope) return null;
+  const scoped = deliverySuggestionFromConversationKey(channel, scope);
+  return scoped ? { targetId: '__origin__', conversationKey: scope, ...scoped } : null;
+}
+
 /** Bind one channel's existing workspace store and unwrapped controller to DeliveryService. */
 export function createDeliveryAdapter({
   channel,
@@ -538,6 +567,34 @@ export function createDeliveryAdapter({
       if (!target) return false;
       if (typeof coreController.presentSessionSyncQuestion !== 'function') return false;
       return coreController.presentSessionSyncQuestion(botId, target, interaction, options);
+    },
+    /**
+     * Present one Host question back in the chat that owns `conversation`
+     * (the origin chat of a bot-created Session). The target is derived from
+     * the conversation key alone — the chat may no longer be bound to the
+     * Session, which is exactly the case this route exists for; answering is
+     * correlated by interactionId and needs no binding. Channels whose
+     * controller does not implement the capability answer false, and the
+     * caller falls through to the previous delivery steps unchanged.
+     */
+    async presentConversationQuestion(botId, conversation, interaction, options = {}) {
+      const target = originConversationTarget(channel, conversation?.conversationKey);
+      if (!target) return false;
+      // 与 presentNotificationQuestion 相同的控制器入口：飞书的
+      // presentSessionSyncQuestion 按 target.kind 分流（user=单聊收件、
+      // group=群/话题收件），呈现状态机与作答语义共用同一套。
+      if (typeof coreController.presentSessionSyncQuestion !== 'function') return false;
+      return coreController.presentSessionSyncQuestion(botId, target, interaction, {
+        ...options,
+        // 默认 pending key = 该聊天的会话 scope key（去掉话题维度）：消息管线
+        // 对这个聊天里的每条消息推导出同一个 key，成员/收件人的文字作答才能
+        // 路由回这道题；桥内每 key 单 pending 的守卫也据此保证同一聊天一次
+        // 只有一张提问卡（来源/会话同步/回合提问彼此互斥）。调用方显式传
+        // key 时仍以调用方为准。
+        key: typeof options.key === 'string' && options.key
+          ? options.key
+          : target.conversationKey,
+      });
     },
     createTarget: (botId, target) => workspaces.createDeliveryTarget(
       botId,

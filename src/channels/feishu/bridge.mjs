@@ -661,7 +661,10 @@ function safeRepairUrl(rawUrl, expectedAppId) {
 function canClaimInteractionReply(event, pending) {
   return pending.needsPresentation !== true
     && pending.questions[pending.index]
-    && senderOpenId(event) === pending.actor
+    // 群目标的交互提问：消息能走到管线这里，发送者已通过该群既有的访问
+    // 策略（allowed senders / access policy），其文字即可作答；单聊仍只有
+    // 发起者本人可答。
+    && (pending.groupAnswer === true || senderOpenId(event) === pending.actor)
     && event?.message?.message_type === 'text'
     && nonEmptyString(extractText(event));
 }
@@ -692,6 +695,14 @@ export class FeishuHarnessBridge {
   #pendingInteractions = new Map();
   #interactionKeys = new Map();
   #resolvedQuestionReplies = new Map();
+  /**
+   * 群/话题交互提问的卡锚点：提问卡消息 id → { key, interactionId }。话题内
+   * 对提问卡的引用回复，其消息 key 带 :thread:/:managed: 话题维度，直接查
+   * #pendingInteractions 命不中挂在该群 scope key 上的待答；管线据此把作答
+   * 路由回原 pending。条目随 pending 清除一并删除（#takePendingInteraction），
+   * 无独立 TTL，进程重启即消失（与 #pendingInteractions 一致的内存态）。
+   */
+  #pendingQuestionCards = new Map();
   // issue #162：已提交答案的 interactionId → 过期时间（TTL-only，惰性清理，
   // 与 #resolvedQuestionReplies 同风格）。陈旧点击据此给出「已回答」提示。
   #answeredInteractionIds = new Map();
@@ -1530,44 +1541,57 @@ export class FeishuHarnessBridge {
       this.#interactionTasks.add(current);
       return current;
     }
-    if (pending && senderOpenId(event) !== pending.actor) {
+    // 群/话题里对提问卡的引用回复带话题维度（:thread:/:managed:），直接查
+    // #pendingInteractions 命不中挂在该群 scope key 的待答；引用锚点是活提问卡
+    // 时把作答路由回原 pending。answerKey 保持原 pending 的 key：#send/#sendCard
+    // 与已答回写都以 pending 自己的会话为准，而普通的队外消息仍按消息自己的
+    // key 入队（本分支的提前 return 都用 key）。
+    const questionReply = pending ? null : this.#pendingQuestionReply(event);
+    const answerPending = pending ?? questionReply?.pending ?? null;
+    const answerKey = pending ? key : (questionReply?.key ?? key);
+    if (answerPending && senderOpenId(event) !== answerPending.actor && !answerPending.groupAnswer) {
       return this.#enqueueMessage(event, messageId, key, processingReaction);
     }
-    if (pending && hasImages) {
-      const previous = pending.queue ?? Promise.resolve();
+    if (answerPending && hasImages) {
+      // 群目标的交互提问只收按钮/文字作答：成员发来的图片按普通消息排队，
+      // 不得像单聊发起者那样中断提问去 /stop（会停掉别人会话的问题）。
+      if (answerPending.groupAnswer) {
+        return this.#enqueueMessage(event, messageId, key, processingReaction);
+      }
+      const previous = answerPending.queue ?? Promise.resolve();
       const interruption = previous.catch(() => undefined)
-        .then(() => this.#interruptQuestionForImage(event, key, pending))
+        .then(() => this.#interruptQuestionForImage(event, answerKey, answerPending))
         .finally(() => {
-          if (pending.queue === interruption) pending.queue = null;
+          if (answerPending.queue === interruption) answerPending.queue = null;
           this.#interactionTasks.delete(interruption);
         });
-      pending.queue = interruption;
+      answerPending.queue = interruption;
       this.#interactionTasks.add(interruption);
       // Reserve the image's FIFO position before stopping releases the original turn.
       return this.#enqueueMessage(event, messageId, key, processingReaction);
     }
-    if (pending?.submitting || pending?.claimedReplyMessageId) {
+    if (answerPending?.submitting || answerPending?.claimedReplyMessageId) {
       return this.#enqueueMessage(event, messageId, key, processingReaction);
     }
-    if (pending) {
-      if (canClaimInteractionReply(event, pending)) pending.claimedReplyMessageId = messageId;
-      const previous = pending.queue ?? Promise.resolve();
+    if (answerPending) {
+      if (canClaimInteractionReply(event, answerPending)) answerPending.claimedReplyMessageId = messageId;
+      const previous = answerPending.queue ?? Promise.resolve();
       const processing = previous
         .catch(() => undefined)
         .then(() => this.#processInteractionReply(
           event,
           messageId,
-          key,
-          pending,
+          answerKey,
+          answerPending,
           processingReaction,
         ));
-      pending.queue = processing;
+      answerPending.queue = processing;
 
       const releaseInteraction = () => {
-        if (pending.claimedReplyMessageId === messageId) {
-          pending.claimedReplyMessageId = null;
+        if (answerPending.claimedReplyMessageId === messageId) {
+          answerPending.claimedReplyMessageId = null;
         }
-        if (pending.queue === processing) pending.queue = null;
+        if (answerPending.queue === processing) answerPending.queue = null;
       };
       let current;
       current = processing
@@ -2992,6 +3016,22 @@ export class FeishuHarnessBridge {
     if (!this.#accessPolicy
       && !this.#allowedSenderOpenIds.has('*')
       && !this.#allowedSenderOpenIds.has(operatorOpenId)) {
+      // 群里提问卡的作答按钮：未授权者得到明确拒绝（不影响已授权成员作答）；
+      // 其余卡片动作维持静默忽略，不向无关人员泄露菜单/会话信息。
+      const deniedAction = nonEmptyString(callbackObject(event?.action?.value)?.action)
+        ?? nonEmptyString(event?.action?.action);
+      if (deniedAction?.startsWith('answer:') || deniedAction?.startsWith('answerCustom:')) {
+        const deniedChatId = nonEmptyString(event?.context?.open_chat_id)
+          ?? nonEmptyString(event?.open_chat_id)
+          ?? nonEmptyString(event?.chat_id);
+        if (deniedChatId) {
+          const deniedMessageId = nonEmptyString(event?.context?.open_message_id)
+            ?? nonEmptyString(event?.open_message_id)
+            ?? nonEmptyString(event?.message_id);
+          return this.#send(deniedChatId, t('你没有权限回答这个问题。'), { replyTo: deniedMessageId })
+            .catch(() => undefined);
+        }
+      }
       this.#logger.warn?.('[dsh-feishu] ignoring card action from an unallowed legacy sender');
       return Promise.resolve();
     }
@@ -3093,6 +3133,12 @@ export class FeishuHarnessBridge {
       this.#logAccessDenied(conversationType, access.reason);
       if (access.reason === 'command-not-allowed') {
         return this.#send(route.chatId, t(COMMAND_PERMISSION_DENIED_MESSAGE))
+          .catch(() => undefined);
+      }
+      // 提问作答按钮：未授权者得到明确拒绝（不影响已授权成员作答）；
+      // 其余交互动作（审批等）保持静默。
+      if (resolvedAction.startsWith('answer:') || resolvedAction.startsWith('answerCustom:')) {
+        return this.#send(route.chatId, t('你没有权限回答这个问题。'))
           .catch(() => undefined);
       }
       return Promise.resolve();
@@ -3352,8 +3398,10 @@ export class FeishuHarnessBridge {
         // Only the actor who started the interaction may answer it, and the
         // card must still target the current question (a stale card from an
         // earlier question in a multi-question interaction must not submit).
+        // 群目标的交互提问（groupAnswer）放宽为「通过该群访问策略的成员」：
+        // onCardAction 已在上游按该群策略放行/明确拒绝，这里不再限定发起者。
         if (pending && pending.kind === 'question' && !pending.submitting
-          && pending.actor === actor
+          && (pending.groupAnswer === true || pending.actor === actor)
           && Number(indexText) === pending.index) {
           await this.#submitQuestionAnswer(pending, optionLabel, { chatId, questionMessageId: messageId });
         } else {
@@ -3380,7 +3428,8 @@ export class FeishuHarnessBridge {
         const qKey = this.#interactionKeys.get(interactionId);
         const pending = qKey ? this.#pendingInteractions.get(qKey) : null;
         if (pending && pending.kind === 'question' && !pending.submitting
-          && pending.actor === actor && Number(indexText) === pending.index) {
+          && (pending.groupAnswer === true || pending.actor === actor)
+          && Number(indexText) === pending.index) {
           await reply(t('想自定义答案？直接发送文字消息即可，将作为本题答案提交。')).catch(() => undefined);
         } else if (!pending && this.#isAnsweredInteraction(interactionId)) {
           await reply(t('这个问题已经回答过了。')).catch(() => undefined);
@@ -7153,12 +7202,21 @@ export class FeishuHarnessBridge {
     const validate = async () => {
       try {
         await context.validate?.();
-        if (finished || signal?.aborted || this.#signal?.aborted
-          || (!this.#accessPolicy && !this.#allowedSenderOpenIds.has('*')
-            && !this.#allowedSenderOpenIds.has(context.actor))
+        if (finished || signal?.aborted || this.#signal?.aborted) {
+          throw new Error('Question recipient is no longer available');
+        }
+        if (context.group === true) {
+          // 群/话题目标：按「会话仍可达」判定——桥接就绪且目标聊天有效即可
+          // 作答，不做 DM 收件人校验；谁能作答由卡片回调与消息管线里该群
+          // 既有的访问策略（allowed senders / access policy）判定。
+          if (!context.chatId) throw new Error('Question group target is unavailable');
+        } else if ((!this.#accessPolicy && !this.#allowedSenderOpenIds.has('*')
+          && !this.#allowedSenderOpenIds.has(context.actor))
           || !context.actor || !evaluateInboundAccess(this.#accessPolicy, {
             conversationType: 'direct', senderIds: [context.actor], text: 'yes',
-          }).allowed) throw new Error('Question recipient is no longer available');
+          }).allowed) {
+          throw new Error('Question recipient is no longer available');
+        }
       } catch (cause) {
         await withdraw();
         throw Object.assign(new Error('Question is no longer answerable', { cause }), { code: 'interaction-not-pending' });
@@ -7185,6 +7243,9 @@ export class FeishuHarnessBridge {
   async #handleInteraction(interaction, {
     key,
     actor,
+    // 群/话题目标的交互提问（来源回投/事件通知的群呈现）：放宽作答者限定，
+    // 由该群既有访问策略判定谁能作答。普通回合提问与 DM 同步不带此标记。
+    group = false,
     chatId,
     requiresMention,
     replyToMessageId,
@@ -7260,6 +7321,10 @@ export class FeishuHarnessBridge {
       interaction,
       key,
       actor,
+      // 群/话题目标的交互提问（session-sync 会话同步只发 DM，groupAnswer 只会
+      // 来自来源回投/事件通知的群呈现）：凡通过该群既有访问策略的成员都可
+      // 点击或文字作答，单聊仍只有发起者本人可答。
+      groupAnswer: group === true,
       requiresMention,
       questions,
       answers: [],
@@ -7359,6 +7424,16 @@ export class FeishuHarnessBridge {
       pending.questionMessageIds.add(messageId);
       // issue #162：仅卡片路径成功时记录——文本回退产生的消息 id 不参与已答回写。
       if (presentedAsCard) pending.questionCardMessageId = messageId;
+      // 群/话题目标：登记提问卡锚点，让话题内对这张卡的引用回复能路由回
+      // 原 pending（话题回复的消息 key 带 :thread:/:managed: 维度，直接查
+      // #pendingInteractions 命不中）。pending 清除时同步删除（见
+      // #takePendingInteraction），无独立 TTL。
+      if (pending.groupAnswer === true && presentedAsCard) {
+        this.#pendingQuestionCards.set(messageId, {
+          key: pending.key,
+          interactionId: pending.interactionId,
+        });
+      }
       if (pending.inactive) this.#rememberResolvedInteraction(pending.key, pending);
     }
     pending.needsPresentation = false;
@@ -7391,6 +7466,24 @@ export class FeishuHarnessBridge {
     return false;
   }
 
+  /**
+   * 群/话题内对活提问卡的引用回复：锚点命中仍存活（interactionId 一致）的
+   * pending 时返回 { pending, key }，否则 null。过期锚点在此顺带清除。
+   */
+  #pendingQuestionReply(event) {
+    for (const reference of [event?.message?.parent_id, event?.message?.root_id]) {
+      const anchor = this.#pendingQuestionCards.get(reference);
+      if (!anchor) continue;
+      const pending = this.#pendingInteractions.get(anchor.key);
+      if (pending?.interactionId === anchor.interactionId
+        && pending.groupAnswer === true) {
+        return { pending, key: anchor.key };
+      }
+      this.#pendingQuestionCards.delete(reference);
+    }
+    return null;
+  }
+
   async #discardResolvedInteractionReply(event, messageId) {
     if (this.#state.hasSeen(messageId)) return;
     await this.#state.markSeen(messageId);
@@ -7405,6 +7498,10 @@ export class FeishuHarnessBridge {
       || (interactionId !== undefined && pending.interactionId !== interactionId)) return null;
     this.#pendingInteractions.delete(key);
     this.#interactionKeys.delete(pending.interactionId);
+    // 问题已结束：同步拆掉它的卡锚点，迟到的引用回复不再被路由回已清掉的 pending。
+    for (const messageId of pending.questionMessageIds ?? []) {
+      this.#pendingQuestionCards.delete(messageId);
+    }
     pending.inactive = true;
     pending.onClear?.();
     return pending;
