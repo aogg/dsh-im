@@ -192,7 +192,7 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
       h('p', { className: 'dim-targetFeedback', role: 'status' }, configured
         ? localizeTemplate('已配置 {count} 个可选模型。', { count: String(savedModels.length) })
         : localizeText('未配置：全部模型可见。'),
-        dirty ? ` ${localizeText('有未保存的更改。')}` : '')),
+        dirty ? ' ' + localizeText('有未保存的更改。') : '')),
     h('div', { className: 'dim-accessActions' },
       h('button', {
         type: 'button',
@@ -233,7 +233,7 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
               onChange: (event) => toggleGroup(group, event.target.checked),
               'aria-label': localizeTemplate('全选{name}下的模型', { name: group.name }),
             }),
-            ` ${localizeText('全选')}`),
+            ' ' + localizeText('全选')),
           h('span', { className: 'dim-targetFeedback' }, `${groupCount}/${group.models.length}`)),
         group.models.map((model) => h('div', { key: model.id, className: 'dim-botGeneralRow' },
           h('label', { className: 'dim-botGeneralTitle' },
