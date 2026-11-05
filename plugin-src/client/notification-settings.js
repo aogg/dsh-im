@@ -6,10 +6,41 @@ const EVENT_OPTIONS = Object.freeze([
   Object.freeze({ key: 'completed', label: '任务完成', hint: '回合正常结束时发送最终回复' }),
   Object.freeze({ key: 'failed', label: '异常结束', hint: '出错、被阻断或中断时发送原因' }),
   Object.freeze({ key: 'question', label: '交互提问', hint: '需要补充信息时发到聊天，可直接回复作答' }),
+  Object.freeze({ key: 'timeout', label: '会话超时', hint: '回合运行超过设定时长仍未结束时提醒（默认40分钟，主/子会话可分别设置）' }),
   Object.freeze({ key: 'startup', label: 'DSH 启动', hint: 'DSH 宿主启动完成后通知（与工作区无关，按机器人勾选生效）' }),
   Object.freeze({ key: 'shutdown', label: 'DSH 停止', hint: 'DSH 宿主收到停止信号（SIGTERM/SIGINT）时尽力补发通知' }),
   Object.freeze({ key: 'crash', label: '异常退出', hint: '上次宿主未干净退出（疑似 kill/崩溃）时在下次启动补发通知' }),
 ]);
+
+/** 超时分钟数的默认值与上限；与存储层 DEFAULT_TIMEOUT_NOTICE_MINUTES 一致。 */
+const DEFAULT_TIMEOUT_MINUTES = 40;
+const TIMEOUT_MINUTES_MAX = 10_080;
+const TIMEOUT_INPUT_ERROR = '超时分钟需为 1–10080 的整数；留空恢复默认 40。';
+
+/** 空输入回到默认 40；非空必须是 1–10080 的整数，否则返回 null（就地报错）。 */
+function parseTimeoutNoticeDraft(draft) {
+  const parse = (text) => {
+    const trimmed = String(text ?? '').trim();
+    if (!trimmed) return DEFAULT_TIMEOUT_MINUTES;
+    if (!/^\d+$/u.test(trimmed)) return null;
+    const minutes = Number(trimmed);
+    return minutes >= 1 && minutes <= TIMEOUT_MINUTES_MAX ? minutes : null;
+  };
+  const main = parse(draft?.main);
+  const sub = parse(draft?.sub);
+  return main === null || sub === null ? null : { main, sub };
+}
+
+function timeoutNoticeOf(config) {
+  const read = (minutes) => (typeof minutes === 'number' && Number.isInteger(minutes)
+    && minutes >= 1 && minutes <= TIMEOUT_MINUTES_MAX
+    ? minutes
+    : DEFAULT_TIMEOUT_MINUTES);
+  return {
+    main: read(config?.timeoutNotice?.main),
+    sub: read(config?.timeoutNotice?.sub),
+  };
+}
 
 /** Directory bindings accept local absolute paths or ssh:// remote keys. */
 const SSH_DIRECTORY = /^ssh:\/\/[^/\s]+\/\S*$/i;
@@ -52,8 +83,9 @@ function useNotificationConfig({ account, rpcCall }) {
   const [phase, setPhase] = React.useState('loading');
   const [error, setError] = React.useState(null);
   const [events, setEvents] = React.useState({
-    completed: false, failed: false, question: false, startup: false, shutdown: false, crash: false,
+    completed: false, failed: false, question: false, timeout: false, startup: false, shutdown: false, crash: false,
   });
+  const [timeoutNotice, setTimeoutNotice] = React.useState({ main: DEFAULT_TIMEOUT_MINUTES, sub: DEFAULT_TIMEOUT_MINUTES });
   const [workspaces, setWorkspaces] = React.useState([]);
   const [directories, setDirectories] = React.useState([]);
   const [selectedTargets, setSelectedTargets] = React.useState([]);
@@ -74,9 +106,10 @@ function useNotificationConfig({ account, rpcCall }) {
       if (!mounted.current) return;
       const config = settings?.config ?? {};
       setEvents({
-        completed: false, failed: false, question: false, startup: false, shutdown: false, crash: false,
+        completed: false, failed: false, question: false, timeout: false, startup: false, shutdown: false, crash: false,
         ...(config.events ?? {}),
       });
+      setTimeoutNotice(timeoutNoticeOf(config));
       setWorkspaces(Array.isArray(config.workspaces) ? config.workspaces : []);
       setDirectories(Array.isArray(config.directories) ? config.directories : []);
       setSelectedTargets(Array.isArray(config.targets) ? config.targets : []);
@@ -107,12 +140,16 @@ function useNotificationConfig({ account, rpcCall }) {
           workspaces: next.workspaces ?? workspaces,
           directories: next.directories ?? directories,
           targets: next.targets ?? selectedTargets,
+          // 超时阈值随每一份 notification.set 文档提交：两个设置页共用这一条
+          // 保存链路，缺了它一次改绑定/勾选就会把自定义阈值重置回默认。
+          timeoutNotice: next.timeoutNotice ?? timeoutNotice,
         },
       });
       if (next.events) setEvents(next.events);
       if (next.workspaces) setWorkspaces(next.workspaces);
       if (next.directories) setDirectories(next.directories);
       if (next.targets) setSelectedTargets(next.targets);
+      if (next.timeoutNotice) setTimeoutNotice(next.timeoutNotice);
       setFeedback('已保存');
     } catch (caught) {
       setFeedback(caught?.message || '保存失败，请稍后重试。');
@@ -121,13 +158,25 @@ function useNotificationConfig({ account, rpcCall }) {
     }
   };
 
-  const states = { phase, error, load, events, workspaces, directories, selectedTargets, targets, catalog, saving, feedback, save };
+  const states = { phase, error, load, events, timeoutNotice, workspaces, directories, selectedTargets, targets, catalog, saving, feedback, save };
   // Each page re-renders on every state slot it reads.
   return states;
 }
 
 export function NotificationSettingsPage({ account, rpcCall }) {
-  const { phase, error, load, events, selectedTargets, targets, saving, feedback, save } = useNotificationConfig({ account, rpcCall });
+  const { phase, error, load, events, timeoutNotice, selectedTargets, targets, saving, feedback, save } = useNotificationConfig({ account, rpcCall });
+  const [timeoutDraft, setTimeoutDraft] = React.useState({
+    main: String(DEFAULT_TIMEOUT_MINUTES),
+    sub: String(DEFAULT_TIMEOUT_MINUTES),
+  });
+  const [timeoutError, setTimeoutError] = React.useState(null);
+
+  // 载入完成或保存成功后，草稿跟随已生效的阈值；其他勾选触发的保存不改变
+  // timeoutNotice 状态，不会打断正在编辑的草稿。
+  React.useEffect(() => {
+    setTimeoutDraft({ main: String(timeoutNotice.main), sub: String(timeoutNotice.sub) });
+    setTimeoutError(null);
+  }, [timeoutNotice]);
 
   const toggleEvent = (key, enabled) => {
     const next = { ...events, [key]: enabled };
@@ -140,6 +189,31 @@ export function NotificationSettingsPage({ account, rpcCall }) {
       : selectedTargets.filter((entry) => entry !== targetId);
     void save({ targets: next });
   };
+
+  const editTimeoutDraft = (field, value) => {
+    setTimeoutDraft((draft) => ({ ...draft, [field]: value }));
+  };
+
+  const saveTimeoutNotice = () => {
+    const parsed = parseTimeoutNoticeDraft(timeoutDraft);
+    if (!parsed) {
+      setTimeoutError(TIMEOUT_INPUT_ERROR);
+      return;
+    }
+    setTimeoutError(null);
+    void save({ timeoutNotice: parsed });
+  };
+
+  const timeoutField = (field, label) => h('label', { className: 'dim-targetField' },
+    h('span', null, label),
+    h('input', {
+      value: timeoutDraft[field],
+      disabled: saving,
+      inputMode: 'numeric',
+      placeholder: String(DEFAULT_TIMEOUT_MINUTES),
+      spellCheck: false,
+      onChange: (event) => editTimeoutDraft(field, event.target.value),
+    }));
 
   if (phase === 'loading') {
     return h('div', { className: 'dim-deliveryState', 'aria-busy': 'true' }, '正在读取通知设置…');
@@ -169,6 +243,20 @@ export function NotificationSettingsPage({ account, rpcCall }) {
           onChange: (event) => toggleEvent(option.key, event.target.checked),
           'aria-label': option.label,
         })))),
+    h('section', { className: 'dim-targetRow' },
+      h('div', { className: 'dim-targetSummary' },
+        h('div', { className: 'dim-targetTitle' }, h('strong', null, '超时时长')),
+        h('p', null, '会话超时通知的阈值（分钟）；留空恢复默认 40。')),
+      h('div', { className: 'dim-targetFormGrid' },
+        timeoutField('main', '主会话超时分钟'),
+        timeoutField('sub', '子会话超时分钟')),
+      timeoutError ? h('p', {
+        className: 'dim-targetFeedback',
+        role: 'alert',
+        'data-tone': 'error',
+      }, timeoutError) : null,
+      h('div', { className: 'dim-targetFormActions' },
+        h(Button, { onClick: saveTimeoutNotice, disabled: saving }, '保存超时时长'))),
     h('section', { className: 'dim-targetRow' },
       h('div', { className: 'dim-targetSummary' },
         h('div', { className: 'dim-targetTitle' }, h('strong', null, '接收目标')),

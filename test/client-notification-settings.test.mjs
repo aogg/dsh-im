@@ -61,7 +61,7 @@ test('event notification tab renders the DSH startup checkbox and saves it addit
 
   const checkboxes = eventCheckboxes(renderer.root);
   assert.deepEqual(checkboxes.map((entry) => entry.props['aria-label']), [
-    '任务完成', '异常结束', '交互提问', 'DSH 启动', 'DSH 停止', '异常退出',
+    '任务完成', '异常结束', '交互提问', '会话超时', 'DSH 启动', 'DSH 停止', '异常退出',
   ]);
   const states = Object.fromEntries(checkboxes.map((entry) => [
     entry.props['aria-label'], entry.props.checked,
@@ -95,11 +95,13 @@ test('event notification tab renders the DSH startup checkbox and saves it addit
       botId: 'bot_startup_ui',
       config: {
         events: {
-          completed: true, failed: false, question: false, startup: true, shutdown: true, crash: true,
+          completed: true, failed: false, question: false, timeout: false,
+          startup: true, shutdown: true, crash: true,
         },
         workspaces: [],
         directories: [],
         targets: [],
+        timeoutNotice: { main: 40, sub: 40 },
       },
     },
   });
