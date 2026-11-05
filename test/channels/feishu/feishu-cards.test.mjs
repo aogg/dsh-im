@@ -948,6 +948,100 @@ test('current session and workspace are pinned to the top while outside the opti
   assert.equal(workspacePick.options.at(-1).value, MENU_MORE_SENTINELS.workspaces);
 });
 
+// ── 模型下拉的窗口外置顶（5.8.11 追加；目录形状取自线上实测）─────────────────
+//
+// 线上目录 id 组成是 `${group.id}/${model.id}`，group.id 就是 provider id，
+// 记忆值（{provider, model}）与选项 id 不存在 mismatch——initial_index 命中
+// 失败只有「窗口裁剪」一种原因。这里的夹具复刻同一组成（模型 id 自带 `/`）。
+
+function productionLikeModelCatalog(current) {
+  const all = Array.from({ length: 45 }, (_, index) => ({ id: `all-${index}`, name: `All ${index}` }));
+  const goods = [
+    {
+      id: 'gs/glm-5.3-flash', name: 'GLM 5.3 Flash',
+      reasoning: { defaultEffort: 'balanced', efforts: [{ id: 'fast', name: 'Fast' }, { id: 'balanced', name: 'Balanced' }] },
+    },
+    { id: 'gs/glm-5.3', name: 'GLM 5.3' },
+  ];
+  const sensenova = Array.from({ length: 4 }, (_, index) => ({ id: `sense-${index}`, name: `Sense ${index}` }));
+  return {
+    groups: [
+      { id: 'cli-proxy-api-all', name: 'All Models', models: all },
+      { id: 'cli-proxy-api-goods', name: 'Goods', models: goods },
+      { id: 'cli-proxy-api-sensenova', name: 'Sensenova', models: sensenova },
+    ],
+    current,
+  };
+}
+
+const modelPick = (ctx) => selects(JSON.parse(menuCard({ modelCatalog: ctx })))
+  .find((select) => select.name === 'model_pick');
+
+test('model picker pins the remembered model on top while the window cut it off', () => {
+  // 线上形状：记忆模型 gs/glm-5.3-flash 排在 goods 组首位，全量第 46 位
+  // （0-based 45），永远进不了前 29 项的窗口 → 必须置顶，收起态才能显示选中项。
+  const pick = modelPick(productionLikeModelCatalog({
+    provider: 'cli-proxy-api-goods', model: 'gs/glm-5.3-flash',
+  }));
+  assert.equal(pick.options.length, FEISHU_SELECT_MAX_OPTIONS, '29 models + 1 sentinel');
+  // 置顶后当前模型在第 1 项，带 ✓ 前缀，initial_index 命中。
+  assert.equal(pick.options[0].value, 'cli-proxy-api-goods/gs/glm-5.3-flash');
+  assert.equal(pick.options[0].text.content, '✓ Goods - GLM 5.3 Flash');
+  assert.equal(pick.initial_index, 1, 'initial_index must hit the pinned current model');
+  // 其余 28 个保持原序（全量第 1–28 个），置顶重排不增减条目。
+  assert.deepEqual(pick.options.slice(1, 29).map((option) => option.value),
+    Array.from({ length: 28 }, (_, index) => `cli-proxy-api-all/all-${index}`));
+  assert.equal(pick.options.at(-1).value, MENU_MORE_SENTINELS.models);
+  // 哨兵文案的隐藏数随置顶照算：51 − 29 = 22。
+  assert.match(pick.options.at(-1).text.content, /共 22 项/u);
+  // 推理等级下拉仍按全量 flat 解析当前模型，不受置顶影响。
+  const reasoning = selects(JSON.parse(menuCard({
+    modelCatalog: productionLikeModelCatalog({
+      provider: 'cli-proxy-api-goods', model: 'gs/glm-5.3-flash',
+    }),
+  }))).find((select) => select.name === 'reasoning_pick');
+  assert.equal(reasoning.initial_index, 3, 'Balanced stays the preselected effort');
+  assert.equal(reasoning.options[2].text.content, '✓ Balanced');
+});
+
+test('model picker keeps the original order while the current model is inside the window', () => {
+  // 窗口内第 2 位：不重排，✓ 与 initial_index 都落在第 2 项。
+  const second = modelPick(productionLikeModelCatalog({
+    provider: 'cli-proxy-api-all', model: 'all-1',
+  }));
+  assert.equal(second.options.length, FEISHU_SELECT_MAX_OPTIONS);
+  assert.equal(second.options[0].text.content.startsWith('✓'), false);
+  assert.equal(second.options[1].value, 'cli-proxy-api-all/all-1');
+  assert.equal(second.options[1].text.content, '✓ All Models - All 1');
+  assert.equal(second.initial_index, 2);
+  assert.deepEqual(second.options.slice(0, 29).map((option) => option.value),
+    Array.from({ length: 29 }, (_, index) => `cli-proxy-api-all/all-${index}`),
+    'no reorder while the current model survives the window');
+
+  // 恰好压线窗口最后一项（第 29 位）：同样保持原序零变化。
+  const lastSlot = modelPick(productionLikeModelCatalog({
+    provider: 'cli-proxy-api-all', model: 'all-28',
+  }));
+  assert.equal(lastSlot.options.length, FEISHU_SELECT_MAX_OPTIONS);
+  assert.equal(lastSlot.options[28].value, 'cli-proxy-api-all/all-28');
+  assert.equal(lastSlot.options[28].text.content, '✓ All Models - All 28');
+  assert.equal(lastSlot.initial_index, 29, 'the boundary item is the last window slot');
+  assert.deepEqual(lastSlot.options.slice(0, 29).map((option) => option.value),
+    Array.from({ length: 29 }, (_, index) => `cli-proxy-api-all/all-${index}`),
+    'a boundary-hit current model must not reshuffle the window');
+  assert.equal(lastSlot.options.at(-1).text.content.includes('共 22 项'), true);
+});
+
+test('model picker stays placeholder-only without a current model', () => {
+  const pick = modelPick(productionLikeModelCatalog(null));
+  assert.equal(pick.options.length, FEISHU_SELECT_MAX_OPTIONS);
+  assert.equal(pick.initial_index, 0, 'no current model means no preselection');
+  assert.equal(pick.options.some((option) => option.text.content.startsWith('✓')), false);
+  assert.deepEqual(pick.options.slice(0, 29).map((option) => option.value),
+    Array.from({ length: 29 }, (_, index) => `cli-proxy-api-all/all-${index}`));
+  assert.equal(pick.options.at(-1).value, MENU_MORE_SENTINELS.models);
+});
+
 test('preset dropdown keeps follow-default plus window plus sentinel within the cap', () => {
   const sentinels = new Set(Object.values(MENU_MORE_SENTINELS));
   for (const count of [0, 1, 28, 29, 30, 31, 60, 120]) {

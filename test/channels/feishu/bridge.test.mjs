@@ -7111,6 +7111,73 @@ test('menu more-sentinel picks reroute to the existing list-card actions', async
     'every sentinel rerender stays on the original menu card');
 });
 
+// ── 菜单模型下拉「窗口外置顶 → 哨兵 → 模型卡按记忆居中」链路 ─────────────────
+
+test('clicking the models sentinel opens the model card centered on the remembered model', async () => {
+  const fixture = stateFixture([['p2p:ou_owner', 'session-01']]);
+  const sent = [];
+  const patches = [];
+  // 线上形状：51 个模型、记忆模型（工作区记忆）排全量第 46 位，窗口外。
+  // 会话当前模型是窗口内的 all-0——展示定位必须按记忆走（记忆优先）。
+  const catalog = () => ({
+    groups: [
+      { id: 'cli-proxy-api-all', name: 'All Models', models: Array.from({ length: 45 }, (_, index) => ({ id: `all-${index}`, name: `All ${index}` })) },
+      { id: 'cli-proxy-api-goods', name: 'Goods', models: [
+        { id: 'gs/glm-5.3-flash', name: 'GLM 5.3 Flash' },
+        { id: 'gs/glm-5.3', name: 'GLM 5.3' },
+      ] },
+      { id: 'cli-proxy-api-sensenova', name: 'Sensenova', models: Array.from({ length: 4 }, (_, index) => ({ id: `sense-${index}`, name: `Sense ${index}` })) },
+    ],
+    current: { provider: 'cli-proxy-api-all', model: 'all-0' },
+  });
+  const remembered = { provider: 'cli-proxy-api-goods', model: 'gs/glm-5.3-flash' };
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async (outgoing) => sent.push(outgoing), async (request) => patches.push(request)),
+    channel: {},
+    harness: {
+      ...sessionsHarness(1),
+      listModels: async () => catalog(),
+      workspaceSession: () => ({ models: async () => catalog() }),
+      rememberedModel: async () => remembered,
+    },
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn() {}, error() {} },
+  });
+
+  // 菜单卡：记忆模型被置顶，收起态显示 ✓ + 第 1 项，末尾挂「更多」哨兵。
+  await bridge.accept(event('chain-menu-1', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  const menu = cards(sent)[0].content;
+  const menuPick = selectsFromCard(menu).find((select) => select.name === 'model_pick');
+  assert.equal(menuPick.options[0].value, 'cli-proxy-api-goods/gs/glm-5.3-flash');
+  assert.equal(menuPick.options[0].text.content, '✓ Goods - GLM 5.3 Flash');
+  assert.equal(menuPick.initial_index, 1);
+  assert.equal(menuPick.options.at(-1).value, MENU_MORE_SENTINELS.models);
+
+  // 点击哨兵 → 转成 models 动作 → 模型卡仍按记忆模型开窗居中 + ✓。
+  await bridge.onCardAction({
+    operator: { open_id: 'ou_owner' },
+    action: { value: { action: 'model_pick' }, option: MENU_MORE_SENTINELS.models },
+    context: { open_message_id: 'om_card_1' },
+  });
+  await bridge.waitForIdle();
+  const modelCard = JSON.parse(patches.at(-1).data.content);
+  assert.equal(modelCard.header.title.content, '🧠 模型列表');
+  assert.match(JSON.stringify(modelCard), /\*\*当前模型\*\*：cli-proxy-api-goods\/gs\/glm-5.3-flash/u);
+  // 51 个模型、0-based 第 45 位：窗口起点 = clamp(45-10, 0, 51-20) = 31（末窗保持整页）。
+  assert.match(JSON.stringify(modelCard), /第 32–51 \/ 共 51 个模型/u);
+  assert.match(JSON.stringify(modelCard), /cli-proxy-api-goods\/gs\/glm-5.3-flash ✓/u);
+  const cardPick = selectsFromCard(modelCard).find((select) => select.name === 'model_pick');
+  assert.equal(cardPick.options.length, 20);
+  assert.equal(cardPick.options[14].value, 'cli-proxy-api-goods/gs/glm-5.3-flash');
+  assert.equal(cardPick.options[14].text.content, 'Goods - GLM 5.3 Flash ✓');
+  assert.equal(cardPick.initial_index, 15, 'the remembered model sits mid-window on the opened card');
+  // 哨兵链路的 patch 仍落在原菜单卡上。
+  assert.equal(patches.at(-1).path.message_id, 'om_card_1');
+});
+
 test('preset card pagination re-renders the requested page via presets:N callbacks', async () => {
   const fixture = stateFixture();
   const patches = [];
