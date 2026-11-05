@@ -231,3 +231,218 @@ test('startup option strings exist in both the English and Russian dictionaries'
   assert.equal(notificationEventsEnabled({ shutdown: true }), true);
   assert.equal(notificationEventsEnabled({ crash: true }), true);
 });
+
+// ── 超时时长区块（timeoutNotice 主/子会话分钟输入）──────────────────────────
+
+function timeoutInputs(root) {
+  return root.findAllByType('input').filter((entry) => entry.props.type !== 'checkbox');
+}
+
+function saveTimeoutButton(root) {
+  return root.findByProps({ children: '保存超时时长' });
+}
+
+test('the timeout minutes block echoes stored values and saves timeoutNotice in the payload', async (t) => {
+  const calls = [];
+  const rpcCall = async (endpoint, payload) => {
+    calls.push({ endpoint, payload });
+    if (endpoint === 'notification.get') {
+      return {
+        ok: true,
+        value: { config: { events: { timeout: true }, workspaces: ['/code/www/demo'], directories: [], targets: [] }, targets: [] },
+      };
+    }
+    return { ok: true, value: {} };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_timeout_ui' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+
+  // 事件勾选里有「会话超时」；区块标题与说明文案就位。
+  assert.ok(eventCheckboxes(renderer.root).some((entry) => entry.props['aria-label'] === '会话超时'),
+    'EVENT_OPTIONS 里有 timeout 勾选项');
+  assert.ok(renderer.root.findAllByType('strong').some((entry) => textOf(entry) === '超时时长'),
+    '渲染「超时时长」区块');
+  assert.ok(renderer.root.findAllByType('small').map(textOf)
+    .includes('回合运行超过设定时长仍未结束时提醒（默认40分钟，主/子会话可分别设置）'));
+  assert.ok(renderer.root.findAllByType('span').map(textOf).includes('主会话超时分钟'));
+  assert.ok(renderer.root.findAllByType('span').map(textOf).includes('子会话超时分钟'));
+
+  // 配置没有 timeoutNotice 字段：两个输入回显默认 40/40。
+  const inputs = timeoutInputs(renderer.root);
+  assert.deepEqual(inputs.map((entry) => entry.props.value), ['40', '40']);
+
+  // 合法输入随保存 payload 提交，其他字段（events/workspaces）随同一份文档携带。
+  await act(async () => {
+    inputs[0].props.onChange({ target: { value: '55' } });
+    inputs[1].props.onChange({ target: { value: '10080' } });
+    await flush();
+  });
+  await act(async () => {
+    saveTimeoutButton(renderer.root).props.onClick();
+    await flush();
+  });
+  const saved = calls.find((call) => call.endpoint === 'notification.set');
+  assert.deepEqual(saved.payload.config.timeoutNotice, { main: 55, sub: 10_080 });
+  assert.equal(saved.payload.config.events.timeout, true);
+  assert.deepEqual(saved.payload.config.workspaces, ['/code/www/demo']);
+  const feedback = renderer.root.findByProps({ role: 'status' });
+  assert.equal(textOf(feedback), '已保存');
+  assert.equal(feedback.props['data-tone'], 'success');
+
+  // 保存成功后草稿跟随已生效值；空输入恢复默认 40。
+  const after = timeoutInputs(renderer.root);
+  assert.deepEqual(after.map((entry) => entry.props.value), ['55', '10080']);
+  await act(async () => {
+    after[0].props.onChange({ target: { value: '   ' } });
+    await flush();
+  });
+  await act(async () => {
+    saveTimeoutButton(renderer.root).props.onClick();
+    await flush();
+  });
+  const blankSave = calls.filter((call) => call.endpoint === 'notification.set').at(-1);
+  assert.deepEqual(blankSave.payload.config.timeoutNotice, { main: 40, sub: 10_080 },
+    '空输入回到默认 40');
+});
+
+test('invalid timeout minutes report inline and never submit', async (t) => {
+  const calls = [];
+  const rpcCall = async (endpoint) => {
+    calls.push({ endpoint });
+    if (endpoint === 'notification.get') {
+      return { ok: true, value: { config: { events: {} }, targets: [] } };
+    }
+    return { ok: true, value: {} };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_bad_timeout_ui' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+  const inputs = timeoutInputs(renderer.root);
+  for (const bad of ['abc', '0', '-5', '10081', '1.5', '１００', '4 0']) {
+    await act(async () => {
+      inputs[0].props.onChange({ target: { value: bad } });
+      await flush();
+    });
+    await act(async () => {
+      saveTimeoutButton(renderer.root).props.onClick();
+      await flush();
+    });
+    const error = renderer.root.findByProps({ role: 'alert' });
+    assert.equal(textOf(error), '超时分钟需为 1–10080 的整数；留空恢复默认 40。',
+      `非法输入 ${bad} 就地报错`);
+    assert.equal(error.props['data-tone'], 'error');
+    assert.equal(calls.filter((call) => call.endpoint === 'notification.set').length, 0,
+      `非法输入 ${bad} 不触发保存`);
+  }
+});
+
+test('event and target saves carry the current timeoutNotice instead of resetting it', async (t) => {
+  const calls = [];
+  const rpcCall = async (endpoint, payload) => {
+    calls.push({ endpoint, payload });
+    if (endpoint === 'notification.get') {
+      return {
+        ok: true,
+        value: {
+          config: {
+            events: { completed: true },
+            workspaces: [],
+            directories: [],
+            targets: ['tgt_one'],
+            timeoutNotice: { main: 70, sub: 35 },
+          },
+          targets: [{ targetId: 'tgt_one', name: '值班群', kind: 'group' }],
+        },
+      };
+    }
+    return { ok: true, value: {} };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_keep_timeout_ui' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+
+  // 勾选事件触发的保存：携带当前 timeoutNotice（防重置）。
+  await act(async () => {
+    eventCheckboxes(renderer.root).find((entry) => entry.props['aria-label'] === '任务完成')
+      .props.onChange({ target: { checked: false } });
+    await flush();
+  });
+  let saved = calls.find((call) => call.endpoint === 'notification.set');
+  assert.equal(saved.payload.config.events.completed, false);
+  assert.deepEqual(saved.payload.config.timeoutNotice, { main: 70, sub: 35 }, '勾选保存携带当前阈值');
+
+  // 接收目标触发的保存：同样携带当前 timeoutNotice。
+  await act(async () => {
+    renderer.root.findAllByType('input')
+      .find((entry) => entry.props['aria-label'] === 'tgt_one')
+      .props.onChange({ target: { checked: false } });
+    await flush();
+  });
+  saved = calls.filter((call) => call.endpoint === 'notification.set').at(-1);
+  assert.deepEqual(saved.payload.config.targets, []);
+  assert.deepEqual(saved.payload.config.timeoutNotice, { main: 70, sub: 35 }, '目标保存携带当前阈值');
+});
+
+test('the workspace binding tab also carries timeoutNotice in its saves', async (t) => {
+  const calls = [];
+  const rpcCall = async (endpoint, payload) => {
+    calls.push({ endpoint, payload });
+    if (endpoint === 'notification.get') {
+      return {
+        ok: true,
+        value: { config: { events: {}, workspaces: [], directories: ['/code/www'], targets: [] }, targets: [] },
+      };
+    }
+    if (endpoint === 'workspace.list') return { ok: true, value: [] };
+    return { ok: true, value: {} };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(WorkspaceBindingSettingsPage, {
+      account: { botId: 'bot_binding_timeout_ui' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+  const input = renderer.root.findByProps({ spellCheck: false });
+  await act(async () => {
+    input.props.onChange({ target: { value: '/code/www/my' } });
+    await flush();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ children: '添加文件夹' }).props.onClick();
+    await flush();
+  });
+  const saved = calls.find((call) => call.endpoint === 'notification.set');
+  assert.deepEqual(saved.payload.config.directories, ['/code/www', '/code/www/my']);
+  // 无 timeoutNotice 配置时按默认 40/40 随文档提交，而不是丢字段让存储层重置。
+  assert.deepEqual(saved.payload.config.timeoutNotice, { main: 40, sub: 40 });
+});
