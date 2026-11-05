@@ -37,6 +37,7 @@ import {
 import {
   harnessAnswerForQuestion,
   harnessQuestionText,
+  questionNoticeFieldsText,
   validHarnessQuestion,
 } from '../shared/harness-question.mjs';
 import { HarnessApprovalQueue } from '../shared/harness-approval.mjs';
@@ -7271,6 +7272,8 @@ export class FeishuHarnessBridge {
         index,
         total: pending.questions.length,
         resolvedText,
+        // 事件通知呈现的字段块原样保留（无上下文时为 null，卡不变）。
+        noticeFields: questionNoticeFieldsText(pending.interaction),
       }));
     }
     await this.#send(event.message.chat_id, resolvedText, { replyTo: event.message.message_id }).catch(() => undefined);
@@ -7302,6 +7305,8 @@ export class FeishuHarnessBridge {
       chosen: answerText,
       index: answeredIndex,
       total: pending.questions.length,
+      // 事件通知呈现的字段块在已答回执上原样保留（无上下文时为 null）。
+      noticeFields: questionNoticeFieldsText(pending.interaction),
     });
     const patchAnsweredCard = () => this.#patchCardMessage(
       pending.chatId,
@@ -7661,6 +7666,16 @@ export class FeishuHarnessBridge {
     // 评审补充（#162）：每次呈现先重置——本题走文本路径（或卡片回退到文本）
     // 时不得沿用上一题的卡消息 id，否则后一题的回执会覆盖前一张已答卡。
     pending.questionCardMessageId = null;
+    // 事件通知的提问呈现（workspace-notifier 挂了 questionNotice 的
+    // interaction）：卡片置顶字段块、文本兜底前置同一段字段块；来源聊天等
+    // 其余呈现路径取不到 noticeFields，文案保持逐字不变。
+    const noticeFields = questionNoticeFieldsText(pending.interaction);
+    const plainQuestionText = () => {
+      const body = harnessQuestionText(question, pending.index, pending.questions.length, {
+        requiresMention: pending.requiresMention,
+      });
+      return noticeFields ? `${noticeFields}\n\n${body}` : body;
+    };
     if (interactive) {
       // Single-choice question with options: render each option as a button.
       messageId = await this.#sendCard(
@@ -7673,6 +7688,7 @@ export class FeishuHarnessBridge {
           options,
           index: pending.index,
           total: pending.questions.length,
+          ...(noticeFields ? { noticeFields } : {}),
         }),
         { key: pending.key, replyTo: pending.replyToMessageId, receiveIdType: pending.receiveIdType },
       ).then((sent) => {
@@ -7686,9 +7702,7 @@ export class FeishuHarnessBridge {
         if (pending.validate) await pending.validate();
         return this.#send(
           pending.chatId,
-          harnessQuestionText(question, pending.index, pending.questions.length, {
-            requiresMention: pending.requiresMention,
-          }),
+          plainQuestionText(),
           { replyTo: pending.replyToMessageId, receiveIdType: pending.receiveIdType },
         );
       });
@@ -7696,12 +7710,7 @@ export class FeishuHarnessBridge {
       // Multi-select or free-text questions keep the plain-text reply flow.
       messageId = await this.#send(
         pending.chatId,
-        harnessQuestionText(
-          question,
-          pending.index,
-          pending.questions.length,
-          { requiresMention: pending.requiresMention },
-        ),
+        plainQuestionText(),
         { replyTo: pending.replyToMessageId, receiveIdType: pending.receiveIdType },
       );
     }

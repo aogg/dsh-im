@@ -6,7 +6,7 @@ import { COMPETITIVE_APPROVAL_CHANNELS } from '../../src/channels/shared/harness
 import { t } from '../../src/channels/shared/i18n.mjs';
 import { validateModelOptions } from '../../src/channels/shared/model-setting.mjs';
 import { workspaceMatchesBinding } from '../../src/channels/shared/workspace-binding.mjs';
-import { harnessQuestionText } from '../../src/channels/shared/harness-question.mjs';
+import { harnessQuestionText, questionNoticeFieldsText } from '../../src/channels/shared/harness-question.mjs';
 import {
   normalizeNotificationActions,
   notificationActionFallbackLine,
@@ -183,7 +183,12 @@ function questionNoticeText(interaction) {
   const questions = Array.isArray(interaction?.payload?.questions) ? interaction.payload.questions : [];
   const first = questions[0];
   if (!first) return t('本会话有问题等待回答，请在桌面端回答。');
-  return harnessQuestionText(first, 0, questions.length, { hasButtons: false });
+  // 事件通知的提问兜底文本：工作区与首条提示词字段块前置（与完成通知字段
+  // 块同口径，见 harness-question.questionNoticeFieldsText）；interaction 不
+  // 携带该上下文（来源聊天等其余呈现路径）时保持原文一字不变。
+  const fields = questionNoticeFieldsText(interaction);
+  const body = harnessQuestionText(first, 0, questions.length, { hasButtons: false });
+  return fields ? `${fields}\n\n${body}` : body;
 }
 
 /**

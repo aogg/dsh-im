@@ -1698,9 +1698,13 @@ export function splitStepStreamCardBlocks(
  * A resolvedText replaces the buttons when an image ends the question flow.
  * Action: answer:<interactionId>:<optionLabel>
  */
-export function questionCard({ interactionId, header, question, detail, options, index, total, resolvedText }) {
+export function questionCard({ interactionId, header, question, detail, options, index, total, resolvedText, noticeFields }) {
   const elements = [];
   const progress = total > 1 ? `（${index + 1}/${total}）` : '';
+  // 事件通知的提问卡：工作区与首条提示词字段块置顶（与完成通知字段块同
+  // 口径，见 harness-question.questionNoticeFieldsText）；来源聊天等其余
+  // 呈现路径不带 noticeFields，卡片保持原样，一个元素都不多。
+  if (noticeFields) elements.push({ tag: 'div', text: markdown(String(noticeFields)) }, { tag: 'hr' });
   if (header) elements.push({ tag: 'div', text: markdown(String(header)) });
   const qText = typeof question === 'string' && question.trim() ? question : t('请输入你的回答。');
   elements.push({ tag: 'div', text: markdown(String(qText)) });
@@ -1742,9 +1746,12 @@ export function questionCard({ interactionId, header, question, detail, options,
  * 保留问题与选项文本、标注已选项、不渲染任何按钮（重复点击从根源消失）。
  * 与 questionCard 一样返回 JSON 字符串，调用方直接作为卡 content 使用。
  */
-export function answeredQuestionCard({ interactionId, header, question, detail, options, chosen, index, total }) {
+export function answeredQuestionCard({ interactionId, header, question, detail, options, chosen, index, total, noticeFields }) {
   const elements = [];
   const progress = total > 1 ? `（${index + 1}/${total}）` : '';
+  // 已答回执整卡替换原提问卡：事件通知呈现的字段块原样保留，不让工作区
+  // 与首条提示词在回答后从卡上消失。
+  if (noticeFields) elements.push({ tag: 'div', text: markdown(String(noticeFields)) }, { tag: 'hr' });
   if (header) elements.push({ tag: 'div', text: markdown(String(header)) });
   const qText = typeof question === 'string' && question.trim() ? question : t('请输入你的回答。');
   elements.push({ tag: 'div', text: markdown(String(qText)) });

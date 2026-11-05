@@ -975,7 +975,23 @@ export function createWorkspaceNotifier({
         pendingQuestions.add(sessionId);
         clearTimeoutTimer(sessionId);
       }
-      return deliveryService.presentWorkspaceQuestion(sessionId, workspace, interaction, options);
+      // 提问通知补齐与完成通知同口径的两类信息：工作区（与 completed 的
+      // workspaceLabel 同一个函数、同一份 entries）与该会话第一条用户提示词
+      // （firstPrompts，本进程内存；重启后为空，由展示层兜底显示「—」）。
+      // 全部是只读内存取值，不抛错；interaction 为非对象时原样透传，投递
+      // 链路任何一步都不因这里的取值而失败。
+      const enriched = interaction && typeof interaction === 'object'
+        ? {
+          ...interaction,
+          questionNotice: {
+            workspaceLabel: workspaceLabel(workspace, workspaceEntriesNow()),
+            firstPrompt: typeof sessionId === 'string' && sessionId
+              ? firstPrompts.get(sessionId) ?? null
+              : null,
+          },
+        }
+        : interaction;
+      return deliveryService.presentWorkspaceQuestion(sessionId, workspace, enriched, options);
     },
     async whenIdle() {
       while (tails.size > 0) await Promise.allSettled([...tails.values()]);

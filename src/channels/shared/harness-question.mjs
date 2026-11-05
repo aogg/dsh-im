@@ -16,6 +16,25 @@ export function validHarnessQuestion(question) {
       ))));
 }
 
+/**
+ * 事件通知「提问通知」的展示上下文：工作区与该会话第一条用户提示词。由
+ * 宿主 workspace-notifier 在向工作区通知目标呈现提问时挂到 interaction 上
+ * （`questionNotice`），来源聊天/会话同步等其余呈现路径不带这个键，因此
+ * 只有事件通知的提问卡会多出字段块。展示口径与完成通知字段块一致：
+ * `工作区：…` 在前、`首条提示词：…` 随后，取不到的值与 completed/failed/
+ * timeout 一样显示「—」。返回 null 表示 interaction 不携带该上下文，调用
+ * 方保持原样渲染（一个字节都不多）。
+ */
+export function questionNoticeFieldsText(interaction) {
+  const notice = interaction?.questionNotice;
+  if (!notice || typeof notice !== 'object' || Array.isArray(notice)) return null;
+  const workspace = nonEmptyString(notice.workspaceLabel);
+  const firstPrompt = nonEmptyString(notice.firstPrompt);
+  if (!workspace && !firstPrompt) return null;
+  const fallback = '—';
+  return `工作区：${workspace ?? fallback}\n首条提示词：${firstPrompt ?? fallback}`;
+}
+
 /** Render the question prompt. `hasButtons` only swaps the closing hint: the
  * numbered list stays, because a channel whose keyboard fails still answers by text.
  */
