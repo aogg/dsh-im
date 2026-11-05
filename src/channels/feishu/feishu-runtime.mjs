@@ -895,9 +895,23 @@ export class FeishuRuntime {
     if (styled) {
       let styledResponse = null;
       try {
-        styledResponse = await this.#createProactiveMessage(
+        const response = await this.#createProactiveMessage(
           receiveIdType, receiveId, 'interactive', styled, activeSignal,
         );
+        // 业务 code 非 0 同样是「样式卡被拒」：必须在这里（try 内）抛出，
+        // 才能落进下方 catch 走降级。恢复 ae043d28 原契约——其 dispatch()
+        // 就是把 code 非 0 检查放在 try 内抛 target-rejected；2d7652b6 重构
+        // 时把该检查挪出 try 且未声明，17ab55ac 合并解决冲突沿用后，HTTP
+        // 不报错、code 非 0 的拒绝不再触发裸卡降级，整条通知以
+        // target-rejected 丢失（5.8.9–5.8.11 线上回归）。
+        if (response?.code && response.code !== 0) {
+          const error = new Error(`Feishu proactive delivery failed: ${response.msg || response.code}`);
+          error.code = 'target-rejected';
+          throw error;
+        }
+        // 仅在样式卡确实被接受时记录；被拒路径 styledResponse 保持 null，
+        // 自然落到下方裸 markdown 单卡降级发送。
+        styledResponse = response;
       } catch (error) {
         // 样式卡被飞书拒绝/发送报错时降级重试裸 markdown 卡，保证通知不丢；
         // 信号已中止则直接交回调用方（不静默吞掉投递失败）。
