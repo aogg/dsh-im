@@ -19,6 +19,7 @@ import {
   botSettingsTabsForChannel,
 } from '../plugin-src/client/delivery-settings.js';
 import { en, setImTranslator } from '../plugin-src/client/i18n.js';
+import { MODEL_OPTIONS_GET_ENDPOINT } from '../plugin-src/client/model-options-settings.js';
 import { FEISHU_ENDPOINTS } from '../plugin-src/client/channels/feishu/api.js';
 import { BotCard as FeishuBotCard } from '../plugin-src/client/channels/feishu/index.js';
 import { AccountCard as WeixinAccountCard } from '../plugin-src/client/channels/weixin/index.js';
@@ -303,7 +304,8 @@ test('expanded card more settings opens a bot-scoped page and returns in place',
   assert.equal(settingsTab.props.tabIndex, 0);
   assert.equal(settingsTab.props['aria-controls'], settingsPanel.props.id);
   assert.equal(settingsPanel.props['aria-labelledby'], settingsTab.props.id);
-  assert.ok(settingsPanel.findByProps({ className: 'dim-botGeneralSettings' }));
+  // cdcdfceb 起通用页签新增的「可选模型」区块复用同一 class：至少命中通用设置区块。
+  assert.ok(settingsPanel.findAllByProps({ className: 'dim-botGeneralSettings' }).length >= 1);
   assert.equal(settingsPanel.findByType('select').props.value, 'queue');
   assert.equal(settingsPanel.findByType('select').props.disabled, false);
   await act(async () => {
@@ -328,7 +330,11 @@ test('expanded card more settings opens a bot-scoped page and returns in place',
   assert.equal(docsLink.props.target, '_blank');
   assert.equal(docsLink.props.rel, 'noopener noreferrer');
   assert.equal(page.findByType('code').props.children, 'wx_stable_bot');
+  // 页面打开即拉取可选模型目录（bot.model-options.get），随后才是投递目标列表。
   assert.deepEqual(deliveryCalls, [{
+    endpoint: MODEL_OPTIONS_GET_ENDPOINT,
+    payload: { botId: 'wx_stable_bot' },
+  }, {
     endpoint: DELIVERY_ENDPOINTS.list,
     payload: { botId: 'wx_stable_bot' },
   }]);
