@@ -221,7 +221,9 @@ function completedNotice({ label, title, sessionId, firstPrompt, prompt, started
  */
 function failureNotice({ label, title, sessionId, firstPrompt, prompt, startedAt, reason, severity = 'warning' }) {
   const kind = failureLabel(reason);
-  const detail = clip(reason?.error?.message, MAX_SUMMARY_LENGTH);
+  // 与 completed 正文同用防失控上限（ceiling），不再按 600 字符截断；
+  // 空值回落为「—」，保持与 clip 时代一致的缺省渲染。
+  const detail = ceiling(reason?.error?.message) || '—';
   return composeNotice({
     title: FAILURE_HEADERS[severity] ?? FAILURE_HEADERS.warning,
     severity,
