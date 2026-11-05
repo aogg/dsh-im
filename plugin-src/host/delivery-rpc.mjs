@@ -85,13 +85,24 @@ function validDraftTarget(value) {
     && isRecord(value.route);
 }
 
+function validTimeoutNotice(value) {
+  if (!isRecord(value) || Object.keys(value).some((key) => key !== 'main' && key !== 'sub')) return false;
+  return Object.values(value).every((minutes) => typeof minutes === 'number'
+    && Number.isInteger(minutes) && minutes >= 1 && minutes <= 10_080);
+}
+
 function validNotificationConfig(value) {
   if (!isRecord(value)) return false;
   const keys = Object.keys(value);
-  if (keys.some((key) => !['events', 'workspaces', 'directories', 'targets'].includes(key))) return false;
+  // 事件键与 timeoutNotice 与存储层 normalizeNotificationConfig 的 allowed set
+  // 保持同一份口径（shutdown/crash/timeout 为纯增量事件键）。
+  if (keys.some((key) => !['events', 'workspaces', 'directories', 'targets', 'timeoutNotice'].includes(key))) return false;
   const events = value.events;
-  if (!isRecord(events) || Object.keys(events).some((key) => !['completed', 'failed', 'question', 'startup'].includes(key))) return false;
+  if (!isRecord(events) || Object.keys(events).some((key) => ![
+    'completed', 'failed', 'question', 'startup', 'shutdown', 'crash', 'timeout',
+  ].includes(key))) return false;
   if (Object.values(events).some((enabled) => typeof enabled !== 'boolean')) return false;
+  if (value.timeoutNotice !== undefined && !validTimeoutNotice(value.timeoutNotice)) return false;
   for (const field of ['workspaces', 'directories']) {
     const list = value[field];
     if (list === undefined) continue;

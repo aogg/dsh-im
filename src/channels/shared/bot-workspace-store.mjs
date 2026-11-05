@@ -305,15 +305,51 @@ function normalizeNotificationPaths(value, field) {
 // never bump the document version. A persisted document missing either key
 // reads back as opted-in (`true`): a host that never had the choice must still
 // be covered by the stop/crash notices. Only an explicit `false` turns off.
-const NOTIFICATION_EVENTS = Object.freeze(['completed', 'failed', 'question', 'startup', 'shutdown', 'crash']);
+// 'timeout' is additive the same way and defaults to `false`: a bot that never
+// asked for session-timeout notices must not have timers armed (or notices
+// sent) for it. Its per-bot threshold lives in the additive top-level
+// `timeoutNotice` object ({ main, sub }, whole minutes) — a document without
+// the field reads back as the 40/40 default, and neither key bumps the
+// document version.
+const NOTIFICATION_EVENTS = Object.freeze(['completed', 'failed', 'question', 'startup', 'shutdown', 'crash', 'timeout']);
 /** Event keys that read back as `true` while absent from the persisted events. */
 const HOST_EVENTS_DEFAULT_TRUE = Object.freeze(new Set(['shutdown', 'crash']));
+
+/** 回合超时阈值的缺省分钟数（timeoutNotice 字段缺失或值为缺省时两边都用它）。 */
+export const DEFAULT_TIMEOUT_NOTICE_MINUTES = 40;
+/** timeoutNotice 分钟数的上限：一周（10080 分钟）。 */
+const TIMEOUT_NOTICE_MINUTES_MAX = 10_080;
+
+function normalizeTimeoutNoticeMinutes(value, field) {
+  if (value === undefined) return DEFAULT_TIMEOUT_NOTICE_MINUTES;
+  if (!Number.isInteger(value) || value < 1 || value > TIMEOUT_NOTICE_MINUTES_MAX) {
+    throw invalidWorkspaceConfig(field, 'invalid-notification');
+  }
+  return value;
+}
+
+function normalizeTimeoutNotice(value) {
+  if (value === undefined) {
+    return {
+      main: DEFAULT_TIMEOUT_NOTICE_MINUTES,
+      sub: DEFAULT_TIMEOUT_NOTICE_MINUTES,
+    };
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).some((key) => key !== 'main' && key !== 'sub')) {
+    throw invalidWorkspaceConfig('notification.timeoutNotice', 'invalid-notification');
+  }
+  return {
+    main: normalizeTimeoutNoticeMinutes(value.main, 'notification.timeoutNotice.main'),
+    sub: normalizeTimeoutNoticeMinutes(value.sub, 'notification.timeoutNotice.sub'),
+  };
+}
 
 function normalizeNotificationConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw invalidWorkspaceConfig('notification', 'invalid-notification');
   }
-  const allowed = new Set(['events', 'workspaces', 'directories', 'targets']);
+  const allowed = new Set(['events', 'workspaces', 'directories', 'targets', 'timeoutNotice']);
   if (Object.keys(value).some((key) => !allowed.has(key))) {
     throw invalidWorkspaceConfig('notification', 'invalid-notification');
   }
@@ -340,6 +376,7 @@ function normalizeNotificationConfig(value) {
     workspaces: normalizeNotificationPaths(value.workspaces, 'notification.workspaces'),
     directories: normalizeNotificationPaths(value.directories, 'notification.directories'),
     targets,
+    timeoutNotice: normalizeTimeoutNotice(value.timeoutNotice),
   };
 }
 

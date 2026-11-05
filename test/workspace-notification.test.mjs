@@ -37,14 +37,14 @@ test('notification config persists and reloads at the current document version',
     targets: ['tgt_one'],
   });
   assert.deepEqual(saved.events, {
-    completed: true, failed: false, question: true, startup: false, shutdown: true, crash: true,
+    completed: true, failed: false, question: true, startup: false, shutdown: true, crash: true, timeout: false,
   });
   assert.deepEqual(saved.workspaces, [workspace]);
 
   const document = JSON.parse(await readFile(path, 'utf8'));
   assert.equal(document.version, CURRENT_DOCUMENT_VERSION);
   assert.deepEqual(document.notifications['bot-a'].events, {
-    completed: true, failed: false, question: true, startup: false, shutdown: true, crash: true,
+    completed: true, failed: false, question: true, startup: false, shutdown: true, crash: true, timeout: false,
   });
 
   const reloaded = new BotWorkspaceStore(path, { defaultWorkspace: workspace });
@@ -353,7 +353,7 @@ test('shutdown and crash persist as additive host-level keys defaulting to true'
   });
   // 缺省补 true：shutdown/crash 是宿主级兜底通知，没选过的存量配置也要覆盖。
   assert.deepEqual(saved.events, {
-    completed: false, failed: false, question: false, startup: true, shutdown: true, crash: true,
+    completed: false, failed: false, question: false, startup: true, shutdown: true, crash: true, timeout: false,
   });
   const document = JSON.parse(await readFile(path, 'utf8'));
   assert.equal(document.version, CURRENT_DOCUMENT_VERSION, '纯增量键不 bump 文档版本');
@@ -367,7 +367,7 @@ test('shutdown and crash persist as additive host-level keys defaulting to true'
   const reloaded = new BotWorkspaceStore(path, { defaultWorkspace: workspace });
   await reloaded.load();
   assert.deepEqual(reloaded.notificationFor('bot-a').events, {
-    completed: false, failed: false, question: false, startup: false, shutdown: true, crash: true,
+    completed: false, failed: false, question: false, startup: false, shutdown: true, crash: true, timeout: false,
   });
 
   // 显式 false 才是关闭；未列入的键依旧整份拒绝。

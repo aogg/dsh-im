@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+
+import { DEFAULT_TIMEOUT_NOTICE_MINUTES } from '../../src/channels/shared/bot-workspace-store.mjs';
 import { normalizeDeliveryTarget } from './delivery-adapter.mjs';
 import { COMPETITIVE_APPROVAL_CHANNELS } from '../../src/channels/shared/harness-approval.mjs';
 import { t } from '../../src/channels/shared/i18n.mjs';
@@ -580,7 +582,9 @@ export class DeliveryService {
       botId: id,
       channel: adapter.channel,
       config: config ?? {
-        events: { completed: false, failed: false, question: false, startup: false },
+        events: {
+          completed: false, failed: false, question: false, startup: false, timeout: false,
+        },
         workspaces: [],
         directories: [],
         targets: [],
@@ -684,6 +688,48 @@ export class DeliveryService {
       }
     }
     return matches;
+  }
+
+  /**
+   * Effective session-timeout threshold in whole minutes for one workspace:
+   * the smallest `timeoutNotice` value among the bots that selected the
+   * `timeout` event for a binding containing `workspace`. `isSub` picks the
+   * subagent value (`true`) or the primary-session one (`false`); a config
+   * without the field falls back to the shared default. `null` means no bot
+   * listens for timeouts here — the caller must not arm a timer. Adapters
+   * that cannot answer stay silent, mirroring
+   * `listWorkspaceNotificationTargets`.
+   */
+  async timeoutNoticeMinutesFor(workspace, isSub = false) {
+    if (typeof workspace !== 'string' || !workspace) return null;
+    const field = isSub ? 'sub' : 'main';
+    let minutes = null;
+    for (const { adapter } of this.#adapters.values()) {
+      if (typeof adapter.listNotificationBots !== 'function') continue;
+      let botIds;
+      try {
+        botIds = await adapter.listNotificationBots();
+      } catch {
+        continue;
+      }
+      for (const botId of botIds) {
+        let config;
+        try {
+          config = await adapter.notificationConfig(botId);
+        } catch {
+          continue;
+        }
+        if (!config || config.events?.timeout !== true) continue;
+        if (!workspaceMatchesBinding(workspace, config)) continue;
+        const configured = config.timeoutNotice?.[field];
+        const candidate = typeof configured === 'number'
+          && Number.isInteger(configured) && configured >= 1
+          ? configured
+          : DEFAULT_TIMEOUT_NOTICE_MINUTES;
+        if (minutes === null || candidate < minutes) minutes = candidate;
+      }
+    }
+    return minutes;
   }
 
   /**

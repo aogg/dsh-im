@@ -149,6 +149,8 @@ const FAILURE_HEADERS = Object.freeze({
   warning: '⚠️[异常] 任务异常结束',
   info: 'ℹ️[信息] 任务已中断',
 });
+/** 会话超时通知的首行；通知标题是纯常量（与 completed/failed 同策略，不过 t()）。 */
+const TIMEOUT_HEADER = '⏰[超时] 会话运行超时';
 
 function workspaceLabel(workspace, entries) {
   const list = Array.isArray(entries) ? entries : [];
@@ -238,6 +240,28 @@ function failureNotice({ label, title, sessionId, firstPrompt, prompt, startedAt
   });
 }
 
+/**
+ * 会话超时通知（info，⏰[超时]）：字段块与 completed 同款式；子会话在字段块
+ * 最前面多一行「类型：子会话」。`minutes` 是本次实际生效的阈值（分钟）。
+ */
+function timeoutNotice({ label, title, sessionId, firstPrompt, prompt, startedAt, minutes, isSub }) {
+  return composeNotice({
+    title: TIMEOUT_HEADER,
+    severity: 'info',
+    header: [
+      ...(isSub ? ['类型：子会话'] : []),
+      `工作区：${label}`,
+      `会话：${title ?? '—'}`,
+      `Session ID：${sessionId ?? '—'}`,
+      `首条提示词：${firstPrompt ?? '—'}`,
+      `本条提示词：${prompt ?? '—'}`,
+      `时间：${formatLocalTime(Date.now())}`,
+      `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
+    ].join('\n'),
+    body: `已超过设定阈值（${minutes} 分钟）仍未结束，请留意任务进度。`,
+  });
+}
+
 /** 启动通知（info，🚀）：字段块只有时间。 */
 export function startupNotice(now = Date.now()) {
   return composeNotice({
@@ -320,6 +344,13 @@ function builtInNoticeButtons(event, { sessionId = null } = {}) {
       { id: 'retry', label: t('重试任务'), style: 'primary', kind: 'command', command: 'retry' },
       ...openSessionButton(sessionId),
       { id: 'status', label: t('状态'), kind: 'command', command: 'status' },
+    ];
+  }
+  if (event === 'timeout') {
+    // 超时通知没有可续跑的主操作（回合仍在运行）：状态 + 打开会话。
+    return [
+      { id: 'status', label: t('状态'), kind: 'command', command: 'status' },
+      ...openSessionButton(sessionId),
     ];
   }
   if (event === 'startup' || event === 'crash') {
@@ -637,6 +668,87 @@ export function createWorkspaceNotifier({
     }
   };
 
+  // ---- 会话超时通知（timeout 事件）----
+  // 每个会话每回合至多一条：turn/start 时按「勾选 timeout 且绑定命中该会话
+  // cwd 的机器人里最小的 timeoutNotice 值」安排一次性计时器（unref），到点
+  // 回合仍未结束才发。计时器只活在内存里：宿主重启即消失，且重启后不再有
+  // 旧回合的 state，天然不会补发陈旧通知。
+  const timeoutTimers = new Map();
+  // 提问挂起顺延：问题挂到聊天上等待用户回答的整段时间不计超时；同回合再
+  // 收到 user/message（append，回答或排队消息都算）时重新安排计时器。
+  const pendingQuestions = new Set();
+
+  const clearTimeoutTimer = (sessionId) => {
+    const timer = timeoutTimers.get(sessionId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    timeoutTimers.delete(sessionId);
+  };
+
+  const workspaceEntriesNow = () => {
+    if (typeof workspaceEntries !== 'function') return [];
+    try {
+      return workspaceEntries() ?? [];
+    } catch {
+      return [];
+    }
+  };
+
+  const fireTimeoutNotice = async (state, minutes) => {
+    const sessionId = state.sessionId;
+    if (closed || pendingQuestions.has(sessionId)) return;
+    // 到点时校验登记仍属同一回合：turn/end 已清 state、新回合已换 state、
+    // 提问挂起顺延中——都不发。state 是逐回合重建的对象，身份比较足够。
+    if (turns.get(sessionId) !== state) return;
+    const label = workspaceLabel(state.workspace, workspaceEntriesNow());
+    const title = sessionTitle(state.session);
+    const isSub = state.session?.header?.origin === 'subagent';
+    const notice = timeoutNotice({
+      label,
+      title,
+      sessionId: state.sessionId,
+      firstPrompt: firstPrompts.get(sessionId) ?? null,
+      prompt: state.prompt,
+      startedAt: state.startedAt,
+      minutes,
+      isSub,
+    });
+    await notify(state.session, state, 'timeout', notice.text, {
+      severity: 'info',
+      notice: { ...notice.notice, noticeId: randomUUID() },
+      title,
+      label,
+    });
+  };
+
+  const armTimeoutTimer = async (state) => {
+    const sessionId = state.sessionId;
+    clearTimeoutTimer(sessionId);
+    const workspace = state.workspace;
+    if (!workspace || typeof deliveryService?.timeoutNoticeMinutesFor !== 'function') return;
+    const isSub = state.session?.header?.origin === 'subagent';
+    let minutes;
+    try {
+      minutes = await deliveryService.timeoutNoticeMinutesFor(workspace, isSub);
+    } catch (error) {
+      logger.warn?.(`[dsh-im] ignored session-timeout lookup failure [${error?.code ?? error?.name}]`);
+      return;
+    }
+    if (closed || pendingQuestions.has(sessionId)) return;
+    if (turns.get(sessionId) !== state) return;
+    if (typeof minutes !== 'number' || !Number.isFinite(minutes) || minutes <= 0) return;
+    const timer = setTimeout(() => {
+      // 只处理仍然登记在册的那一次安排：被清理/替换过的计时器是陈旧的。
+      if (timeoutTimers.get(sessionId) !== timer) return;
+      timeoutTimers.delete(sessionId);
+      void fireTimeoutNotice(state, minutes).catch((error) => {
+        logger.warn?.(`[dsh-im] session-timeout notice failed [${error?.code ?? error?.name}]`);
+      });
+    }, minutes * 60_000);
+    timer?.unref?.();
+    timeoutTimers.set(sessionId, timer);
+  };
+
   const targetsFor = async (sessionId, workspace, event) => {
     const matches = await deliveryService.listWorkspaceNotificationTargets(workspace, event);
     if (matches.length === 0) return [];
@@ -683,9 +795,7 @@ export function createWorkspaceNotifier({
       );
       return;
     }
-    const entries = typeof workspaceEntries === 'function'
-      ? (() => { try { return workspaceEntries() ?? []; } catch { return []; } })()
-      : [];
+    const entries = workspaceEntriesNow();
     const workspaceLabelText = label ?? workspaceLabel(workspace, entries);
     // Provider buttons are collected once per notification, not once per
     // target: one fan-out is one user-visible notification (§4.6).
@@ -741,7 +851,7 @@ export function createWorkspaceNotifier({
     if (event.type === 'turn/start') {
       const turn = event.data?.turn;
       if (!Number.isSafeInteger(turn)) return;
-      turns.set(sessionId, {
+      const state = {
         sessionId,
         session,
         turn,
@@ -751,7 +861,12 @@ export function createWorkspaceNotifier({
         startedAt: Date.now(),
         prompt: null,
         assistant: new AssistantTextAccumulator(),
-      });
+      };
+      turns.set(sessionId, state);
+      // 会话超时通知：本回合的一次性计时器。无工作区、无勾选 timeout 的绑定
+      // 机器人或查询失败时不安排（查询失败只 warn 一条）。await 让同一会话
+      // 的事件链保持有序：turn/end 一定在安排落定之后才清理计时器。
+      await armTimeoutTimer(state);
       return;
     }
     const state = turns.get(sessionId);
@@ -767,6 +882,9 @@ export function createWorkspaceNotifier({
       rememberFirstPrompt(sessionId, event);
       const prompt = promptTextOf(event);
       if (prompt) state.prompt = clip(prompt, MAX_PROMPT_LENGTH);
+      // 提问挂起顺延的另一半：挂起期间问题被回答（或排队消息进来）后，同
+      // 回合又有了新输入，超时计数从当前生效时长重新起算。
+      if (pendingQuestions.delete(sessionId)) await armTimeoutTimer(state);
       return;
     }
     if (event.type === 'assistant/message') {
@@ -778,13 +896,13 @@ export function createWorkspaceNotifier({
     }
     if (event.type !== 'turn/end' || event.data?.turn !== state.turn) return;
     turns.delete(sessionId);
+    clearTimeoutTimer(sessionId);
+    pendingQuestions.delete(sessionId);
     if (!state.workspace) return;
     if (state.session?.header?.origin === 'subagent') return;
     const title = sessionTitle(state.session);
     const reason = event.data?.reason;
-    const entries = typeof workspaceEntries === 'function'
-      ? (() => { try { return workspaceEntries() ?? []; } catch { return []; } })()
-      : [];
+    const entries = workspaceEntriesNow();
     const label = workspaceLabel(state.workspace, entries);
     const context = {
       label,
@@ -848,6 +966,13 @@ export function createWorkspaceNotifier({
     enqueue,
     async presentQuestion(sessionId, workspace, interaction, options = {}) {
       if (closed || !workspace) return false;
+      // 提问挂起顺延：问题挂出去等用户回答的整段时间不计超时，先清掉本回合
+      // 的计时器；用户作答或新消息进来时（processEvent 的 user/message 分支）
+      // 再按当前生效时长重新安排。
+      if (sessionId) {
+        pendingQuestions.add(sessionId);
+        clearTimeoutTimer(sessionId);
+      }
       return deliveryService.presentWorkspaceQuestion(sessionId, workspace, interaction, options);
     },
     async whenIdle() {
@@ -856,6 +981,9 @@ export function createWorkspaceNotifier({
     close() {
       closed = true;
       turns.clear();
+      for (const timer of timeoutTimers.values()) clearTimeout(timer);
+      timeoutTimers.clear();
+      pendingQuestions.clear();
     },
     inputOrigin,
   });
