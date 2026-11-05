@@ -156,3 +156,54 @@ test('notification.set accepts the startup event key and still rejects unknown k
   assert.equal(rejected.ok, false);
   assert.equal(rejected.error.code, 'bad-request');
 });
+
+test('notification.set accepts timeoutNotice with the timeout key and rejects invalid minutes', async () => {
+  const { service } = serviceFixture();
+  const setCalls = [];
+  service.setNotification = async (botId, config) => {
+    setCalls.push(config);
+    return { saved: true };
+  };
+  const handle = createDeliveryRpcHandler(service);
+  const config = {
+    events: {
+      completed: false, failed: false, question: false,
+      timeout: true, startup: false, shutdown: false, crash: false,
+    },
+    workspaces: [],
+    directories: [],
+    targets: [],
+    timeoutNotice: { main: 1, sub: 10_080 },
+  };
+  const accepted = await handle('notification.set', { botId: 'bot_one', config });
+  assert.equal(accepted.ok, true, '合法 timeoutNotice 与 timeout 事件键放行');
+  assert.deepEqual(setCalls[0], config, '放行的配置原样转发给 service');
+
+  // 部分字段也放行：缺省键由存储层补默认（RPC 与 store 同一份 allowed 口径）。
+  assert.equal((await handle('notification.set', {
+    botId: 'bot_one',
+    config: { events: { timeout: true }, timeoutNotice: { main: 70 } },
+  })).ok, true);
+
+  // 非法值整单拒绝：0、超上限、小数、多余键、字符串、数组。
+  for (const badTimeoutNotice of [
+    { main: 0, sub: 40 },
+    { main: 40, sub: 10_081 },
+    { main: 1.5 },
+    { main: 40, extra: 1 },
+    '40',
+    [],
+  ]) {
+    const rejected = await handle('notification.set', {
+      botId: 'bot_one',
+      config: { events: { timeout: true }, timeoutNotice: badTimeoutNotice },
+    });
+    assert.equal(rejected.ok, false, `timeoutNotice ${JSON.stringify(badTimeoutNotice)} 应整单拒绝`);
+    assert.equal(rejected.error.code, 'bad-request');
+  }
+  assert.equal((await handle('notification.set', {
+    botId: 'bot_one',
+    config: { events: { timeout: true, done: true } },
+  })).error.code, 'bad-request', '未知事件键依旧拒绝');
+  assert.equal(setCalls.length, 2, '被拒绝的请求不会触达 service');
+});

@@ -1022,3 +1022,87 @@ test('a non-object archive attachment behaves like no archive', async () => {
   assert.equal(service.rememberConversationSession('bot_one', 'feishu', 'p2p:ou_user', 'session-1'), false);
   assert.equal(calls.presented.length, 0);
 });
+
+// ── 会话超时阈值查询（timeoutNoticeMinutesFor）──────────────────────────────
+
+function notificationAdapter(channel, notificationFor, { listNotificationBots } = {}) {
+  return createDeliveryAdapter({
+    channel,
+    workspaces: {
+      has: () => true,
+      listBotIds: () => ['bot_one', 'bot_two'],
+      ...(listNotificationBots ? { listNotificationBots } : { listNotificationBots: () => ['bot_one', 'bot_two'] }),
+      notificationFor,
+      listDeliveryTargets: () => [],
+      listSessionSyncTargets: () => [],
+      listDsBotBindings: () => [],
+      dsBotConversationKeys: () => [],
+    },
+    coreController: {
+      async sendProactiveText(...args) { return { sent: true, args }; },
+    },
+    stateFor: async () => ({ snapshot: () => ({ sessions: {} }) }),
+  });
+}
+
+test('timeoutNoticeMinutesFor returns the smallest opted-in threshold per audience', async () => {
+  const service = createDeliveryService();
+  // bot_one 精确绑定 demo，bot_two 用目录绑定覆盖 demo：主/子阈值各不同。
+  service.registerAdapter(notificationAdapter('telegram', (botId) => ({
+    events: { timeout: true },
+    workspaces: botId === 'bot_one' ? ['/code/www/demo'] : [],
+    directories: botId === 'bot_two' ? ['/code/www'] : [],
+    targets: [],
+    timeoutNotice: botId === 'bot_one' ? { main: 90, sub: 20 } : { main: 45, sub: 70 },
+  })));
+  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', false), 45,
+    '主会话取命中机器人 main 字段的最小值');
+  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', true), 20,
+    '子会话取命中机器人 sub 字段的最小值');
+});
+
+test('timeoutNoticeMinutesFor falls back to the default and reports null without listeners', async () => {
+  const service = createDeliveryService();
+  // 勾选 timeout 但没有 timeoutNotice 字段：读回共享默认 40（两侧同口径）。
+  service.registerAdapter(notificationAdapter('telegram', () => ({
+    events: { timeout: true },
+    workspaces: ['/code/www/demo'],
+    targets: [],
+  })));
+  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', false), 40);
+  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', true), 40);
+  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/other', false), null,
+    '未绑定路径没有监听者');
+
+  // 未勾选 timeout 的绑定不参与最小值计算。
+  service.registerAdapter(notificationAdapter('slack', () => ({
+    events: { completed: true },
+    workspaces: ['/code/www/demo'],
+    targets: [],
+    timeoutNotice: { main: 5, sub: 5 },
+  })));
+  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', false), 40,
+    '未勾选 timeout 的机器人不拉低阈值');
+});
+
+test('timeoutNoticeMinutesFor skips broken adapters and rejects unusable workspaces', async () => {
+  const service = createDeliveryService();
+  // notificationFor 抛错：该机器人静默跳过，查询整体返回 null 而不是抛出。
+  service.registerAdapter(notificationAdapter('telegram', () => {
+    throw Object.assign(new Error('store closed'), { code: 'store-closed' });
+  }));
+  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', false), null);
+
+  // listNotificationBots 抛错：整个 adapter 静默跳过。
+  const brokenBots = createDeliveryService();
+  brokenBots.registerAdapter(notificationAdapter('slack', () => ({
+    events: { timeout: true },
+    workspaces: ['/code/www/demo'],
+    targets: [],
+  }), { listNotificationBots: () => { throw new Error('bot list down'); } }));
+  assert.equal(await brokenBots.timeoutNoticeMinutesFor('/code/www/demo', true), null);
+
+  // 非字符串或空工作区：直接 null，不发生查询。
+  assert.equal(await service.timeoutNoticeMinutesFor('', false), null);
+  assert.equal(await service.timeoutNoticeMinutesFor(undefined, true), null);
+});
