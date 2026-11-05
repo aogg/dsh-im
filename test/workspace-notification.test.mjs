@@ -1305,3 +1305,111 @@ test('close() clears every armed timeout timer', async (t) => {
   await flushAsync();
   assert.equal(delivered.length, 0);
 });
+
+// ── 提问通知补字段（questionNotice）────────────────────────────────────────
+// presentQuestion() 向工作区通知目标呈现提问前，给 interaction 挂只读展示上
+// 下文 questionNotice { workspaceLabel, firstPrompt }；mock 服务从 delivered
+// 里以 { question: true, args } 记录投递参数，args[2] 即 enrichment 后的
+// interaction。
+
+function lastPresentedQuestion(delivered) {
+  return delivered.filter((entry) => entry.question).at(-1);
+}
+
+test('question notice derives its workspace label through the same call as completed', async () => {
+  const delivered = [];
+  const { notifier } = harness({
+    workspace: '/code/www/demo',
+    delivered,
+    workspaceEntries: () => [{ path: '/code/www/demo', title: '演示工作区' }],
+  });
+  // 完成通知的字段行是同一 workspaceLabel(workspace, entries) 的输出基准。
+  await runTurn(notifier, SESSION);
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0].text, /工作区：演示工作区（\/code\/www\/demo）/u);
+
+  const interaction = { id: 'question-1', questions: [{ id: 'q1', question: '继续吗？', options: [] }] };
+  await notifier.presentQuestion(SESSION.id, '/code/www/demo', interaction, {});
+  const presented = lastPresentedQuestion(delivered);
+  assert.equal(presented.args[0], SESSION.id);
+  assert.equal(presented.args[1], '/code/www/demo');
+  assert.equal(presented.args[2].questionNotice.workspaceLabel, '演示工作区（/code/www/demo）');
+  // 只读投影：原 interaction 不被就地修改。
+  assert.equal(Object.hasOwn(interaction, 'questionNotice'), false);
+});
+
+test('a fresh session question carries the current prompt as its first prompt', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'user/message',
+    surfaceOp: 'append',
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: '部署前先跑一遍全量测试吗？' }] },
+  }, 'im');
+  await notifier.whenIdle();
+  await notifier.presentQuestion(SESSION.id, '/code/www/demo', {
+    id: 'question-1', questions: [{ id: 'q1', question: '选个部署目录', options: [] }],
+  }, {});
+  const presented = lastPresentedQuestion(delivered);
+  assert.equal(presented.args[2].questionNotice.firstPrompt, '部署前先跑一遍全量测试吗？');
+});
+
+test('a multi-turn session question still shows the opening prompt, not the latest one', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'user/message',
+    surfaceOp: 'append',
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: '开场先看下构建状态' }] },
+  }, 'im');
+  await notifier.whenIdle();
+  // 同会话第二轮：提问被回答后的新输入不得覆盖首条提示词。
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'user/message',
+    surfaceOp: 'append',
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: '第二步：继续部署' }] },
+  }, 'im');
+  await notifier.whenIdle();
+  await notifier.presentQuestion(SESSION.id, '/code/www/demo', {
+    id: 'question-2', questions: [{ id: 'q2', question: '回滚还是继续？', options: [] }],
+  }, {});
+  const presented = lastPresentedQuestion(delivered);
+  assert.equal(presented.args[2].questionNotice.firstPrompt, '开场先看下构建状态');
+});
+
+test('the first prompt rides the existing 120-character notifier clip', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'user/message',
+    surfaceOp: 'append',
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text: '详'.repeat(130) }] },
+  }, 'im');
+  await notifier.whenIdle();
+  await notifier.presentQuestion(SESSION.id, '/code/www/demo', {
+    id: 'question-1', questions: [{ id: 'q1', question: '继续吗？', options: [] }],
+  }, {});
+  const presented = lastPresentedQuestion(delivered);
+  assert.equal(presented.args[2].questionNotice.firstPrompt, `${'详'.repeat(120)}…`);
+});
+
+test('an empty in-memory prompt table (host restart) never throws and falls back', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  // 不灌任何事件：模拟宿主重启后的空内存表，提问呈现照常完成。
+  await notifier.presentQuestion(SESSION.id, '/code/www/demo', {
+    id: 'question-1', questions: [{ id: 'q1', question: '继续吗？', options: [] }],
+  }, {});
+  const presented = lastPresentedQuestion(delivered);
+  // firstPrompt 为 null 走展示层兜底（「—」）；工作区标签回落 basename。
+  assert.deepEqual(presented.args[2].questionNotice, {
+    workspaceLabel: 'demo（/code/www/demo）',
+    firstPrompt: null,
+  });
+  // interaction 为非对象时原样透传，不挂 questionNotice。
+  await notifier.presentQuestion(SESSION.id, '/code/www/demo', null, {});
+  assert.equal(lastPresentedQuestion(delivered).args[2], null);
+});

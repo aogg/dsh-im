@@ -1360,3 +1360,66 @@ test('the running sessions card degrades and stays empty without rows', () => {
     assert.equal(buttons(card).some((button) => button.behaviors[0].value.action === 'running'), false);
   }
 });
+
+// ── 事件通知提问卡补字段（noticeFields）──────────────────────────────────
+// 字段块与完成通知字段行同口径（harness-question.questionNoticeFieldsText 的
+// 输出）：`工作区：…\n首条提示词：…` 两行置顶，后跟分隔线。
+
+const NOTICE_FIELDS = '工作区：演示工作区（/code/www/demo）\n首条提示词：部署前先跑测试吗？';
+
+test('事件通知提问卡：noticeFields 字段块与分隔线置顶', () => {
+  const card = JSON.parse(questionCard({
+    interactionId: 'i-notice', header: '部署确认', question: '继续部署吗？',
+    options: [{ label: '继续' }, { label: '取消' }], index: 0, total: 1, noticeFields: NOTICE_FIELDS,
+  }));
+  const elements = card.body.elements;
+  assert.match(elements[0].text.content, /^工作区：演示工作区（\/code\/www\/demo）\n首条提示词：部署前先跑测试吗？$/u);
+  assert.equal(elements[0].text.tag, 'lark_md');
+  assert.equal(elements[1].tag, 'hr', '字段块后必须紧跟分隔线');
+  // 置顶：header、问题、选项按钮都排在字段块之后。
+  assert.equal(elements[2].text.content, '部署确认');
+  assert.equal(card.header.title.content, '❓ 请补充信息');
+  // 既有元素一个不少：逐项按钮与自定义答案入口保持原样。
+  assert.deepEqual(buttons(card).map((entry) => entry.behaviors[0].value.action), [
+    'answer:i-notice:0:继续', 'answer:i-notice:0:取消', 'answerCustom:i-notice:0',
+  ]);
+});
+
+test('事件通知回归对照：不带 noticeFields 的提问卡与改动前一致（仅前置两元素）', () => {
+  const args = {
+    interactionId: 'i-regression', header: '部署确认', question: '继续部署吗？',
+    options: [{ label: '继续' }, { label: '取消' }], index: 0, total: 1,
+  };
+  const without = JSON.parse(questionCard(args));
+  const withNotice = JSON.parse(questionCard({ ...args, noticeFields: NOTICE_FIELDS }));
+
+  // 无上下文的卡一个元素都不多，也不出现任何字段行。
+  assert.equal(JSON.stringify(without).includes('工作区：'), false, '不得出现工作区字段行');
+  assert.equal(JSON.stringify(without).includes('首条提示词：'), false, '不得出现首条提示词字段行');
+  // 字段块与分隔线是仅有的差异：其余元素逐个保持原样、顺序不变。
+  assert.deepEqual(withNotice.body.elements.slice(2), without.body.elements);
+  assert.equal(withNotice.body.elements[1].tag, 'hr');
+  assert.deepEqual(withNotice.header, without.header);
+});
+
+test('已答回执卡：noticeFields 字段块仍在且置顶；无上下文时保持原样', () => {
+  const withNotice = JSON.parse(answeredQuestionCard({
+    interactionId: 'i-notice', header: '部署确认', question: '继续部署吗？',
+    options: [{ label: '继续' }, { label: '取消' }], chosen: '继续', index: 0, total: 1,
+    noticeFields: NOTICE_FIELDS,
+  }));
+  const elements = withNotice.body.elements;
+  // 回答后整卡替换，字段块不得从卡上消失。
+  assert.match(elements[0].text.content, /^工作区：演示工作区（\/code\/www\/demo）\n首条提示词：部署前先跑测试吗？$/u);
+  assert.equal(elements[1].tag, 'hr');
+  assert.equal(elements[2].text.content, '部署确认');
+  assert.match(JSON.stringify(withNotice), /✅ 已选择：继续/u);
+  assert.equal(withNotice.header.title.content, '✅ 已回答');
+
+  const without = JSON.parse(answeredQuestionCard({
+    interactionId: 'i-notice', header: '部署确认', question: '继续部署吗？',
+    options: [{ label: '继续' }, { label: '取消' }], chosen: '继续', index: 0, total: 1,
+  }));
+  assert.equal(JSON.stringify(without).includes('工作区：'), false);
+  assert.equal(JSON.stringify(without).includes('首条提示词：'), false);
+});

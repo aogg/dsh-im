@@ -3,6 +3,7 @@ import test from 'node:test';
 
 import { createDeliveryAdapter } from '../plugin-src/host/delivery-adapter.mjs';
 import { t } from '../src/channels/shared/i18n.mjs';
+import { harnessQuestionText } from '../src/channels/shared/harness-question.mjs';
 import { createNotificationActionProviders } from '../plugin-src/host/notification-action-providers.mjs';
 import { createDeliveryService } from '../plugin-src/host/delivery-service.mjs';
 
@@ -1105,4 +1106,65 @@ test('timeoutNoticeMinutesFor skips broken adapters and rejects unusable workspa
   // 非字符串或空工作区：直接 null，不发生查询。
   assert.equal(await service.timeoutNoticeMinutesFor('', false), null);
   assert.equal(await service.timeoutNoticeMinutesFor(undefined, true), null);
+});
+
+// ── 提问通知的纯文本兜底（questionNoticeText）────────────────────────────
+// 没有提问卡能力的渠道走 presentWorkspaceQuestion 的文本兜底：带 questionNotice
+// 时字段块前置为「字段块+空行+正文」；不带时输出与改动前逐字一致。
+
+function questionFallbackAdapter() {
+  const adapter = memoryAdapter();
+  // 故意不实现 presentNotificationQuestion：渠道没有提问卡能力，只能走纯文本。
+  Object.assign(adapter, {
+    listNotificationBots: () => ['bot_one'],
+    notificationConfig: () => ({
+      events: { question: true },
+      workspaces: ['/code/www/demo'],
+      targets: [],
+    }),
+  });
+  return adapter;
+}
+
+async function questionFallbackService() {
+  const service = createDeliveryService();
+  const adapter = questionFallbackAdapter();
+  service.registerAdapter(adapter);
+  await service.createTarget('bot_one', { targetId: 'tgt_q', kind: 'chat', route: { chatId: '42' } });
+  return { service, adapter };
+}
+
+test('workspace question text fallback prefixes the notice fields and keeps the body', async () => {
+  const { service, adapter } = await questionFallbackService();
+  const question = { id: 'q1', question: '继续部署吗？', options: [{ label: '继续' }, { label: '取消' }] };
+  const interaction = {
+    kind: 'question',
+    interactionId: 'i-fallback',
+    payload: { questions: [question] },
+    questionNotice: { workspaceLabel: '演示工作区（/code/www/demo）', firstPrompt: '部署前先跑测试吗？' },
+  };
+  assert.equal(await service.presentWorkspaceQuestion('session-1', '/code/www/demo', interaction), true);
+  assert.equal(adapter.sends.length, 1);
+  const body = harnessQuestionText(question, 0, 1, { hasButtons: false });
+  assert.equal(
+    adapter.sends[0][2],
+    `工作区：演示工作区（/code/www/demo）\n首条提示词：部署前先跑测试吗？\n\n${body}`,
+  );
+});
+
+test('workspace question text fallback stays byte-identical without questionNotice', async () => {
+  const { service, adapter } = await questionFallbackService();
+  const question = { id: 'q1', question: '继续部署吗？', options: [{ label: '继续' }, { label: '取消' }] };
+  // 改动前形态：正文就是 harnessQuestionText 的逐字输出，前后都不多一个字节。
+  await service.presentWorkspaceQuestion('session-1', '/code/www/demo', {
+    kind: 'question', interactionId: 'i-plain', payload: { questions: [question] },
+  });
+  assert.equal(adapter.sends[0][2], harnessQuestionText(question, 0, 1, { hasButtons: false }));
+
+  // 没有问题可发时保持桌面端兜底句，questionNotice 不泄漏进文本。
+  await service.presentWorkspaceQuestion('session-1', '/code/www/demo', {
+    kind: 'question', interactionId: 'i-empty', payload: { questions: [] },
+    questionNotice: { workspaceLabel: '演示工作区', firstPrompt: '开场那条' },
+  });
+  assert.equal(adapter.sends[1][2], t('本会话有问题等待回答，请在桌面端回答。'));
 });
