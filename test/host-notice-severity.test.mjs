@@ -168,7 +168,11 @@ test('completed turn: success notice, no banner, flat text keeps the legacy layo
   assert.equal(delivered.length, 1);
   const { text, options } = delivered[0];
   assert.equal(options.format, 'markdown');
-  assert.deepEqual(options.notice, {
+  // noticeId（通知实例 id，randomUUID 生成、同事件多目标共用）只断言形状；
+  // 其余字段保持逐字 deepEqual。
+  const { noticeId, ...notice } = options.notice;
+  assert.equal(typeof noticeId, 'string');
+  assert.deepEqual(notice, {
     title: '✅[完成] 任务完成',
     severity: 'success',
     header: expectedHeader({ firstPrompt: '实现登录', prompt: '实现登录' }),
@@ -194,7 +198,9 @@ test('failed turn keeps ⚠️[异常] and adds a warning banner with the error 
 
   assert.equal(delivered.length, 1);
   const { text, options } = delivered[0];
-  assert.deepEqual(options.notice, {
+  const { noticeId, ...notice } = options.notice;
+  assert.equal(typeof noticeId, 'string');
+  assert.deepEqual(notice, {
     title: '⚠️[异常] 任务异常结束',
     severity: 'warning',
     header: expectedHeader({ firstPrompt: '出错的提示', prompt: '出错的提示' }),
@@ -218,7 +224,9 @@ test('interrupted turn keeps ℹ️[信息] and stays outside the exception grou
 
   assert.equal(delivered.length, 1);
   const { text, options } = delivered[0];
-  assert.deepEqual(options.notice, {
+  const { noticeId, ...notice } = options.notice;
+  assert.equal(typeof noticeId, 'string');
+  assert.deepEqual(notice, {
     title: 'ℹ️[信息] 任务已中断',
     severity: 'info',
     header: expectedHeader({ firstPrompt: '会被中断', prompt: '会被中断' }),

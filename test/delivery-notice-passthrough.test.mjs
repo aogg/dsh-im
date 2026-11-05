@@ -119,11 +119,13 @@ test('a valid notice is normalized: unknown keys dropped and an empty banner omi
 
   await service.sendWorkspaceNotice(BOT_ID, TARGET, TEXT, { format: 'markdown', notice });
 
+  // noticeId 自 2d7652b6 起是合法透传字段；unexpected 这类 unknown 键仍被丢弃。
   assert.deepEqual(sends[0].options.notice, {
     title: 'ℹ️[信息] 任务已中断',
     severity: 'info',
     header: '工作区：demo（/code/www/demo）',
     body: '原因：interrupted',
+    noticeId: 'notice-1',
   });
   assert.equal(Object.hasOwn(sends[0].options.notice, 'banner'), false);
 });
