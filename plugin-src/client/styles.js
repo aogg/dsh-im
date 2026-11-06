@@ -688,6 +688,42 @@ const CSS = String.raw`
 .dim-botGeneralControl .dim-contextSwitch:disabled { opacity: .5; cursor: not-allowed; }
 .dim-botGeneralControl .dim-contextSwitch:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3370ff); outline-offset: 3px; }
 .dim-botGeneralActions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; padding-top: 16px; }
+/* Allowed models: provider-group cards with compact model rows. The provider
+   name is one step larger than the model name, rows are tighter than headers,
+   and groups start collapsed so a large catalog never paints a long list. */
+.dim-modelOptionsTools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.dim-modelOptionsSearch { flex: 1 1 180px; min-width: 0; height: 32px; padding: 0 12px; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 8px; color: var(--dsw-alias-label-primary, #1f2329); background: var(--dsw-alias-bg-layer-1, #fff); font: inherit; font-size: 13px; line-height: 20px; }
+.dim-modelOptionsSearch::placeholder { color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-modelOptionsSearch:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3370ff); outline-offset: 1px; }
+.dim-modelOptionsSearch:disabled { opacity: .5; cursor: not-allowed; }
+.dim-modelOptionsTools .dim-deliveryButton[aria-pressed="true"] { border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3370ff) 40%, var(--dsw-alias-border-l2, #dfe1e5)); color: var(--dsw-alias-state-business-primary, #3370ff); background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3370ff) 8%, var(--dsw-alias-bg-layer-1, #fff)); }
+.dim-modelProviderList { display: grid; gap: 6px; margin-top: 10px; }
+.dim-modelProviderItem { min-width: 0; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 10px; background: var(--dsw-alias-bg-layer-1, #fff); }
+.dim-modelProviderItem[data-open="true"] { border-color: var(--dsw-alias-border-l2, #dfe1e5); }
+.dim-modelProviderHeader { min-width: 0; display: flex; align-items: center; gap: 10px; padding: 8px 12px; }
+.dim-modelProviderToggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 0; border: 0; border-radius: 6px; color: inherit; background: transparent; font: inherit; text-align: left; cursor: pointer; }
+.dim-modelProviderToggle:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, #eef0f3); }
+.dim-modelProviderToggle:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3370ff); outline-offset: 2px; }
+.dim-modelProviderToggle:disabled { cursor: default; }
+.dim-modelProviderChevron { flex: none; color: var(--dsw-alias-label-tertiary, #8f959e); transition: transform .15s ease; }
+.dim-modelProviderName { min-width: 0; overflow: hidden; color: var(--dsw-alias-label-primary, #1f2329); font-size: 14px; line-height: 20px; font-weight: 620; text-overflow: ellipsis; white-space: nowrap; }
+.dim-modelProviderCount { flex: none; padding: 1px 7px; border-radius: 20px; color: var(--dsw-alias-label-tertiary, #8f959e); background: var(--dsw-alias-bg-module-platform, #f5f6f7); font-size: 11px; line-height: 16px; font-variant-numeric: tabular-nums; }
+.dim-modelProviderCount[data-state="all"] { color: var(--dsw-alias-state-business-primary, #3370ff); background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3370ff) 12%, var(--dsw-alias-bg-layer-1, #fff)); }
+.dim-modelProviderCount[data-state="partial"] { color: var(--dsw-alias-state-warn-primary, #d97706); background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #d97706) 12%, var(--dsw-alias-bg-layer-1, #fff)); }
+.dim-modelProviderBody { min-width: 0; display: grid; gap: 1px; padding: 0 8px 8px; }
+.dim-modelProviderEmpty { margin: 0; padding: 10px 4px; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 12px; line-height: 18px; }
+.dim-modelOptionRow { min-width: 0; display: flex; align-items: flex-start; gap: 8px; padding: 5px 8px; border-radius: 7px; cursor: pointer; }
+.dim-modelOptionRow:hover { background: var(--dsw-alias-interactive-bg-hover, #eef0f3); }
+.dim-modelOptionCheck { flex: none; width: 14px; height: 14px; margin: 2px 0 0; accent-color: var(--dsw-alias-state-business-primary, #3370ff); cursor: pointer; }
+.dim-modelOptionCheck:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3370ff); outline-offset: 2px; }
+.dim-modelOptionText { min-width: 0; display: grid; gap: 1px; }
+.dim-modelOptionName { color: var(--dsw-alias-label-primary, #1f2329); font-size: 13px; line-height: 18px; overflow-wrap: anywhere; }
+.dim-modelOptionMeta { overflow: hidden; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+.dim-modelMore { margin: 4px 0 0 8px; padding: 4px 8px; border: 0; border-radius: 6px; color: var(--dsw-alias-state-business-primary, #3370ff); background: transparent; font: inherit; font-size: 12px; line-height: 18px; cursor: pointer; }
+.dim-modelMore:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, #eef0f3); }
+.dim-modelMore:disabled { opacity: .5; cursor: not-allowed; }
+.dim-contextSwitch:indeterminate { border-color: var(--dsw-alias-state-business-primary, #3370ff); background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #3370ff) 42%, var(--dsw-alias-interactive-bg-hover, #eef0f3)); }
+.dim-contextSwitch:indeterminate::before { width: 9px; height: 3px; margin: 7px auto 0; border-radius: 2px; background: #fff; }
 .dim-generalSettingsPage { min-width: 0; display: grid; }
 .dim-generalSettingsHeader { min-width: 0; margin: 0 0 8px; }
 .dim-generalSettingsHeader h2 { margin: 0; color: var(--dsw-alias-label-primary, #1f2329); font-size: 18px; line-height: 25px; font-weight: 680; }
@@ -856,6 +892,10 @@ const CSS = String.raw`
   .dim-deliveryBotId > span { grid-column: 1 / -1; }
   .dim-targetActions .dim-deliveryButton { flex: 1 1 auto; }
   .dim-accessActions .dim-deliveryButton { width: 100%; }
+  .dim-modelOptionsSearch { flex-basis: 100%; }
+  .dim-modelOptionsTools .dim-deliveryButton { flex: 1 1 auto; }
+  .dim-modelProviderHeader { gap: 8px; padding: 7px 10px; }
+  .dim-modelProviderBody { padding: 0 4px 6px; }
   .dim-feishuGroupAuthorizationActions .dim-deliveryButton { flex: 1 1 auto; }
   .dim-directoryPickerBackdrop { padding: 10px; }
   .dim-directoryPicker { height: calc(100vh - 20px); min-height: 0; border-radius: 14px; }

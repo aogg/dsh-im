@@ -159,8 +159,9 @@ if (client.includes('settings.plugins.tab') || clientSources.includes('settings.
 // switch template reused for the bot override and channel default. The
 // notification settings add two ordinary checkbox templates (one per rendered
 // row shape: notification events and delivery-target recipients). Model
-// options settings adds two ordinary checkbox templates (bot selectable model
-// list, the 机器人可选模型列表 checkboxes).
+// options settings adds two checkbox-input templates — one provider switch that
+// also carries role="switch" for the provider-level toggle, one per-model row —
+// so it contributes two checkboxes and the only extra switch.
 const contextEditorSource = await readFile(resolve(root, 'plugin-src/client/context-enhancement.js'), 'utf8');
 const deliverySettingsSource = await readFile(resolve(root, 'plugin-src/client/delivery-settings.js'), 'utf8');
 const emailSettingsSource = await readFile(resolve(root, 'plugin-src/client/channels/email/index.js'), 'utf8');
@@ -190,8 +191,8 @@ if (/role:\s*["']switch|type:\s*["']checkbox/.test(otherClientSources)
   || (notificationSettingsSource.match(/type:\s*["']checkbox["']/g) ?? []).length !== 2
   || /role:\s*["']switch["']/u.test(notificationSettingsSource)
   || (modelOptionsSettingsSource.match(/type:\s*["']checkbox["']/g) ?? []).length !== 2
-  || /role:\s*["']switch["']/u.test(modelOptionsSettingsSource)
-  || (client.match(/role:\s*["']switch["']/g) ?? []).length !== 3
+  || (modelOptionsSettingsSource.match(/role:\s*["']switch["']/g) ?? []).length !== 1
+  || (client.match(/role:\s*["']switch["']/g) ?? []).length !== 4
   || (client.match(/type:\s*["']checkbox["']/g) ?? []).length !== 11) {
   throw new Error('checkable inputs must be limited to context enhancement, Session sync, email settings, Telegram thinking traces, Feishu panel settings, conversation-directory settings, and notification settings');
 }

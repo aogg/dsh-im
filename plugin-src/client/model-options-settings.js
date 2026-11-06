@@ -10,6 +10,10 @@ import { h, localizeText, localizeTemplate } from './i18n.js';
 export const MODEL_OPTIONS_GET_ENDPOINT = 'bot.model-options.get';
 export const MODEL_OPTIONS_SET_ENDPOINT = 'bot.model-options.set';
 
+// 单个提供商展开后先渲染这么多模型，其余按需「显示更多」。目录可能有几百个
+// 模型，全部展开时也保持首屏节点数可控。
+const MODEL_ROWS_PAGE = 40;
+
 function unwrapRpcResult(result) {
   if (result?.ok === true) return result.value;
   if (result?.ok === false) {
@@ -20,11 +24,44 @@ function unwrapRpcResult(result) {
   return result;
 }
 
+function chevron(open) {
+  return h('svg', {
+    width: 14, height: 14, viewBox: '0 0 16 16', 'aria-hidden': true,
+    className: 'dim-modelProviderChevron',
+    style: open ? { transform: 'rotate(90deg)' } : undefined,
+  }, h('path', { d: 'm6 4 4 4-4 4', fill: 'none', stroke: 'currentColor', strokeWidth: 1.5 }));
+}
+
 /**
- * 机器人设置「通用」页签的「可选模型」区块：按 Provider 分组勾选该机器人
- * 允许使用的模型。未勾选任何模型 = 未配置 = 全部模型可见；保存经 delivery
- * RPC（bot.model-options.set）落到 bot workspace store，由服务端在所有模型
- * 入口强制生效。
+ * 提供商级开关：勾选 = 该提供商全部模型都可选，取消 = 该提供商全部不可选。
+ * 只选中了部分模型时置为 indeterminate，视觉上是「部分选中」；此时点击开关
+ * 会补齐成全部选中。原生 checkbox 的 indeterminate 只能经 ref 设置。
+ */
+function ProviderSwitch({ checked, mixed, disabled, label, onToggle }) {
+  const ref = React.useRef(null);
+  React.useEffect(() => {
+    if (ref.current) ref.current.indeterminate = Boolean(mixed);
+  }, [mixed]);
+  return h('input', {
+    ref,
+    type: 'checkbox',
+    role: 'switch',
+    className: 'dim-contextSwitch',
+    checked,
+    disabled,
+    'aria-label': label,
+    onChange: () => onToggle(),
+  });
+}
+
+/**
+ * 机器人设置「通用」页签的「可选模型」区块：按 Provider 分组，提供商级开关
+ * 一键放行/排除整个提供商，组内仍可逐个勾选。未勾选任何模型 = 未配置 = 全部
+ * 模型可见；保存经 delivery RPC（bot.model-options.set）落到 bot workspace
+ * store，由服务端在所有模型入口强制生效。
+ *
+ * 提供商组默认收起（只渲染组头和计数），需要时展开；搜索、只看已选会自动
+ * 平铺匹配结果，避免模型很多时把设置页拉成一条长列表。
  */
 export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved }) {
   const sections = React.useMemo(() => {
@@ -51,6 +88,10 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
   const [error, setError] = React.useState(null);
   const [feedback, setFeedback] = React.useState(null);
   const [saving, setSaving] = React.useState(false);
+  const [query, setQuery] = React.useState('');
+  const [expanded, setExpanded] = React.useState(() => new Set());
+  const [revealed, setRevealed] = React.useState(() => new Set());
+  const [selectedOnly, setSelectedOnly] = React.useState(false);
 
   React.useEffect(() => {
     mounted.current = true;
@@ -102,6 +143,11 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
     void load();
   }, [load, rpcCall]);
 
+  // 搜索或「只看已选」会改变可见集合，之前「显示更多」的展开量不再适用。
+  React.useEffect(() => {
+    setRevealed(new Set());
+  }, [query, selectedOnly]);
+
   const dirty = React.useMemo(() => {
     if (!selected || !savedModels) return false;
     if (selected.size !== savedModels.length) return true;
@@ -119,17 +165,35 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
     setFeedback(null);
   };
 
-  const toggleGroup = (group, checked) => {
+  const groupSelection = (group) => {
+    const count = group.models.reduce((total, model) => (
+      selected?.has(model.id) ? total + 1 : total), 0);
+    return { count, all: group.models.length > 0 && count === group.models.length };
+  };
+
+  const toggleGroup = (group) => {
     setSelected((current) => {
       if (!current) return current;
+      const count = group.models.reduce((total, model) => (
+        current.has(model.id) ? total + 1 : total), 0);
       const next = new Set(current);
-      for (const model of group.models) {
-        if (checked) next.add(model.id);
-        else next.delete(model.id);
+      if (count === group.models.length) {
+        for (const model of group.models) next.delete(model.id);
+      } else {
+        for (const model of group.models) next.add(model.id);
       }
       return next;
     });
     setFeedback(null);
+  };
+
+  const toggleExpanded = (id) => {
+    setExpanded((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   };
 
   const save = async () => {
@@ -138,9 +202,14 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
     setError(null);
     setFeedback(null);
     try {
+      // 目录顺序即各模型入口的展示顺序：先按目录顺序，目录里没有的（配置时
+      // 目录缺失）保持在末尾，避免全选/开关切换后顺序随机。
+      const known = allIds.filter((id) => selected.has(id));
+      const knownSet = new Set(known);
+      const models = [...known, ...[...selected].filter((id) => !knownSet.has(id))];
       const value = unwrapRpcResult(await rpcCall(MODEL_OPTIONS_SET_ENDPOINT, {
         botId: account.botId,
-        models: [...selected],
+        models,
       }));
       if (!mounted.current) return;
       const saved = normalizeModelOptions(value?.models);
@@ -158,6 +227,31 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
       if (mounted.current) setSaving(false);
     }
   };
+
+  const normalizedQuery = query.trim().toLowerCase();
+  const filtering = normalizedQuery !== '' || selectedOnly;
+
+  // 可见提供商/模型：搜索命中提供商名时展示整组，只命中模型时展示命中的模型；
+  // 「只看已选」只保留有勾选的提供商与勾选中的模型。
+  const visibleGroups = React.useMemo(() => {
+    const matched = [];
+    for (const group of sections) {
+      const nameHit = normalizedQuery !== ''
+        && (group.name.toLowerCase().includes(normalizedQuery)
+          || group.id.toLowerCase().includes(normalizedQuery));
+      let models = group.models;
+      if (normalizedQuery !== '' && !nameHit) {
+        models = models.filter((model) => model.id.toLowerCase().includes(normalizedQuery)
+          || model.name.toLowerCase().includes(normalizedQuery)
+          || model.description.toLowerCase().includes(normalizedQuery));
+      }
+      if (selectedOnly) models = models.filter((model) => selected?.has(model.id));
+      if (normalizedQuery !== '' && !nameHit && models.length === 0) continue;
+      if (selectedOnly && models.length === 0) continue;
+      matched.push({ id: group.id, name: group.name, models, nameHit });
+    }
+    return matched;
+  }, [sections, normalizedQuery, selectedOnly, selected]);
 
   if (phase === 'loading') {
     return h('section', { className: 'dim-botGeneralSettings', 'aria-busy': 'true' },
@@ -178,7 +272,18 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
 
   const selectedCount = selected ? selected.size : 0;
   const configured = savedModels !== null && savedModels.length > 0;
-  const groupsSelected = (group) => group.models.filter((model) => selected.has(model.id)).length;
+  const allExpanded = visibleGroups.length > 0
+    && visibleGroups.every((group) => expanded.has(group.id));
+  const toggleAllExpanded = () => {
+    setExpanded(allExpanded
+      ? new Set()
+      : new Set(visibleGroups.map((group) => group.id)));
+  };
+  const isOpen = (group) => filtering || expanded.has(group.id);
+  const visibleModels = (group) => {
+    if (!isOpen(group)) return [];
+    return revealed.has(group.id) ? group.models : group.models.slice(0, MODEL_ROWS_PAGE);
+  };
 
   return h('section', {
     className: 'dim-botGeneralSettings',
@@ -219,35 +324,102 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
       }, saving ? localizeText('正在保存…') : localizeText('保存')))),
   allIds.length === 0
     ? h('p', { className: 'dim-targetFeedback' }, localizeText('暂未获取到模型目录；仍可清空配置恢复全部模型。'))
-    : sections.map((group) => {
-      const groupCount = groupsSelected(group);
-      return h('div', { key: group.id, className: 'dim-botGeneralList' },
-        h('div', { className: 'dim-modelGroupTitle' }, group.name),
-        h('div', { className: 'dim-botGeneralRow' },
-          h('label', { className: 'dim-botGeneralTitle' },
-            h('input', {
-              type: 'checkbox',
-              className: 'dim-contextSwitch',
-              checked: groupCount === group.models.length && group.models.length > 0,
+    : [
+      h('div', { className: 'dim-modelOptionsTools', key: 'tools' },
+        h('input', {
+          type: 'search',
+          className: 'dim-modelOptionsSearch',
+          value: query,
+          disabled: saving,
+          placeholder: localizeText('搜索模型或提供商'),
+          'aria-label': localizeText('搜索模型或提供商'),
+          onChange: (event) => setQuery(event.target.value),
+        }),
+        h('button', {
+          type: 'button',
+          className: 'dim-deliveryButton',
+          'aria-pressed': selectedOnly,
+          disabled: saving || selectedCount === 0,
+          onClick: () => setSelectedOnly((current) => !current),
+        }, localizeText(selectedOnly ? '查看全部' : '只看已选')),
+        h('button', {
+          type: 'button',
+          className: 'dim-deliveryButton',
+          disabled: saving || visibleGroups.length === 0,
+          onClick: toggleAllExpanded,
+          'aria-label': localizeText(allExpanded ? '收起全部' : '展开全部'),
+        }, localizeText(allExpanded ? '收起全部' : '展开全部'))),
+      h('div', { className: 'dim-modelProviderList', key: 'groups' },
+        visibleGroups.map((group) => {
+          const { count, all } = groupSelection(group);
+          const open = isOpen(group);
+          const countId = `dim-model-count-${group.id}`;
+          const bodyId = `dim-model-body-${group.id}`;
+          const models = visibleModels(group);
+          const rest = group.models.length - models.length;
+          return h('div', {
+            key: group.id,
+            className: 'dim-modelProviderItem',
+            'data-open': open ? 'true' : 'false',
+          },
+          h('div', { className: 'dim-modelProviderHeader' },
+            h(ProviderSwitch, {
+              checked: all,
+              mixed: count > 0 && !all,
               disabled: saving,
-              onChange: (event) => toggleGroup(group, event.target.checked),
-              'aria-label': localizeTemplate('全选{name}下的模型', { name: group.name }),
+              label: localizeTemplate('允许 {name} 的全部模型', { name: group.name }),
+              onToggle: () => toggleGroup(group),
             }),
-            ' ' + localizeText('全选')),
-          h('span', { className: 'dim-targetFeedback' }, `${groupCount}/${group.models.length}`)),
-        group.models.map((model) => h('div', { key: model.id, className: 'dim-botGeneralRow' },
-          h('label', { className: 'dim-botGeneralTitle' },
-            h('input', {
-              type: 'checkbox',
-              className: 'dim-contextSwitch',
-              checked: selected.has(model.id),
+            h('button', {
+              type: 'button',
+              className: 'dim-modelProviderToggle',
+              'aria-expanded': open,
+              'aria-controls': bodyId,
+              'aria-describedby': countId,
+              'aria-label': open
+                ? localizeTemplate('收起 {name} 的模型', { name: group.name })
+                : localizeTemplate('展开 {name} 的模型', { name: group.name }),
+              disabled: saving || filtering,
+              onClick: () => toggleExpanded(group.id),
+            },
+            h('span', { className: 'dim-modelProviderName' }, group.name),
+            h('span', {
+              id: countId,
+              className: 'dim-modelProviderCount',
+              'data-state': all ? 'all' : count > 0 ? 'partial' : 'none',
+              'aria-label': localizeTemplate('已选 {selected}/{total} 个模型', {
+                selected: String(count), total: String(group.models.length),
+              }),
+            }, `${count}/${group.models.length}`),
+            chevron(open))),
+          open ? h('div', { id: bodyId, className: 'dim-modelProviderBody' },
+            models.length === 0
+              ? h('p', { className: 'dim-modelProviderEmpty' }, localizeText('没有匹配的模型'))
+              : models.map((model) => h('label', { key: model.id, className: 'dim-modelOptionRow' },
+                h('input', {
+                  type: 'checkbox',
+                  className: 'dim-modelOptionCheck',
+                  checked: selected.has(model.id),
+                  disabled: saving,
+                  onChange: (event) => toggle(model.id, event.target.checked),
+                  'aria-label': localizeTemplate('选择模型{model}', { model: model.id }),
+                }),
+                h('span', { className: 'dim-modelOptionText' },
+                  h('span', { className: 'dim-modelOptionName' }, model.name),
+                  h('span', {
+                    className: 'dim-modelOptionMeta', title: model.description,
+                  }, model.description)))),
+            rest > 0 ? h('button', {
+              type: 'button',
+              className: 'dim-modelMore',
               disabled: saving,
-              onChange: (event) => toggle(model.id, event.target.checked),
-              'aria-label': localizeTemplate('选择模型{model}', { model: model.id }),
-            }),
-            ` ${model.name}`),
-          h('span', { className: 'dim-targetFeedback' }, model.description))));
-    }),
+              onClick: () => setRevealed((current) => new Set(current).add(group.id)),
+            }, localizeTemplate('显示更多（还有 {rest} 个）', { rest: String(rest) })) : null) : null);
+        }),
+        visibleGroups.length === 0
+          ? h('p', { className: 'dim-modelProviderEmpty' }, localizeText('没有匹配的模型'))
+          : null),
+    ],
   selectedCount > MAX_MODEL_OPTIONS ? h('p', {
     className: 'dim-targetFeedback', 'data-tone': 'error', role: 'alert',
   }, localizeTemplate('最多可选择 {max} 个模型，请取消部分勾选后再保存。', { max: String(MAX_MODEL_OPTIONS) })) : null,
