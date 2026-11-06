@@ -307,32 +307,53 @@ function normalizeNotificationPaths(value, field) {
 // be covered by the stop/crash notices. Only an explicit `false` turns off.
 // 'timeout' is additive the same way and defaults to `false`: a bot that never
 // asked for session-timeout notices must not have timers armed (or notices
-// sent) for it. Its per-bot threshold lives in the additive top-level
-// `timeoutNotice` object ({ main, sub }, whole minutes) — a document without
-// the field reads back as the 40/40 default, and neither key bumps the
-// document version.
+// sent) for it. Its per-bot thresholds live in the additive top-level
+// `timeoutNotice` object ({ main, sub }), each an ascending deduplicated array
+// of whole minutes — a document without the field reads back as the 40-minute
+// default on both sides, `0` entries are dropped (0 means "do not notify") and
+// an empty array disables that audience; an old number-shaped value reads back
+// as a one-entry array. Neither key bumps the document version.
 const NOTIFICATION_EVENTS = Object.freeze(['completed', 'failed', 'question', 'startup', 'shutdown', 'crash', 'timeout']);
 /** Event keys that read back as `true` while absent from the persisted events. */
 const HOST_EVENTS_DEFAULT_TRUE = Object.freeze(new Set(['shutdown', 'crash']));
 
-/** 回合超时阈值的缺省分钟数（timeoutNotice 字段缺失或值为缺省时两边都用它）。 */
+/** 回合超时阈值的缺省分钟数（timeoutNotice 字段缺失或值为缺省时两侧都用它）。 */
 export const DEFAULT_TIMEOUT_NOTICE_MINUTES = 40;
-/** timeoutNotice 分钟数的上限：一周（10080 分钟）。 */
+/** timeoutNotice 单个阈值的上限：一周（10080 分钟）。 */
 const TIMEOUT_NOTICE_MINUTES_MAX = 10_080;
+/** 每个会话类型最多可配置的阈值条数。 */
+const TIMEOUT_NOTICE_THRESHOLDS_MAX = 16;
 
-function normalizeTimeoutNoticeMinutes(value, field) {
-  if (value === undefined) return DEFAULT_TIMEOUT_NOTICE_MINUTES;
-  if (!Number.isInteger(value) || value < 1 || value > TIMEOUT_NOTICE_MINUTES_MAX) {
+/**
+ * 一侧（main/sub）的阈值列表归一化：接受旧版本的 number 形状（包成单元素
+ * 数组）或数组；条目必须是 0–10080 的整数，0 = 不通知、直接丢弃；去重升序；
+ * 数组长度上限 16。空数组（含「全为 0」的输入）即该类型关闭。
+ */
+function normalizeTimeoutNoticeThresholds(value, field) {
+  if (value === undefined) return [DEFAULT_TIMEOUT_NOTICE_MINUTES];
+  if (!Array.isArray(value) && typeof value !== 'number') {
     throw invalidWorkspaceConfig(field, 'invalid-notification');
   }
-  return value;
+  const entries = Array.isArray(value) ? value : [value];
+  if (entries.length > TIMEOUT_NOTICE_THRESHOLDS_MAX) {
+    throw invalidWorkspaceConfig(field, 'invalid-notification');
+  }
+  const thresholds = [];
+  for (const minutes of entries) {
+    if (!Number.isInteger(minutes) || minutes < 0 || minutes > TIMEOUT_NOTICE_MINUTES_MAX) {
+      throw invalidWorkspaceConfig(field, 'invalid-notification');
+    }
+    if (minutes === 0) continue;
+    if (!thresholds.includes(minutes)) thresholds.push(minutes);
+  }
+  return thresholds.sort((left, right) => left - right);
 }
 
 function normalizeTimeoutNotice(value) {
   if (value === undefined) {
     return {
-      main: DEFAULT_TIMEOUT_NOTICE_MINUTES,
-      sub: DEFAULT_TIMEOUT_NOTICE_MINUTES,
+      main: [DEFAULT_TIMEOUT_NOTICE_MINUTES],
+      sub: [DEFAULT_TIMEOUT_NOTICE_MINUTES],
     };
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)
@@ -340,8 +361,8 @@ function normalizeTimeoutNotice(value) {
     throw invalidWorkspaceConfig('notification.timeoutNotice', 'invalid-notification');
   }
   return {
-    main: normalizeTimeoutNoticeMinutes(value.main, 'notification.timeoutNotice.main'),
-    sub: normalizeTimeoutNoticeMinutes(value.sub, 'notification.timeoutNotice.sub'),
+    main: normalizeTimeoutNoticeThresholds(value.main, 'notification.timeoutNotice.main'),
+    sub: normalizeTimeoutNoticeThresholds(value.sub, 'notification.timeoutNotice.sub'),
   };
 }
 

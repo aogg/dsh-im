@@ -6,40 +6,69 @@ const EVENT_OPTIONS = Object.freeze([
   Object.freeze({ key: 'completed', label: '任务完成', hint: '回合正常结束时发送最终回复' }),
   Object.freeze({ key: 'failed', label: '异常结束', hint: '出错、被阻断或中断时发送原因' }),
   Object.freeze({ key: 'question', label: '交互提问', hint: '需要补充信息时发到聊天，可直接回复作答' }),
-  Object.freeze({ key: 'timeout', label: '会话超时', hint: '回合运行超过设定时长仍未结束时提醒（默认40分钟，主/子会话可分别设置）' }),
+  Object.freeze({ key: 'timeout', label: '会话超时', hint: '回合运行超过设定阈值仍未结束时提醒（默认40分钟，可配置多个阈值，填 0 关闭；主/子会话可分别设置）' }),
   Object.freeze({ key: 'startup', label: 'DSH 启动', hint: 'DSH 宿主启动完成后通知（与工作区无关，按机器人勾选生效）' }),
   Object.freeze({ key: 'shutdown', label: 'DSH 停止', hint: 'DSH 宿主收到停止信号（SIGTERM/SIGINT）时尽力补发通知' }),
   Object.freeze({ key: 'crash', label: '异常退出', hint: '上次宿主未干净退出（疑似 kill/崩溃）时在下次启动补发通知' }),
 ]);
 
-/** 超时分钟数的默认值与上限；与存储层 DEFAULT_TIMEOUT_NOTICE_MINUTES 一致。 */
+/** 超时阈值的默认值与单个阈值上限；与存储层 DEFAULT_TIMEOUT_NOTICE_MINUTES 一致。 */
 const DEFAULT_TIMEOUT_MINUTES = 40;
 const TIMEOUT_MINUTES_MAX = 10_080;
-const TIMEOUT_INPUT_ERROR = '超时分钟需为 1–10080 的整数；留空恢复默认 40。';
+/** 每个会话类型最多可配置的阈值条数；与存储层 TIMEOUT_NOTICE_THRESHOLDS_MAX 一致。 */
+const TIMEOUT_THRESHOLDS_MAX = 16;
+const TIMEOUT_INPUT_ERROR = '超时阈值需为 0–10080 的整数，最多 16 个；留空或填 0 表示不通知，多个阈值用逗号分隔（如 40,120,240）。';
+/** 阈值输入的分隔符：逗号 / 中文逗号 / 顿号 / 空白。 */
+const TIMEOUT_SEPARATOR = /[,，、\s]+/u;
 
-/** 空输入回到默认 40；非空必须是 1–10080 的整数，否则返回 null（就地报错）。 */
+/**
+ * 解析一侧的多值阈值输入：按分隔符拆分 → 每项必须是 0–10080 的整数
+ * （0 表示不通知、丢弃）→ 去重升序 → 上限 16 条。空结果 = 该类型禁用（[]）；
+ * 任何一项不合法或超长返回 null（就地报错，不提交）。
+ */
+function parseTimeoutThresholds(text) {
+  const parts = String(text ?? '').split(TIMEOUT_SEPARATOR).filter(Boolean);
+  const thresholds = [];
+  for (const part of parts) {
+    if (!/^\d+$/u.test(part)) return null;
+    const minutes = Number(part);
+    if (minutes > TIMEOUT_MINUTES_MAX) return null;
+    if (minutes === 0) continue;
+    if (!thresholds.includes(minutes)) thresholds.push(minutes);
+  }
+  if (thresholds.length > TIMEOUT_THRESHOLDS_MAX) return null;
+  return thresholds.sort((left, right) => left - right);
+}
+
 function parseTimeoutNoticeDraft(draft) {
-  const parse = (text) => {
-    const trimmed = String(text ?? '').trim();
-    if (!trimmed) return DEFAULT_TIMEOUT_MINUTES;
-    if (!/^\d+$/u.test(trimmed)) return null;
-    const minutes = Number(trimmed);
-    return minutes >= 1 && minutes <= TIMEOUT_MINUTES_MAX ? minutes : null;
-  };
-  const main = parse(draft?.main);
-  const sub = parse(draft?.sub);
+  const main = parseTimeoutThresholds(draft?.main);
+  const sub = parseTimeoutThresholds(draft?.sub);
   return main === null || sub === null ? null : { main, sub };
 }
 
+/** 阈值列表的读回：数组/旧 number 形状 → 合法阈值升序去重；字段缺失回默认 [40]。 */
+function readTimeoutThresholds(configured) {
+  if (!Array.isArray(configured) && typeof configured !== 'number') return [DEFAULT_TIMEOUT_MINUTES];
+  const entries = Array.isArray(configured) ? configured : [configured];
+  const thresholds = [];
+  for (const minutes of entries) {
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > TIMEOUT_MINUTES_MAX) continue;
+    if (!thresholds.includes(minutes)) thresholds.push(minutes);
+  }
+  // 空数组（含旧 number 0 / 全为 0）就是该类型关闭：回显空串，保持禁用语义。
+  return thresholds.sort((left, right) => left - right);
+}
+
 function timeoutNoticeOf(config) {
-  const read = (minutes) => (typeof minutes === 'number' && Number.isInteger(minutes)
-    && minutes >= 1 && minutes <= TIMEOUT_MINUTES_MAX
-    ? minutes
-    : DEFAULT_TIMEOUT_MINUTES);
   return {
-    main: read(config?.timeoutNotice?.main),
-    sub: read(config?.timeoutNotice?.sub),
+    main: readTimeoutThresholds(config?.timeoutNotice?.main),
+    sub: readTimeoutThresholds(config?.timeoutNotice?.sub),
   };
+}
+
+/** 回显：数组 → "40,120,240"；空数组（该类型禁用）→ 空串。 */
+function timeoutThresholdsText(thresholds) {
+  return Array.isArray(thresholds) ? thresholds.join(',') : '';
 }
 
 /** Directory bindings accept local absolute paths or ssh:// remote keys. */
@@ -85,7 +114,9 @@ function useNotificationConfig({ account, rpcCall }) {
   const [events, setEvents] = React.useState({
     completed: false, failed: false, question: false, timeout: false, startup: false, shutdown: false, crash: false,
   });
-  const [timeoutNotice, setTimeoutNotice] = React.useState({ main: DEFAULT_TIMEOUT_MINUTES, sub: DEFAULT_TIMEOUT_MINUTES });
+  const [timeoutNotice, setTimeoutNotice] = React.useState({
+    main: [DEFAULT_TIMEOUT_MINUTES], sub: [DEFAULT_TIMEOUT_MINUTES],
+  });
   const [workspaces, setWorkspaces] = React.useState([]);
   const [directories, setDirectories] = React.useState([]);
   const [selectedTargets, setSelectedTargets] = React.useState([]);
@@ -171,10 +202,14 @@ export function NotificationSettingsPage({ account, rpcCall }) {
   });
   const [timeoutError, setTimeoutError] = React.useState(null);
 
-  // 载入完成或保存成功后，草稿跟随已生效的阈值；其他勾选触发的保存不改变
-  // timeoutNotice 状态，不会打断正在编辑的草稿。
+  // 载入完成或保存成功后，草稿跟随已生效的阈值（数组回显为 "40,120,240"，
+  // 空数组回显空串）；其他勾选触发的保存不改变 timeoutNotice 状态，不会打断
+  // 正在编辑的草稿。
   React.useEffect(() => {
-    setTimeoutDraft({ main: String(timeoutNotice.main), sub: String(timeoutNotice.sub) });
+    setTimeoutDraft({
+      main: timeoutThresholdsText(timeoutNotice.main),
+      sub: timeoutThresholdsText(timeoutNotice.sub),
+    });
     setTimeoutError(null);
   }, [timeoutNotice]);
 
@@ -209,7 +244,7 @@ export function NotificationSettingsPage({ account, rpcCall }) {
     h('input', {
       value: timeoutDraft[field],
       disabled: saving,
-      inputMode: 'numeric',
+      // 多值输入：不能用数字键盘（逗号/顿号要能打出来），placeholder 提示默认 40。
       placeholder: String(DEFAULT_TIMEOUT_MINUTES),
       spellCheck: false,
       onChange: (event) => editTimeoutDraft(field, event.target.value),
@@ -246,7 +281,7 @@ export function NotificationSettingsPage({ account, rpcCall }) {
     h('section', { className: 'dim-targetRow' },
       h('div', { className: 'dim-targetSummary' },
         h('div', { className: 'dim-targetTitle' }, h('strong', null, '超时时长')),
-        h('p', null, '会话超时通知的阈值（分钟）；留空恢复默认 40。')),
+        h('p', null, '会话超时通知的阈值（分钟）；留空或填 0 表示不通知，多个阈值用逗号分隔（如 40,120,240）。')),
       h('div', { className: 'dim-targetFormGrid' },
         timeoutField('main', '主会话超时分钟'),
         timeoutField('sub', '子会话超时分钟')),

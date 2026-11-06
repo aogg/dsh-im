@@ -85,10 +85,18 @@ function validDraftTarget(value) {
     && isRecord(value.route);
 }
 
+/** 一侧阈值列表：number（旧形状，兼容缓存页面）或 number 数组，条目整数 0–10080，长度 ≤16。 */
+function validTimeoutThresholds(value) {
+  if (!Array.isArray(value) && typeof value !== 'number') return false;
+  const entries = Array.isArray(value) ? value : [value];
+  if (entries.length > 16) return false;
+  return entries.every((minutes) => typeof minutes === 'number'
+    && Number.isInteger(minutes) && minutes >= 0 && minutes <= 10_080);
+}
+
 function validTimeoutNotice(value) {
   if (!isRecord(value) || Object.keys(value).some((key) => key !== 'main' && key !== 'sub')) return false;
-  return Object.values(value).every((minutes) => typeof minutes === 'number'
-    && Number.isInteger(minutes) && minutes >= 1 && minutes <= 10_080);
+  return Object.values(value).every(validTimeoutThresholds);
 }
 
 function validNotificationConfig(value) {

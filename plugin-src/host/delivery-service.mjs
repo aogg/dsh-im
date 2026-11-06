@@ -127,6 +127,23 @@ function cancellation(signal) {
   if (signal?.aborted) throw deliveryError('cancelled', 'Request cancelled');
 }
 
+/** timeoutNotice 单个阈值的上限：一周（10080 分钟），与存储层一致。 */
+const TIMEOUT_NOTICE_MINUTES_MAX = 10_080;
+
+/**
+ * 一侧阈值列表的读取容错：number（旧形状）/数组 → 有效阈值（整数 1–10080，
+ * 0 与其他非法值丢弃）；字段缺失或形状不可读 → 共享默认 40。数组为空（该侧
+ * 明确关闭）原样返回 []。
+ */
+function timeoutThresholdList(configured) {
+  if (configured === undefined || (!Array.isArray(configured) && typeof configured !== 'number')) {
+    return [DEFAULT_TIMEOUT_NOTICE_MINUTES];
+  }
+  const entries = Array.isArray(configured) ? configured : [configured];
+  return entries.filter((minutes) => Number.isInteger(minutes)
+    && minutes >= 1 && minutes <= TIMEOUT_NOTICE_MINUTES_MAX);
+}
+
 /** 结构化通知允许的 severity；与卡片模板色一一对应。 */
 const NOTICE_SEVERITIES = new Set(['success', 'warning', 'info', 'stop', 'fatal']);
 
@@ -696,19 +713,22 @@ export class DeliveryService {
   }
 
   /**
-   * Effective session-timeout threshold in whole minutes for one workspace:
-   * the smallest `timeoutNotice` value among the bots that selected the
-   * `timeout` event for a binding containing `workspace`. `isSub` picks the
-   * subagent value (`true`) or the primary-session one (`false`); a config
-   * without the field falls back to the shared default. `null` means no bot
-   * listens for timeouts here — the caller must not arm a timer. Adapters
+   * Effective session-timeout thresholds in whole minutes for one workspace:
+   * the ascending, deduplicated union of every `timeoutNotice` threshold that
+   * the bots selecting the `timeout` event for a binding containing
+   * `workspace` configured for that audience. `isSub` picks the subagent list
+   * (`true`) or the primary-session one (`false`); a config without the field
+   * falls back to the shared default, `0` entries and non-integers are
+   * ignored (0 means "do not notify"), and an old number-shaped value reads as
+   * a one-entry list. An empty array means no bot listens for timeouts here
+   * (or the audience is disabled) — the caller must not arm a timer. Adapters
    * that cannot answer stay silent, mirroring
    * `listWorkspaceNotificationTargets`.
    */
-  async timeoutNoticeMinutesFor(workspace, isSub = false) {
-    if (typeof workspace !== 'string' || !workspace) return null;
+  async timeoutNoticeThresholdsFor(workspace, isSub = false) {
+    if (typeof workspace !== 'string' || !workspace) return [];
     const field = isSub ? 'sub' : 'main';
-    let minutes = null;
+    const thresholds = new Set();
     for (const { adapter } of this.#adapters.values()) {
       if (typeof adapter.listNotificationBots !== 'function') continue;
       let botIds;
@@ -726,15 +746,12 @@ export class DeliveryService {
         }
         if (!config || config.events?.timeout !== true) continue;
         if (!workspaceMatchesBinding(workspace, config)) continue;
-        const configured = config.timeoutNotice?.[field];
-        const candidate = typeof configured === 'number'
-          && Number.isInteger(configured) && configured >= 1
-          ? configured
-          : DEFAULT_TIMEOUT_NOTICE_MINUTES;
-        if (minutes === null || candidate < minutes) minutes = candidate;
+        for (const minutes of timeoutThresholdList(config.timeoutNotice?.[field])) {
+          thresholds.add(minutes);
+        }
       }
     }
-    return minutes;
+    return [...thresholds].sort((left, right) => left - right);
   }
 
   /**
