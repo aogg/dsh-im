@@ -20,6 +20,10 @@ const SHUTDOWN_LABEL = 'DSH 停止';
 const SHUTDOWN_HINT = 'DSH 宿主收到停止信号（SIGTERM/SIGINT）时尽力补发通知';
 const CRASH_LABEL = '异常退出';
 const CRASH_HINT = '上次宿主未干净退出（疑似 kill/崩溃）时在下次启动补发通知';
+// 超时阈值区块的说明与就地报错文案（多阈值 + 0/留空关闭的口径）。
+const TIMEOUT_HINT = '回合运行超过设定阈值仍未结束时提醒（默认40分钟，可配置多个阈值，填 0 关闭；主/子会话可分别设置）';
+const TIMEOUT_SECTION_HINT = '会话超时通知的阈值（分钟）；留空或填 0 表示不通知，多个阈值用逗号分隔（如 40,120,240）。';
+const TIMEOUT_ERROR = '超时阈值需为 0–10080 的整数，最多 16 个；留空或填 0 表示不通知，多个阈值用逗号分隔（如 40,120,240）。';
 
 function flush() {
   return new Promise((resolve) => setImmediate(resolve));
@@ -101,7 +105,7 @@ test('event notification tab renders the DSH startup checkbox and saves it addit
         workspaces: [],
         directories: [],
         targets: [],
-        timeoutNotice: { main: 40, sub: 40 },
+        timeoutNotice: { main: [40], sub: [40] },
       },
     },
   });
@@ -232,7 +236,7 @@ test('startup option strings exist in both the English and Russian dictionaries'
   assert.equal(notificationEventsEnabled({ crash: true }), true);
 });
 
-// ── 超时时长区块（timeoutNotice 主/子会话分钟输入）──────────────────────────
+// ── 超时时长区块（timeoutNotice 主/子会话多条阈值输入）──────────────────────
 
 function timeoutInputs(root) {
   return root.findAllByType('input').filter((entry) => entry.props.type !== 'checkbox');
@@ -266,13 +270,15 @@ test('the timeout minutes block echoes stored values and saves timeoutNotice in 
     await act(async () => { renderer.unmount(); await flush(); });
   });
 
-  // 事件勾选里有「会话超时」；区块标题与说明文案就位。
+  // 事件勾选里有「会话超时」；区块标题与说明文案（可多条阈值 + 0 关闭）就位。
   assert.ok(eventCheckboxes(renderer.root).some((entry) => entry.props['aria-label'] === '会话超时'),
     'EVENT_OPTIONS 里有 timeout 勾选项');
   assert.ok(renderer.root.findAllByType('strong').some((entry) => textOf(entry) === '超时时长'),
     '渲染「超时时长」区块');
-  assert.ok(renderer.root.findAllByType('small').map(textOf)
-    .includes('回合运行超过设定时长仍未结束时提醒（默认40分钟，主/子会话可分别设置）'));
+  assert.ok(renderer.root.findAllByType('small').map(textOf).includes(TIMEOUT_HINT),
+    'EVENT_OPTIONS 的超时提示说明可配置多个阈值、填 0 关闭');
+  assert.ok(renderer.root.findAllByType('p').map(textOf).includes(TIMEOUT_SECTION_HINT),
+    '区块说明写明多条阈值用逗号分隔、留空或 0 不通知');
   assert.ok(renderer.root.findAllByType('span').map(textOf).includes('主会话超时分钟'));
   assert.ok(renderer.root.findAllByType('span').map(textOf).includes('子会话超时分钟'));
 
@@ -280,7 +286,7 @@ test('the timeout minutes block echoes stored values and saves timeoutNotice in 
   const inputs = timeoutInputs(renderer.root);
   assert.deepEqual(inputs.map((entry) => entry.props.value), ['40', '40']);
 
-  // 合法输入随保存 payload 提交，其他字段（events/workspaces）随同一份文档携带。
+  // 合法输入随保存 payload 提交；单值也提交成数组。
   await act(async () => {
     inputs[0].props.onChange({ target: { value: '55' } });
     inputs[1].props.onChange({ target: { value: '10080' } });
@@ -291,18 +297,21 @@ test('the timeout minutes block echoes stored values and saves timeoutNotice in 
     await flush();
   });
   const saved = calls.find((call) => call.endpoint === 'notification.set');
-  assert.deepEqual(saved.payload.config.timeoutNotice, { main: 55, sub: 10_080 });
+  assert.deepEqual(saved.payload.config.timeoutNotice, { main: [55], sub: [10_080] });
   assert.equal(saved.payload.config.events.timeout, true);
   assert.deepEqual(saved.payload.config.workspaces, ['/code/www/demo']);
   const feedback = renderer.root.findByProps({ role: 'status' });
   assert.equal(textOf(feedback), '已保存');
   assert.equal(feedback.props['data-tone'], 'success');
 
-  // 保存成功后草稿跟随已生效值；空输入恢复默认 40。
+  // 保存成功后草稿跟随已生效值。
   const after = timeoutInputs(renderer.root);
   assert.deepEqual(after.map((entry) => entry.props.value), ['55', '10080']);
+
+  // 两侧都清空 = 该类型不通知：提交空数组，而不是回落到默认 40。
   await act(async () => {
     after[0].props.onChange({ target: { value: '   ' } });
+    after[1].props.onChange({ target: { value: '' } });
     await flush();
   });
   await act(async () => {
@@ -310,14 +319,79 @@ test('the timeout minutes block echoes stored values and saves timeoutNotice in 
     await flush();
   });
   const blankSave = calls.filter((call) => call.endpoint === 'notification.set').at(-1);
-  assert.deepEqual(blankSave.payload.config.timeoutNotice, { main: 40, sub: 10_080 },
-    '空输入回到默认 40');
+  assert.deepEqual(blankSave.payload.config.timeoutNotice, { main: [], sub: [] },
+    '留空 = 不通知：提交空数组');
+  // 空数组回显空串。
+  assert.deepEqual(timeoutInputs(renderer.root).map((entry) => entry.props.value), ['', '']);
+});
+
+test('the timeout inputs accept several separators, drop zeros, and echo an array as a comma list', async (t) => {
+  const calls = [];
+  const rpcCall = async (endpoint, payload) => {
+    calls.push({ endpoint, payload });
+    if (endpoint === 'notification.get') {
+      return {
+        ok: true,
+        value: {
+          config: { events: { timeout: true }, timeoutNotice: { main: [40, 120, 240], sub: [] } },
+          targets: [],
+        },
+      };
+    }
+    return { ok: true, value: {} };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_timeout_multi_ui' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+
+  // 数组回显成逗号列表；空数组回显空串（= 该类型已关闭）。
+  assert.deepEqual(timeoutInputs(renderer.root).map((entry) => entry.props.value),
+    ['40,120,240', '']);
+
+  // 中文逗号 / 顿号 / 英文逗号混用，0 丢弃，结果去重升序。
+  await act(async () => {
+    timeoutInputs(renderer.root)[0].props.onChange({ target: { value: '240， 40、0,120' } });
+    await flush();
+  });
+  await act(async () => {
+    saveTimeoutButton(renderer.root).props.onClick();
+    await flush();
+  });
+  let saved = calls.filter((call) => call.endpoint === 'notification.set').at(-1);
+  assert.deepEqual(saved.payload.config.timeoutNotice, { main: [40, 120, 240], sub: [] },
+    '多分隔符解析 + 0 丢弃 + 去重升序');
+  // 保存后草稿跟随归一化结果回显，而不是原始输入。
+  assert.deepEqual(timeoutInputs(renderer.root).map((entry) => entry.props.value),
+    ['40,120,240', '']);
+
+  // 空白作分隔符 + 重复项：'30 30' → [30]。
+  await act(async () => {
+    timeoutInputs(renderer.root)[1].props.onChange({ target: { value: '30 30' } });
+    await flush();
+  });
+  await act(async () => {
+    saveTimeoutButton(renderer.root).props.onClick();
+    await flush();
+  });
+  saved = calls.filter((call) => call.endpoint === 'notification.set').at(-1);
+  assert.deepEqual(saved.payload.config.timeoutNotice, { main: [40, 120, 240], sub: [30] },
+    '空格分隔 + 重复项去重');
+  assert.deepEqual(timeoutInputs(renderer.root).map((entry) => entry.props.value),
+    ['40,120,240', '30']);
 });
 
 test('invalid timeout minutes report inline and never submit', async (t) => {
   const calls = [];
-  const rpcCall = async (endpoint) => {
-    calls.push({ endpoint });
+  const rpcCall = async (endpoint, payload) => {
+    calls.push({ endpoint, payload });
     if (endpoint === 'notification.get') {
       return { ok: true, value: { config: { events: {} }, targets: [] } };
     }
@@ -334,8 +408,10 @@ test('invalid timeout minutes report inline and never submit', async (t) => {
   t.after(async () => {
     await act(async () => { renderer.unmount(); await flush(); });
   });
+  // 0 与 '4 0'（= 4 + 0）现在是合法的「不通知 / 丢弃」，只剩真正非法的输入。
+  const tooMany = Array.from({ length: 17 }, (_, index) => String(index + 1)).join(',');
   const inputs = timeoutInputs(renderer.root);
-  for (const bad of ['abc', '0', '-5', '10081', '1.5', '１００', '4 0']) {
+  for (const bad of ['abc', '-5', '10081', '1.5', '１００', tooMany]) {
     await act(async () => {
       inputs[0].props.onChange({ target: { value: bad } });
       await flush();
@@ -345,12 +421,24 @@ test('invalid timeout minutes report inline and never submit', async (t) => {
       await flush();
     });
     const error = renderer.root.findByProps({ role: 'alert' });
-    assert.equal(textOf(error), '超时分钟需为 1–10080 的整数；留空恢复默认 40。',
-      `非法输入 ${bad} 就地报错`);
+    assert.equal(textOf(error), TIMEOUT_ERROR, `非法输入 ${bad} 就地报错`);
     assert.equal(error.props['data-tone'], 'error');
     assert.equal(calls.filter((call) => call.endpoint === 'notification.set').length, 0,
       `非法输入 ${bad} 不触发保存`);
   }
+
+  // 「0 / 空格 / 空串」不是非法输入：它们合法地落到空数组（不通知）。
+  await act(async () => {
+    inputs[0].props.onChange({ target: { value: '0' } });
+    await flush();
+  });
+  await act(async () => {
+    saveTimeoutButton(renderer.root).props.onClick();
+    await flush();
+  });
+  const saved = calls.filter((call) => call.endpoint === 'notification.set');
+  assert.equal(saved.length, 1, '填 0 合法并提交');
+  assert.deepEqual(saved[0].payload.config.timeoutNotice, { main: [], sub: [40] });
 });
 
 test('event and target saves carry the current timeoutNotice instead of resetting it', async (t) => {
@@ -366,7 +454,7 @@ test('event and target saves carry the current timeoutNotice instead of resettin
             workspaces: [],
             directories: [],
             targets: ['tgt_one'],
-            timeoutNotice: { main: 70, sub: 35 },
+            timeoutNotice: { main: [70], sub: [35] },
           },
           targets: [{ targetId: 'tgt_one', name: '值班群', kind: 'group' }],
         },
@@ -394,7 +482,7 @@ test('event and target saves carry the current timeoutNotice instead of resettin
   });
   let saved = calls.find((call) => call.endpoint === 'notification.set');
   assert.equal(saved.payload.config.events.completed, false);
-  assert.deepEqual(saved.payload.config.timeoutNotice, { main: 70, sub: 35 }, '勾选保存携带当前阈值');
+  assert.deepEqual(saved.payload.config.timeoutNotice, { main: [70], sub: [35] }, '勾选保存携带当前阈值');
 
   // 接收目标触发的保存：同样携带当前 timeoutNotice。
   await act(async () => {
@@ -405,7 +493,7 @@ test('event and target saves carry the current timeoutNotice instead of resettin
   });
   saved = calls.filter((call) => call.endpoint === 'notification.set').at(-1);
   assert.deepEqual(saved.payload.config.targets, []);
-  assert.deepEqual(saved.payload.config.timeoutNotice, { main: 70, sub: 35 }, '目标保存携带当前阈值');
+  assert.deepEqual(saved.payload.config.timeoutNotice, { main: [70], sub: [35] }, '目标保存携带当前阈值');
 });
 
 test('the workspace binding tab also carries timeoutNotice in its saves', async (t) => {
@@ -415,7 +503,17 @@ test('the workspace binding tab also carries timeoutNotice in its saves', async 
     if (endpoint === 'notification.get') {
       return {
         ok: true,
-        value: { config: { events: {}, workspaces: [], directories: ['/code/www'], targets: [] }, targets: [] },
+        value: {
+          config: {
+            events: {},
+            workspaces: [],
+            directories: ['/code/www'],
+            targets: [],
+            // 旧 number 形状的存量文档：读回成数组，并随绑定保存按数组写回。
+            timeoutNotice: { main: 70, sub: 35 },
+          },
+          targets: [],
+        },
       };
     }
     if (endpoint === 'workspace.list') return { ok: true, value: [] };
@@ -443,6 +541,6 @@ test('the workspace binding tab also carries timeoutNotice in its saves', async 
   });
   const saved = calls.find((call) => call.endpoint === 'notification.set');
   assert.deepEqual(saved.payload.config.directories, ['/code/www', '/code/www/my']);
-  // 无 timeoutNotice 配置时按默认 40/40 随文档提交，而不是丢字段让存储层重置。
-  assert.deepEqual(saved.payload.config.timeoutNotice, { main: 40, sub: 40 });
+  // 旧的 number 阈值随文档提交时转身为数组，而不是丢字段让存储层重置。
+  assert.deepEqual(saved.payload.config.timeoutNotice, { main: [70], sub: [35] });
 });
