@@ -1024,7 +1024,7 @@ test('a non-object archive attachment behaves like no archive', async () => {
   assert.equal(calls.presented.length, 0);
 });
 
-// ── 会话超时阈值查询（timeoutNoticeMinutesFor）──────────────────────────────
+// ── 会话超时阈值查询（timeoutNoticeThresholdsFor）────────────────────────────
 
 function notificationAdapter(channel, notificationFor, { listNotificationBots } = {}) {
   return createDeliveryAdapter({
@@ -1046,7 +1046,7 @@ function notificationAdapter(channel, notificationFor, { listNotificationBots } 
   });
 }
 
-test('timeoutNoticeMinutesFor returns the smallest opted-in threshold per audience', async () => {
+test('timeoutNoticeThresholdsFor returns the ascending union of the opted-in thresholds per audience', async () => {
   const service = createDeliveryService();
   // bot_one 精确绑定 demo，bot_two 用目录绑定覆盖 demo：主/子阈值各不同。
   service.registerAdapter(notificationAdapter('telegram', (botId) => ({
@@ -1054,15 +1054,58 @@ test('timeoutNoticeMinutesFor returns the smallest opted-in threshold per audien
     workspaces: botId === 'bot_one' ? ['/code/www/demo'] : [],
     directories: botId === 'bot_two' ? ['/code/www'] : [],
     targets: [],
-    timeoutNotice: botId === 'bot_one' ? { main: 90, sub: 20 } : { main: 45, sub: 70 },
+    timeoutNotice: botId === 'bot_one'
+      ? { main: [90], sub: [20] }
+      : { main: [45], sub: [70] },
   })));
-  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', false), 45,
-    '主会话取命中机器人 main 字段的最小值');
-  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', true), 20,
-    '子会话取命中机器人 sub 字段的最小值');
+  assert.deepEqual(await service.timeoutNoticeThresholdsFor('/code/www/demo', false), [45, 90],
+    '主会话取命中机器人 main 阈值的升序并集');
+  assert.deepEqual(await service.timeoutNoticeThresholdsFor('/code/www/demo', true), [20, 70],
+    '子会话取命中机器人 sub 阈值的升序并集');
 });
 
-test('timeoutNoticeMinutesFor falls back to the default and reports null without listeners', async () => {
+test('timeoutNoticeThresholdsFor dedupes the union and treats an empty list as closed', async () => {
+  const service = createDeliveryService();
+  // bot_one 主会话 [120,40]、子会话 [0]（全 0 = 关闭）；bot_two 主 [40,240]、子 [90]。
+  service.registerAdapter(notificationAdapter('telegram', (botId) => ({
+    events: { timeout: true },
+    workspaces: ['/code/www/demo'],
+    targets: [],
+    timeoutNotice: botId === 'bot_one'
+      ? { main: [120, 40], sub: [0] }
+      : { main: [40, 240], sub: [90] },
+  })));
+  assert.deepEqual(await service.timeoutNoticeThresholdsFor('/code/www/demo', false), [40, 120, 240],
+    '并集去重升序：bot_one[40,120] + bot_two[40,240]，重复的 40 只留一条');
+  assert.deepEqual(await service.timeoutNoticeThresholdsFor('/code/www/demo', true), [90],
+    'bot_one 的 sub 全为 0（关闭）不贡献，只剩 bot_two 的 90');
+
+  // 旧 number 形状（旧文档/旧页面缓存）：读成单元素阈值列表。
+  const legacy = createDeliveryService();
+  legacy.registerAdapter(notificationAdapter('telegram', () => ({
+    events: { timeout: true },
+    workspaces: ['/code/www/demo'],
+    targets: [],
+    timeoutNotice: { main: 40, sub: 40 },
+  })));
+  assert.deepEqual(await legacy.timeoutNoticeThresholdsFor('/code/www/demo', false), [40],
+    '旧 number 40 读回 [40]');
+
+  // 空数组 = 该类型关闭：一条阈值都不贡献，调用方不得安排计时器。
+  const off = createDeliveryService();
+  off.registerAdapter(notificationAdapter('telegram', () => ({
+    events: { timeout: true },
+    workspaces: ['/code/www/demo'],
+    targets: [],
+    timeoutNotice: { main: [], sub: [40] },
+  })));
+  assert.deepEqual(await off.timeoutNoticeThresholdsFor('/code/www/demo', false), [],
+    'main 为空数组（关闭）没有阈值');
+  assert.deepEqual(await off.timeoutNoticeThresholdsFor('/code/www/demo', true), [40],
+    '另一侧不受影响');
+});
+
+test('timeoutNoticeThresholdsFor falls back to the default and reports an empty list without listeners', async () => {
   const service = createDeliveryService();
   // 勾选 timeout 但没有 timeoutNotice 字段：读回共享默认 40（两侧同口径）。
   service.registerAdapter(notificationAdapter('telegram', () => ({
@@ -1070,29 +1113,29 @@ test('timeoutNoticeMinutesFor falls back to the default and reports null without
     workspaces: ['/code/www/demo'],
     targets: [],
   })));
-  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', false), 40);
-  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', true), 40);
-  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/other', false), null,
+  assert.deepEqual(await service.timeoutNoticeThresholdsFor('/code/www/demo', false), [40]);
+  assert.deepEqual(await service.timeoutNoticeThresholdsFor('/code/www/demo', true), [40]);
+  assert.deepEqual(await service.timeoutNoticeThresholdsFor('/code/www/other', false), [],
     '未绑定路径没有监听者');
 
-  // 未勾选 timeout 的绑定不参与最小值计算。
+  // 未勾选 timeout 的绑定不参与并集计算（即便配了阈值）。
   service.registerAdapter(notificationAdapter('slack', () => ({
     events: { completed: true },
     workspaces: ['/code/www/demo'],
     targets: [],
-    timeoutNotice: { main: 5, sub: 5 },
+    timeoutNotice: { main: [5], sub: [5] },
   })));
-  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', false), 40,
-    '未勾选 timeout 的机器人不拉低阈值');
+  assert.deepEqual(await service.timeoutNoticeThresholdsFor('/code/www/demo', false), [40],
+    '未勾选 timeout 的机器人不加入阈值');
 });
 
-test('timeoutNoticeMinutesFor skips broken adapters and rejects unusable workspaces', async () => {
+test('timeoutNoticeThresholdsFor skips broken adapters and rejects unusable workspaces', async () => {
   const service = createDeliveryService();
-  // notificationFor 抛错：该机器人静默跳过，查询整体返回 null 而不是抛出。
+  // notificationFor 抛错：该机器人静默跳过，查询整体返回 [] 而不是抛出。
   service.registerAdapter(notificationAdapter('telegram', () => {
     throw Object.assign(new Error('store closed'), { code: 'store-closed' });
   }));
-  assert.equal(await service.timeoutNoticeMinutesFor('/code/www/demo', false), null);
+  assert.deepEqual(await service.timeoutNoticeThresholdsFor('/code/www/demo', false), []);
 
   // listNotificationBots 抛错：整个 adapter 静默跳过。
   const brokenBots = createDeliveryService();
@@ -1100,12 +1143,13 @@ test('timeoutNoticeMinutesFor skips broken adapters and rejects unusable workspa
     events: { timeout: true },
     workspaces: ['/code/www/demo'],
     targets: [],
+    timeoutNotice: { main: [10], sub: [10] },
   }), { listNotificationBots: () => { throw new Error('bot list down'); } }));
-  assert.equal(await brokenBots.timeoutNoticeMinutesFor('/code/www/demo', true), null);
+  assert.deepEqual(await brokenBots.timeoutNoticeThresholdsFor('/code/www/demo', true), []);
 
-  // 非字符串或空工作区：直接 null，不发生查询。
-  assert.equal(await service.timeoutNoticeMinutesFor('', false), null);
-  assert.equal(await service.timeoutNoticeMinutesFor(undefined, true), null);
+  // 非字符串或空工作区：直接 []，不发生查询。
+  assert.deepEqual(await service.timeoutNoticeThresholdsFor('', false), []);
+  assert.deepEqual(await service.timeoutNoticeThresholdsFor(undefined, true), []);
 });
 
 // ── 提问通知的纯文本兜底（questionNoticeText）────────────────────────────

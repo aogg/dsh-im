@@ -385,29 +385,49 @@ test('timeout stays opt-in and timeoutNotice normalizes with 40/40 defaults', as
   const { store } = await storeWithBot();
   assert.equal(DEFAULT_TIMEOUT_NOTICE_MINUTES, 40, '存储层默认分钟数为 40，两侧口径一致');
 
-  // 缺省：timeout 读回 false（旧机器人不得突然开始收到超时通知），timeoutNotice 补 40/40。
+  // 缺省：timeout 读回 false（旧机器人不得突然开始收到超时通知），
+  // timeoutNotice 两侧都补单元素默认数组 [40]。
   const saved = await store.setNotification('bot-a', { events: {}, targets: [] });
   assert.equal(saved.events.timeout, false);
-  assert.deepEqual(saved.timeoutNotice, { main: 40, sub: 40 });
+  assert.deepEqual(saved.timeoutNotice, { main: [40], sub: [40] });
 
-  // 合法边界 1 与 10080 收下；部分字段缺省补 40。
+  // 合法边界 1 与 10080 收下；部分字段缺省补 [40]。
   const bounded = await store.setNotification('bot-a', {
     events: { timeout: true },
-    timeoutNotice: { main: 1, sub: 10_080 },
+    timeoutNotice: { main: [1], sub: [10_080] },
   });
   assert.equal(bounded.events.timeout, true, '显式勾选 timeout 持久化为 true');
-  assert.deepEqual(bounded.timeoutNotice, { main: 1, sub: 10_080 });
-  const partial = await store.setNotification('bot-a', { timeoutNotice: { main: 70 } });
-  assert.deepEqual(partial.timeoutNotice, { main: 70, sub: 40 }, '缺 sub 键读回默认 40');
+  assert.deepEqual(bounded.timeoutNotice, { main: [1], sub: [10_080] });
+  const partial = await store.setNotification('bot-a', { timeoutNotice: { main: [70] } });
+  assert.deepEqual(partial.timeoutNotice, { main: [70], sub: [40] }, '缺 sub 键读回默认 [40]');
 
-  // 非法值整单拒绝：0、超上限、小数、非数字、null、多余键、字符串、数组。
+  // 旧 number 形状（旧页面缓存直接写回）：包成单元素数组，与数组同口径。
+  const legacy = await store.setNotification('bot-a', { timeoutNotice: { main: 40, sub: 40 } });
+  assert.deepEqual(legacy.timeoutNotice, { main: [40], sub: [40] }, '旧 number 读回单元素数组');
+  const legacySingle = await store.setNotification('bot-a', { timeoutNotice: { main: 0, sub: 40 } });
+  assert.deepEqual(legacySingle.timeoutNotice, { main: [], sub: [40] },
+    '0 表示不通知：丢弃后该侧为空数组，另一侧照常');
+
+  // 多阈值：去重升序，0 丢弃；空数组与全 0 都表示该类型关闭。
+  const multi = await store.setNotification('bot-a', {
+    timeoutNotice: { main: [120, 40, 120, 0], sub: [0] },
+  });
+  assert.deepEqual(multi.timeoutNotice, { main: [40, 120], sub: [] },
+    '多阈值去重升序，0 丢弃，全 0 = 该类型关闭');
+  const closed = await store.setNotification('bot-a', { timeoutNotice: { main: [], sub: 0 } });
+  assert.deepEqual(closed.timeoutNotice, { main: [], sub: [] }, '空数组与 0 都关闭该类型');
+
+  // 非法值整单拒绝：负数、超上限、小数、非数字项、混合类型项、null、true、
+  // 超 16 条、多余键、顶层字符串、顶层数组。
   for (const bad of [
-    { main: 0, sub: 40 },
-    { main: 40, sub: 10_081 },
-    { main: 1.5 },
-    { main: '40' },
+    { main: -1 },
+    { main: [1.5] },
+    { main: ['40'] },
+    { main: [40, '40'] },
+    { main: Array(17).fill(1) },
     { main: null },
-    { main: 40, other: 1 },
+    { main: true },
+    { main: [40], other: 1 },
     '40',
     [],
   ]) {
@@ -421,7 +441,7 @@ test('documents saved before timeoutNotice read back the 40/40 default', async (
   await store.setNotification('bot-a', {
     events: { timeout: true, completed: true },
     workspaces: [workspace],
-    timeoutNotice: { main: 50, sub: 60 },
+    timeoutNotice: { main: [50], sub: [60] },
   });
   const document = JSON.parse(await readFile(path, 'utf8'));
   assert.equal(document.version, CURRENT_DOCUMENT_VERSION,
@@ -435,8 +455,16 @@ test('documents saved before timeoutNotice read back the 40/40 default', async (
   await reloaded.load();
   const config = reloaded.notificationFor('bot-a');
   assert.equal(config.events.timeout, false, 'timeout 缺键读回 false');
-  assert.deepEqual(config.timeoutNotice, { main: 40, sub: 40 }, 'timeoutNotice 缺字段读回 40/40 默认');
+  assert.deepEqual(config.timeoutNotice, { main: [40], sub: [40] }, 'timeoutNotice 缺字段读回 [40]/[40] 默认');
   assert.equal(config.events.completed, true, '其余字段不受增量回填影响');
+
+  // 更早的版本落盘的是 number 形状：读回单元素数组，而不是当作非法丢弃。
+  document.notifications['bot-a'].timeoutNotice = { main: 25, sub: 90 };
+  await writeFile(path, `${JSON.stringify(document, null, 2)}\n`);
+  const legacy = new BotWorkspaceStore(path, { defaultWorkspace: workspace });
+  await legacy.load();
+  assert.deepEqual(legacy.notificationFor('bot-a').timeoutNotice, { main: [25], sub: [90] },
+    '已存 number 值读回数组');
 });
 
 test('notification binding entries accept ssh:// paths and keep rejecting the rest', async () => {
@@ -1086,7 +1114,7 @@ async function flushAsync() {
   for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
-function timeoutHarness({ delivered, minutesFor, logger = null } = {}) {
+function timeoutHarness({ delivered, thresholdsFor, logger = null } = {}) {
   const service = {
     listWorkspaceNotificationTargets: async () => [{
       channel: 'feishu', botId: 'bot-a', targetId: 'tgt_one',
@@ -1098,7 +1126,8 @@ function timeoutHarness({ delivered, minutesFor, logger = null } = {}) {
       return { sent: true };
     },
     presentWorkspaceQuestion: async () => false,
-    ...(minutesFor ? { timeoutNoticeMinutesFor: minutesFor } : {}),
+    // notifier 按阈值数组安排计时器；返回 number[]（空数组 = 该类型关闭）。
+    ...(thresholdsFor ? { timeoutNoticeThresholdsFor: thresholdsFor } : {}),
   };
   return createWorkspaceNotifier({
     deliveryService: service,
@@ -1117,7 +1146,7 @@ function userMessage(text, rpcId) {
 test('an armed timeout timer fires one info notice with status and open-session buttons', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const delivered = [];
-  const notifier = timeoutHarness({ delivered, minutesFor: async () => 40 });
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [40] });
   await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
   await notifier.enqueue(SESSION.id, SESSION, userMessage('还没跑完的提示词', 'rpc-1'), 'im');
 
@@ -1161,15 +1190,109 @@ test('an armed timeout timer fires one info notice with status and open-session 
   assert.equal(delivered.length, 1);
 });
 
+test('multiple thresholds each fire one notice carrying its own minutes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  // 并集查询返回多条阈值（升序）：每条各安排一个计时器、各发一条通知。
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [40, 120, 240] });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, userMessage('多阈值提示词', 'rpc-1'), 'im');
+
+  // 39 分钟：一条都还没到。
+  t.mock.timers.tick(TIMEOUT_TICK(39));
+  await flushAsync();
+  assert.equal(delivered.length, 0);
+
+  // 40 分钟：第一条（正文写它自己的阈值）。
+  t.mock.timers.tick(TIMEOUT_TICK(1));
+  await flushAsync();
+  assert.equal(delivered.length, 1);
+  assert.match(delivered[0].text, /已超过设定阈值（40 分钟）仍未结束/);
+
+  // 120 分钟：第二条，去重键含阈值所以不会被第一条挡住。
+  t.mock.timers.tick(TIMEOUT_TICK(80));
+  await flushAsync();
+  assert.equal(delivered.length, 2);
+  assert.match(delivered[1].text, /已超过设定阈值（120 分钟）仍未结束/);
+
+  // 240 分钟：第三条。
+  t.mock.timers.tick(TIMEOUT_TICK(120));
+  await flushAsync();
+  assert.equal(delivered.length, 3);
+  assert.match(delivered[2].text, /已超过设定阈值（240 分钟）仍未结束/);
+  assert.deepEqual(delivered.map((entry) => entry.options.notice.title),
+    ['⏰[超时] 会话运行超时', '⏰[超时] 会话运行超时', '⏰[超时] 会话运行超时']);
+
+  // 每个阈值只发一次：再走一小时没有第四条。
+  t.mock.timers.tick(TIMEOUT_TICK(60));
+  await flushAsync();
+  assert.equal(delivered.length, 3);
+});
+
+test('an empty threshold list arms nothing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  // 该类型关闭（空数组），或阈值列表里的条目都不可用（0 / 非整数 / 重复）：
+  // 一律不安排计时器，也不产生任何通知。
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [] });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, userMessage('关闭了超时通知', 'rpc-1'), 'im');
+  t.mock.timers.tick(TIMEOUT_TICK(300));
+  await flushAsync();
+  assert.equal(delivered.length, 0);
+
+  // 只有不可用条目（0 / 小数 / 重复）时同样安静：防御 service 的异常返回。
+  const odd = timeoutHarness({ delivered, thresholdsFor: async () => [0, 1.5, -5, 40, 40] });
+  await odd.enqueue('session-2', { id: 'session-2', header: { cwd: '/code/www/demo' } },
+    { type: 'turn/start', data: { turn: 1 } }, 'other');
+  t.mock.timers.tick(TIMEOUT_TICK(40));
+  await flushAsync();
+  assert.equal(delivered.length, 1, '只有合法的 40 被安排，且重复条目只发一条');
+  assert.match(delivered[0].text, /已超过设定阈值（40 分钟）/);
+});
+
+test('a multi-threshold turn is fully cleared by turn/end and by close', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [10, 20, 30] });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, userMessage('三条阈值', 'rpc-1'), 'im');
+
+  // 10 分钟那条先到点，已经发出。
+  t.mock.timers.tick(TIMEOUT_TICK(10));
+  await flushAsync();
+  assert.equal(delivered.length, 1);
+
+  // 回合结束：剩下 20/30 两条一起清掉，之后不会补发超时通知
+  // （turn/end 本身只多一条完成通知）。
+  await notifier.enqueue(SESSION.id, SESSION,
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }, 'other');
+  await flushAsync();
+  const afterTurnEnd = delivered.length;
+  assert.equal(afterTurnEnd, 2, '超时一条 + 完成一条');
+  t.mock.timers.tick(TIMEOUT_TICK(30));
+  await flushAsync();
+  assert.equal(delivered.length, afterTurnEnd, 'turn/end 清掉剩余全部阈值');
+
+  // close() 同样清掉整组阈值：新回合里一条都不发。
+  const closed = timeoutHarness({ delivered, thresholdsFor: async () => [5, 15] });
+  await closed.enqueue('session-2', { id: 'session-2', header: { cwd: '/code/www/demo' } },
+    { type: 'turn/start', data: { turn: 1 } }, 'other');
+  closed.close();
+  t.mock.timers.tick(TIMEOUT_TICK(15));
+  await flushAsync();
+  assert.equal(delivered.length, afterTurnEnd, 'close 清掉剩余全部阈值');
+});
+
 test('a subagent timeout notice leads with the 子会话 marker and asks for the sub threshold', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const delivered = [];
   const lookups = [];
   const notifier = timeoutHarness({
     delivered,
-    minutesFor: async (workspace, isSub) => {
+    thresholdsFor: async (workspace, isSub) => {
       lookups.push([workspace, isSub]);
-      return isSub ? 15 : 40;
+      return isSub ? [15] : [40];
     },
   });
   const sub = { ...SESSION, id: 'session-sub', header: { cwd: '/code/www/demo', origin: 'subagent' } };
@@ -1193,7 +1316,7 @@ test('a subagent timeout notice leads with the 子会话 marker and asks for the
 test('turn/end before the threshold disarms the timer and sends nothing', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const delivered = [];
-  const notifier = timeoutHarness({ delivered, minutesFor: async () => 40 });
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [40] });
   await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
   // 用户主动取消保持静默：超时计时器随 turn/end 清理，也不会混入完成通知。
   await notifier.enqueue(SESSION.id, SESSION,
@@ -1207,8 +1330,8 @@ test('nothing is armed without a listening bot, a workspace, or a working lookup
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const delivered = [];
 
-  // 没有机器人勾选 timeout（查询返回 null）：不安排、不发送。
-  const idle = timeoutHarness({ delivered, minutesFor: async () => null });
+  // 没有机器人勾选 timeout（查询返回 []，即该类型关闭）：不安排、不发送。
+  const idle = timeoutHarness({ delivered, thresholdsFor: async () => [] });
   await idle.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
   t.mock.timers.tick(TIMEOUT_TICK(40));
   await flushAsync();
@@ -1218,7 +1341,7 @@ test('nothing is armed without a listening bot, a workspace, or a working lookup
   const warnings = [];
   const broken = timeoutHarness({
     delivered,
-    minutesFor: async () => {
+    thresholdsFor: async () => {
       throw Object.assign(new Error('registry down'), { code: 'registry-down' });
     },
     logger: { debug() {}, warn: (message) => warnings.push(message) },
@@ -1231,11 +1354,19 @@ test('nothing is armed without a listening bot, a workspace, or a working lookup
   assert.equal(warnings.length, 1, '查询失败只 warn 一条');
   assert.match(warnings[0], /session-timeout lookup failure/);
 
+  // 查询返回非数组（防御性）：同样不安排，不抛错。
+  const notArray = timeoutHarness({ delivered, thresholdsFor: async () => 40 });
+  await notArray.enqueue('session-4', { id: 'session-4', header: { cwd: '/code/www/demo' } },
+    { type: 'turn/start', data: { turn: 1 } }, 'other');
+  t.mock.timers.tick(TIMEOUT_TICK(40));
+  await flushAsync();
+  assert.equal(delivered.length, 0);
+
   // 会话没有工作区：连阈值查询都不发生。
   const lookups = [];
   const homeless = timeoutHarness({
     delivered,
-    minutesFor: async (...args) => lookups.push(args),
+    thresholdsFor: async (...args) => lookups.push(args),
   });
   await homeless.enqueue('session-3', { id: 'session-3', header: {} },
     { type: 'turn/start', data: { turn: 1 } }, 'other');
@@ -1248,7 +1379,7 @@ test('nothing is armed without a listening bot, a workspace, or a working lookup
 test('a pending question defers the timeout until the next user message restarts it', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const delivered = [];
-  const notifier = timeoutHarness({ delivered, minutesFor: async () => 30 });
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [30] });
   await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
   await notifier.enqueue(SESSION.id, SESSION, userMessage('继续部署'), 'im');
 
@@ -1276,7 +1407,7 @@ test('a pending question defers the timeout until the next user message restarts
 test('a re-armed timer in the same turn cannot send a second timeout notice', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const delivered = [];
-  const notifier = timeoutHarness({ delivered, minutesFor: async () => 20 });
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [20] });
   await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
   t.mock.timers.tick(TIMEOUT_TICK(20));
   await flushAsync();
@@ -1293,7 +1424,7 @@ test('a re-armed timer in the same turn cannot send a second timeout notice', as
 test('close() clears every armed timeout timer', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const delivered = [];
-  const notifier = timeoutHarness({ delivered, minutesFor: async () => 40 });
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [40] });
   await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
   notifier.close();
   t.mock.timers.tick(TIMEOUT_TICK(40));
