@@ -109,6 +109,135 @@ function formatDuration(ms) {
   return `${seconds}秒`;
 }
 
+/**
+ * 超时通知的「最后活动」卡住判定线：距最近一次模型/工具事件超过该时长，
+ * 提示回合可能已卡住；否则提示仍在产出。一次长工具调用可能静默数分钟，
+ * 阈值取 5 分钟，避免把正常的长工具运行误报成卡死。
+ */
+const TIMEOUT_IDLE_STALL_MS = 5 * 60_000;
+/**
+ * 兜底读取当前模型的时限：回合里从未收到 request/header（如进程刚重启、
+ * 事件缺口）时向 session.models() 发起的有界读取，与 /status 可选字段同口径。
+ */
+const TIMEOUT_MODEL_READ_TIMEOUT_MS = 3_000;
+
+/** token 数的可读缩写：一万以内原样，更大按「万/亿」保留 1–2 位小数。 */
+function formatTokens(value) {
+  if (!Number.isFinite(value) || value < 0) return null;
+  if (value < 10_000) return String(Math.round(value));
+  if (value < 100_000_000) return `${(value / 10_000).toFixed(value < 1_000_000 ? 2 : 1)}万`;
+  return `${(value / 100_000_000).toFixed(2)}亿`;
+}
+
+/** 把一条 assistant/message 的 provider 用量累进回合累计值；缺失或非法字段静默跳过。 */
+function accumulateUsage(state, usage) {
+  if (!usage || typeof usage !== 'object') return;
+  if (!state.usage) {
+    state.usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: 0 };
+  }
+  const add = (key, value) => {
+    if (Number.isFinite(value) && value >= 0) state.usage[key] += value;
+  };
+  add('input', usage.inputTokens);
+  add('output', usage.outputTokens);
+  add('cacheRead', usage.cacheReadTokens);
+  add('cacheWrite', usage.cacheWriteTokens);
+  add('reasoning', usage.reasoningTokens);
+}
+
+/** 记录回合最后一次 agent 侧活动的时间与描述（模型输出 / 工具调用）。 */
+function touchActivity(state, description) {
+  state.lastActivityAt = Date.now();
+  if (description) state.lastActivity = description;
+}
+
+/** request/header 的调用配置 → 通知用的模型三元组；字段不完整一律视为未知。 */
+function modelOfHeader(config) {
+  if (!config || typeof config !== 'object') return null;
+  const provider = typeof config.provider === 'string' && config.provider ? config.provider : null;
+  const model = typeof config.model === 'string' && config.model ? config.model : null;
+  if (!provider || !model) return null;
+  const effort = typeof config.reasoningEffort === 'string' && config.reasoningEffort
+    ? config.reasoningEffort
+    : null;
+  return { provider, model, effort };
+}
+
+/** 「模型：provider/model（推理 effort）」文本；未知返回 null（由行构建器落「—」）。 */
+function modelText(model) {
+  if (!model?.provider || !model?.model) return null;
+  return `${model.provider}/${model.model}${model.effort ? `（推理 ${model.effort}）` : ''}`;
+}
+
+/**
+ * 超时通知的四行性能字段（固定行数，缺值落「—」，与既有字段块同约定）：
+ * 模型 / 步数·工具调用 / Token 累计 / 最后活动。全部来自进程内事件累计，
+ * 不发起任何 RPC；model 允许调用方传入兜底读取的结果。
+ */
+function timeoutMetricsLines({ model = null, steps = null, toolCalls = 0, usage = null, lastActivityAt = null, lastActivity = null } = {}) {
+  const modelLine = `模型：${modelText(model) ?? '—'}`;
+  const stepText = Number.isSafeInteger(steps) ? `${steps + 1} 步` : null;
+  const toolText = toolCalls > 0 ? `${toolCalls} 次` : null;
+  let progressLine;
+  if (stepText && toolText) progressLine = `步数：${stepText} · 工具调用 ${toolText}`;
+  else if (stepText) progressLine = `步数：${stepText} · 工具调用 —`;
+  else if (toolText) progressLine = `步数：— · 工具调用 ${toolText}`;
+  else progressLine = '步数：— · 工具调用 —';
+  let tokenLine = 'Token：—';
+  if (usage && Object.values(usage).some((value) => value > 0)) {
+    const extras = [];
+    if (usage.cacheRead > 0) extras.push(`缓存读 ${formatTokens(usage.cacheRead)}`);
+    if (usage.cacheWrite > 0) extras.push(`缓存写 ${formatTokens(usage.cacheWrite)}`);
+    if (usage.reasoning > 0) extras.push(`推理 ${formatTokens(usage.reasoning)}`);
+    tokenLine = `Token：入 ${formatTokens(usage.input)} · 出 ${formatTokens(usage.output)}`
+      + (extras.length > 0 ? `（${extras.join(' · ')}）` : '');
+  }
+  let activityLine = '最后活动：—';
+  if (lastActivityAt != null) {
+    const idle = Math.max(0, Date.now() - lastActivityAt);
+    activityLine = `最后活动：${formatDuration(idle)}前${lastActivity ? `（${lastActivity}）` : ''}`;
+  }
+  return [modelLine, progressLine, tokenLine, activityLine];
+}
+
+/** 超时正文的第二行：按「最后活动距今多久」给出卡住/仍在产出两种解读。 */
+function timeoutBodyHint({ lastActivityAt = null } = {}, now = Date.now()) {
+  if (lastActivityAt == null) return null;
+  const idle = Math.max(0, now - lastActivityAt);
+  return idle >= TIMEOUT_IDLE_STALL_MS
+    ? `最近 ${formatDuration(idle)} 无新的模型/工具事件，回合可能已卡住，建议检查进度或停止后重试。`
+    : '回合仍在产出新的模型/工具事件，可继续等待其完成。';
+}
+
+/**
+ * 有界竞速：promise 既不抛错也不允许超过 timeoutMs——宿主侧读取链可能无视
+ * signal，超时/失败一律落 null，绝不拖住通知本身的发送。
+ */
+function withinTimeout(promise, timeoutMs) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), timeoutMs);
+    timer?.unref?.();
+    Promise.resolve(promise).then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      () => { clearTimeout(timer); resolve(null); },
+    );
+  });
+}
+
+/** 兜底模型读取：session.models() 的 current（provider/model/reasoningEffort），失败为 null。 */
+async function readSessionModel(session) {
+  if (typeof session?.models !== 'function') return null;
+  try {
+    const catalog = await withinTimeout(
+      session.models({ signal: AbortSignal.timeout(TIMEOUT_MODEL_READ_TIMEOUT_MS) }),
+      TIMEOUT_MODEL_READ_TIMEOUT_MS,
+    );
+    return modelOfHeader(catalog?.current);
+  } catch {
+    return null;
+  }
+}
+
 function failureLabel(reason) {
   const kind = typeof reason === 'string' ? reason : reason?.kind;
   if (kind === 'error') return 'error';
@@ -245,9 +374,11 @@ function failureNotice({ label, title, sessionId, firstPrompt, prompt, startedAt
 /**
  * 会话超时通知（info，⏰[超时]）：字段块与 completed 同款式；子会话在字段块
  * 最前面多一行「类型：子会话」。`minutes` 是触发本条通知的那条阈值（分钟）；
- * 一个回合里每条生效阈值各发一条。
+ * 一个回合里每条生效阈值各发一条。`metrics` 是四行性能字段（模型 / 步数·工具
+ * 调用 / Token / 最后活动，缺值落「—」），`hint` 是按最后活动距今时长给出的
+ * 卡住/仍在产出解读行，两者都由 fireTimeoutNotice 组好传入。
  */
-function timeoutNotice({ label, title, sessionId, firstPrompt, prompt, startedAt, minutes, isSub }) {
+function timeoutNotice({ label, title, sessionId, firstPrompt, prompt, startedAt, minutes, isSub, metrics = [], hint = null }) {
   return composeNotice({
     title: TIMEOUT_HEADER,
     severity: 'info',
@@ -260,8 +391,11 @@ function timeoutNotice({ label, title, sessionId, firstPrompt, prompt, startedAt
       `本条提示词：${prompt ?? '—'}`,
       `时间：${formatLocalTime(Date.now())}`,
       `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
+      ...metrics,
     ].join('\n'),
-    body: `已超过设定阈值（${minutes} 分钟）仍未结束，请留意任务进度。`,
+    body: hint
+      ? `已超过设定阈值（${minutes} 分钟）仍未结束，请留意任务进度。\n${hint}`
+      : `已超过设定阈值（${minutes} 分钟）仍未结束，请留意任务进度。`,
   });
 }
 
@@ -706,6 +840,11 @@ export function createWorkspaceNotifier({
     const label = workspaceLabel(state.workspace, workspaceEntriesNow());
     const title = sessionTitle(state.session);
     const isSub = state.session?.header?.origin === 'subagent';
+    // 模型兜底：回合里没收到过 request/header（进程刚重启错过、事件缺口）时，
+    // 有界读一次 session.models() 的 current；仍拿不到就落「—」。
+    const model = state.model ?? await readSessionModel(state.session);
+    const metrics = timeoutMetricsLines({ ...state, model });
+    const hint = timeoutBodyHint(state);
     const notice = timeoutNotice({
       label,
       title,
@@ -715,6 +854,8 @@ export function createWorkspaceNotifier({
       startedAt: state.startedAt,
       minutes,
       isSub,
+      metrics,
+      hint,
     });
     await notify(state.session, state, 'timeout', notice.text, {
       severity: 'info',
@@ -877,6 +1018,17 @@ export function createWorkspaceNotifier({
         startedAt: Date.now(),
         prompt: null,
         assistant: new AssistantTextAccumulator(),
+        // 超时通知的性能字段（进程内事件累计，turn/end 随 state 一起消失）：
+        // model 是最近一次 request/header 的调用配置（正在跑哪个模型），
+        // steps 是 0 基的最大步号，usage 是回合内各次模型调用的 token 累计，
+        // lastActivityAt/lastActivity 供「最后活动」与卡住判定使用。
+        model: null,
+        steps: null,
+        toolCalls: 0,
+        lastTool: null,
+        usage: null,
+        lastActivityAt: null,
+        lastActivity: null,
       };
       turns.set(sessionId, state);
       // 会话超时通知：本回合每个生效阈值各一个一次性计时器。无工作区、无
@@ -891,6 +1043,31 @@ export function createWorkspaceNotifier({
     if (event.type === 'step/start') {
       if (event.data?.turn !== undefined && event.data.turn !== state.turn) return;
       state.step = Number.isSafeInteger(event.data?.step) ? event.data.step : null;
+      if (Number.isSafeInteger(state.step) && (state.steps === null || state.step > state.steps)) {
+        state.steps = state.step;
+      }
+      return;
+    }
+    // 超时通知的性能字段来源：request/header 携带本回合实际使用的模型路由
+    // （provider/model/reasoningEffort，循环只在校验快照时落盘），tool/call、
+    // tool/result 与 assistant/message 的 usage 逐步累计工具与 token 指标。
+    // 这些事件不参与 completed/failed 的正文，只被超时通知消费。
+    if (event.type === 'request/header') {
+      const model = modelOfHeader(event.data?.header?.config);
+      if (model) state.model = model;
+      return;
+    }
+    if (event.type === 'tool/call') {
+      if (event.data?.turn !== undefined && event.data.turn !== state.turn) return;
+      state.toolCalls += 1;
+      const name = typeof event.data?.name === 'string' && event.data.name ? event.data.name : null;
+      if (name) state.lastTool = name;
+      touchActivity(state, name ? `工具 ${name}` : '工具调用');
+      return;
+    }
+    if (event.type === 'tool/result') {
+      if (event.data?.turn !== undefined && event.data.turn !== state.turn) return;
+      touchActivity(state, state.lastTool ? `工具 ${state.lastTool}` : '工具调用');
       return;
     }
     if (event.type === 'user/message') {
@@ -905,10 +1082,13 @@ export function createWorkspaceNotifier({
       return;
     }
     if (event.type === 'assistant/message') {
-      if (event.surfaceOp !== 'append' || event.data?.interrupted === true
-        || (event.data?.turn !== undefined && event.data.turn !== state.turn)) return;
+      // usage 与中断标记无关：即使本条输出被中断，已消耗的 token 也计入累计。
+      if (event.data?.turn !== undefined && event.data.turn !== state.turn) return;
+      accumulateUsage(state, event.data?.usage);
+      if (event.surfaceOp !== 'append' || event.data?.interrupted === true) return;
       const step = Number.isSafeInteger(event.data?.step) ? event.data.step : state.step;
       state.assistant.setCanonical(step, textFromHarnessContent(event.data?.message?.content));
+      touchActivity(state, '模型输出');
       return;
     }
     if (event.type !== 'turn/end' || event.data?.turn !== state.turn) return;

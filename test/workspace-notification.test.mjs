@@ -1109,6 +1109,8 @@ test('a turn notice carries severity styling and action buttons in one delivery'
 // 快进分钟级时长，真实等待为 0；notifier 的内部异步用 setImmediate 排空。
 
 const TIMEOUT_TICK = (minutes) => minutes * 60_000;
+/** notifier 的模型兜底读取时限（3 秒）；测试用同一常量快进有界竞速的兜底计时器。 */
+const TIMEOUT_MODEL_READ_FALLBACK_MS = 3_000;
 
 async function flushAsync() {
   for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve));
@@ -1227,6 +1229,104 @@ test('multiple thresholds each fire one notice carrying its own minutes', async 
   t.mock.timers.tick(TIMEOUT_TICK(60));
   await flushAsync();
   assert.equal(delivered.length, 3);
+});
+
+test('a timeout notice carries the running model and agent performance metrics', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const delivered = [];
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [40] });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, userMessage('长任务提示词', 'rpc-1'), 'im');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'request/header',
+    data: { header: { config: { provider: 'deepseek', model: 'deepseek-chat', reasoningEffort: 'high' } }, reason: 'new' },
+  }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'step/start', data: { turn: 1, step: 0 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'tool/call', data: { turn: 1, step: 0, callId: 'c1', name: 'bash', arguments: '{}' } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'tool/result', data: { turn: 1, step: 0, message: {} } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'assistant/message',
+    surfaceOp: 'append',
+    data: {
+      turn: 1, step: 0,
+      message: { content: [{ type: 'text', text: '进展顺利' }] },
+      usage: { inputTokens: 123_456, outputTokens: 45_678, cacheReadTokens: 89_012, reasoningTokens: 23_456 },
+    },
+  }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'step/start', data: { turn: 1, step: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'tool/call', data: { turn: 1, step: 1, callId: 'c2', name: 'read', arguments: '{}' } }, 'other');
+
+  // 39 分钟处工具返回，最后活动刷新到 1 分钟前；到点提示「仍在产出」。
+  t.mock.timers.tick(TIMEOUT_TICK(39));
+  await flushAsync();
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'tool/result', data: { turn: 1, step: 1, message: {} } }, 'other');
+
+  t.mock.timers.tick(TIMEOUT_TICK(1));
+  await flushAsync();
+  assert.equal(delivered.length, 1);
+  const text = delivered[0].text;
+  assert.match(text, /模型：deepseek\/deepseek-chat（推理 high）\n/u);
+  assert.match(text, /步数：2 步 · 工具调用 2 次\n/u);
+  assert.match(text, /Token：入 12\.35万 · 出 4\.57万（缓存读 8\.90万 · 推理 2\.35万）\n/u);
+  assert.match(text, /最后活动：1分0秒前（工具 read）\n/u);
+  assert.match(text, /已超过设定阈值（40 分钟）仍未结束，请留意任务进度。\n回合仍在产出新的模型\/工具事件，可继续等待其完成。/u);
+});
+
+test('a stalled turn gets the stuck hint instead of the still-producing one', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const delivered = [];
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [40] });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'request/header', data: { header: { config: { provider: 'deepseek', model: 'deepseek-chat' } }, reason: 'new' } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'step/start', data: { turn: 1, step: 0 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'tool/call', data: { turn: 1, step: 0, callId: 'c1', name: 'bash', arguments: '{}' } }, 'other');
+  // 开局后 40 分钟无任何新事件：最后活动停在 40 分钟前，判定为可能卡住。
+  t.mock.timers.tick(TIMEOUT_TICK(40));
+  await flushAsync();
+  assert.equal(delivered.length, 1);
+  const text = delivered[0].text;
+  assert.match(text, /模型：deepseek\/deepseek-chat\n/u, '无 reasoningEffort 时省略推理括号');
+  assert.match(text, /步数：1 步 · 工具调用 1 次\n/u);
+  assert.match(text, /最后活动：40分0秒前（工具 bash）\n/u);
+  assert.match(text, /最近 40分0秒 无新的模型\/工具事件，回合可能已卡住，建议检查进度或停止后重试。/u);
+});
+
+test('timeout metrics degrade to — and the model falls back to session.models()', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const delivered = [];
+  // 无 request/header 时兜底走 session.models() 的 current；缺失 / 抛错 /
+  // 永不落定（有界竞速兜住）的会话各自落「—」。
+  const slowSession = { ...SESSION, id: 'session-slow', models: () => new Promise(() => {}) };
+  const badSession = { ...SESSION, id: 'session-bad', models: async () => { throw new Error('boom'); } };
+  const goodSession = {
+    ...SESSION,
+    id: 'session-good',
+    models: async () => ({ current: { provider: 'openai', model: 'gpt-5.2', reasoningEffort: 'medium' } }),
+  };
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [40] });
+  for (const session of [slowSession, badSession, goodSession]) {
+    await notifier.enqueue(session.id, session, { type: 'turn/start', data: { turn: 1 } }, 'other');
+    await notifier.enqueue(session.id, session, userMessage('兜底提示词', 'rpc-1'), 'im');
+  }
+  t.mock.timers.tick(TIMEOUT_TICK(40));
+  await flushAsync();
+  // 立即落定（正常返回 / 抛错）的两条先发；永不落定的慢会话还挂在有界读取上，
+  // 3 秒兜底计时器此刻才创建，属于 40 分钟 tick 窗口之外。
+  assert.equal(delivered.length, 2);
+  t.mock.timers.tick(TIMEOUT_MODEL_READ_FALLBACK_MS);
+  await flushAsync();
+  assert.equal(delivered.length, 3);
+  const bySession = Object.fromEntries(delivered.map((entry) => [entry.text.match(/Session ID：([\w-]+)/u)[1], entry.text]));
+  assert.match(bySession['session-good'], /模型：openai\/gpt-5\.2（推理 medium）\n/u);
+  assert.match(bySession['session-slow'], /模型：—\n/u);
+  assert.match(bySession['session-bad'], /模型：—\n/u);
+  for (const text of Object.values(bySession)) {
+    assert.match(text, /步数：— · 工具调用 —\n/u);
+    assert.match(text, /Token：—\n/u);
+    assert.match(text, /最后活动：—\n/u);
+    // 无任何活动记录时不给卡住/产出解读，正文保持单行。
+    assert.equal(text.split('\n\n')[1].includes('\n'), false);
+  }
 });
 
 test('an empty threshold list arms nothing', async (t) => {
