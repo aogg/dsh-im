@@ -503,6 +503,7 @@ async function scopeFixture(t) {
   await mkdir(workspace2);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace: workspace }).load();
   await workspaces.ensure('bot_one');
+  await workspaces.setNotification('bot_one', { events: { completed: true }, workspaces: [], directories: ['/'] });
   return { path, workspace, workspace2, workspaces };
 }
 

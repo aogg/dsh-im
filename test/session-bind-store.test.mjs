@@ -395,6 +395,7 @@ test('a workspace switch during adoption wins instead of being overwritten by th
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_adoption_race');
+  await workspaces.setNotification('bot_adoption_race', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = memoryState({ conversation: 'session-old', other: 'session-other' });
   const adoptionStarted = deferred();
   const releaseAdoption = deferred();
@@ -421,6 +422,7 @@ test('the store queue rejects a generation change after adoption validation', as
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_queue_fence');
+  await workspaces.setNotification('bot_queue_fence', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = memoryState({ conversation: 'session-old', other: 'session-other' });
   const bindInQueue = workspaces.bindWorkspaceSession.bind(workspaces);
   workspaces.bindWorkspaceSession = async (...args) => {
@@ -451,6 +453,7 @@ test('a workspace switch cannot interleave between bind persistence and its sess
   } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_serial');
+  await workspaces.setNotification('bot_serial', { events: { completed: true }, workspaces: [], directories: ['/'] });
   let sessions = { first: 'session-old', second: 'session-other' };
   const setStarted = deferred();
   const releaseSet = deferred();
@@ -492,6 +495,7 @@ test('a later workspace generation cannot be reported as the completed binding',
   } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_late_switch');
+  await workspaces.setNotification('bot_late_switch', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = memoryState({ conversation: 'session-old' });
   const bindInQueue = workspaces.bindWorkspaceSession.bind(workspaces);
   workspaces.bindWorkspaceSession = async (...args) => {
@@ -581,6 +585,7 @@ test('two conversations sharing one Session keep independent generation handles'
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_shared_session');
+  await workspaces.setNotification('bot_shared_session', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = memoryState({ first: 'session-shared', second: 'session-shared' });
   const bothExistenceChecksStarted = deferred();
   const releaseExistenceChecks = deferred();
@@ -636,6 +641,7 @@ test('an old handle stays stale after switching away and rebinding the same Sess
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_rebind_same_id');
+  await workspaces.setNotification('bot_rebind_same_id', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = memoryState({ first: 'session-shared' });
   const existenceStarted = deferred();
   const releaseExistence = deferred();
@@ -684,6 +690,7 @@ test('a Session created before a switch keeps its original generation provenance
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_create_provenance');
+  await workspaces.setNotification('bot_create_provenance', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = memoryState();
   const creationStarted = deferred();
   const releaseCreation = deferred();

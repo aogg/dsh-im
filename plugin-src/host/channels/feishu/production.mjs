@@ -25,6 +25,7 @@ import { MultiBotDshFeishuController } from '../../../../src/channels/feishu/mul
 import { StateStore } from '../../../../src/channels/feishu/state-store.mjs';
 import {
   BotWorkspaceStore,
+  constrainConfiguredBotWorkspaces,
   createBotWorkspaceScope,
   createWorkspaceAwareController,
   observeBotWorkspaceRemovals,
@@ -207,6 +208,15 @@ export async function createProductionController(ctx, config = {}, internals = {
     if (!botConfig) throw new Error('Unknown Feishu bot');
     return stateFor(botConfig);
   };
+  // 启动归位：未绑定通知工作区的机器人固定在默认 IM 工作区（默认即
+  // $DSH_HOME/im），历史漂移的记录连同旧会话绑定一起被拉回，防止旧工作区
+  // 的会话把新回合继续带去别的目录。单台失败只记日志，不阻断渠道启动。
+  await constrainConfiguredBotWorkspaces({
+    workspaces,
+    botIds: configuredBots.map((bot) => bot.id),
+    clearSessionsFor: (botId) => stateForBotId(botId).then((state) => state.clearSessions()),
+    logger,
+  });
   /**
    * 同一份状态的同步读取（只返回已加载的）。给 deliveryService 的同步会话反查
    * 用：未加载的机器人返回 null，而不是在同步路径里启动磁盘读取。

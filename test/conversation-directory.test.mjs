@@ -77,6 +77,7 @@ test('group directories stay beside a generated private directory and repair nes
   const config = { enabled: true, strategy: 'per-conversation', prefix: 'feishu-' };
   const store = await new BotWorkspaceStore(path, { defaultWorkspace: root }).load();
   await store.ensure(botId);
+  await store.setNotification(botId, { events: { completed: true }, workspaces: [], directories: ['/'] });
   await store.setConversationDirectory(botId, config);
   const privateDirectory = (await store.prepareConversationDirectory(botId, privateKey)).workspace;
   await store.setConversationDirectory(botId, { ...config, prefix: 'new-prefix-' });

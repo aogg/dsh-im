@@ -36,6 +36,7 @@ async function fixture(t) {
   const storePath = join(storeDirectory, 'workspaces.json');
   const workspaces = await new BotWorkspaceStore(storePath, { defaultWorkspace: workspaceA }).load();
   await workspaces.ensure(BOT);
+  await workspaces.setNotification(BOT, { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = await new ConversationStateStore(join(root, 'state.json')).load();
   const sessionWorkspaces = new Map([
     ['session-a', workspaceA], ['session-b', workspaceB], ['session-c', workspaceC],

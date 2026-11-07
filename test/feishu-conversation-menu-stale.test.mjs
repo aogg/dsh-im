@@ -20,6 +20,7 @@ async function fixture(t) {
     defaultWorkspace: workspaceA,
   }).load();
   await workspaces.ensure('bot_feishu_menu');
+  await workspaces.setNotification('bot_feishu_menu', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = await new StateStore(join(root, 'state.json')).load();
   const adopted = [];
   const scope = createBotWorkspaceScope({

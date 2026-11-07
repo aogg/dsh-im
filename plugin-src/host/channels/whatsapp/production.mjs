@@ -17,6 +17,7 @@ import {
   BotWorkspaceStore,
   createBotWorkspaceScope,
   createWorkspaceAwareController,
+  constrainConfiguredBotWorkspaces,
   observeBotWorkspaceRemovals,
 } from '../../../../src/channels/shared/bot-workspace-store.mjs';
 import { prepareBotWorkspace } from '../../../../src/channels/shared/default-workspace.mjs';
@@ -91,6 +92,15 @@ export async function createProductionController(ctx, config = {}, internals = {
     }
     return state;
   };
+  // 启动归位：未绑定通知工作区的机器人固定在默认 IM 工作区（默认即
+  // $DSH_HOME/im），历史漂移的记录连同旧会话绑定一起被拉回，防止旧工作区
+  // 的会话把新回合继续带去别的目录。单台失败只记日志，不阻断渠道启动。
+  await constrainConfiguredBotWorkspaces({
+    workspaces,
+    botIds: configuredBots.map((bot) => bot.botId),
+    clearSessionsFor: (botId) => stateFor(botId).then((state) => state.clearSessions()),
+    logger,
+  });
   const commandExecutor = createHarnessCommandExecutor(ctx, internals.commandExecutor);
   const inboundTtl = internals.inboundTtl ?? getInboundTtlRuntime(ctx, config);
   const inboundTtlService = inboundTtl?.service ?? inboundTtl;

@@ -151,6 +151,7 @@ test('legacy enhancement settings migrate in memory and persist lazily on the ne
 test('complete per-bot settings persist all switch combinations and explicit empty fields/text', async (t) => {
   const { path, directory, store } = await fixture(t);
   await store.ensure('bot_one', { defaultAgentPreset: 'preset-one' });
+  await store.setNotification('bot_one', { events: { completed: true }, workspaces: [], directories: ['/'] });
   await store.ensure('bot_two');
   const generation = store.generationFor('bot_one');
   const incarnation = store.incarnationFor('bot_one');
@@ -333,6 +334,7 @@ for (const recovery of ['retry', 'restart']) {
         async createRuntime({ botId }) {
           runtimeStarts.push(botId);
           await workspaces.ensure(botId);
+          await workspaces.setNotification(botId, { events: { completed: true }, workspaces: [], directories: ['/'] });
           return {
             status: { ready: true, connectionState: 'connected', harnessReachable: true },
             async start() {},

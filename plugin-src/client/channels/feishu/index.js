@@ -650,7 +650,11 @@ export function BotCard({
       },
         h(WorkspaceEditor, {
           workspace: connection.workspace,
-          locked: connection.conversationDirectory?.enabled === true,
+          locked: connection.workspaceSwitchAllowed === false
+            || connection.conversationDirectory?.enabled === true,
+          lockedReason: connection.workspaceSwitchAllowed === false
+            ? '未绑定通知工作区，固定使用默认 IM 工作区。'
+            : undefined,
           disabled: Boolean(busy),
           onSave: onWorkspaceSave,
         }),

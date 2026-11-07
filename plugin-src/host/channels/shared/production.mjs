@@ -15,6 +15,7 @@ import {
 } from '../../inbound-ttl-runtime.mjs';
 import {
   BotWorkspaceStore,
+  constrainConfiguredBotWorkspaces,
   createBotWorkspaceScope,
   createWorkspaceAwareController,
   observeBotWorkspaceRemovals,
@@ -121,6 +122,15 @@ export async function createTokenProductionController(ctx, config, internals, de
   // answer from state that is already loaded in this process, and the first prompt
   // of a session arrives long before any delivery call would load it.
   await Promise.all(configuredBots.map((bot) => stateFor(bot.botId).catch(() => null)));
+  // 启动归位：未绑定通知工作区的机器人固定在默认 IM 工作区（默认即
+  // $DSH_HOME/im），历史漂移的记录连同旧会话绑定一起被拉回，防止旧工作区
+  // 的会话把新回合继续带去别的目录。单台失败只记日志，不阻断渠道启动。
+  await constrainConfiguredBotWorkspaces({
+    workspaces,
+    botIds: configuredBots.map((bot) => bot.botId),
+    clearSessionsFor: (botId) => stateFor(botId).then((state) => state.clearSessions()),
+    logger,
+  });
   const commandExecutor = createHarnessCommandExecutor(ctx, internals.commandExecutor);
   const inboundTtl = internals.inboundTtl ?? getInboundTtlRuntime(ctx, config);
   const inboundTtlService = inboundTtl?.service ?? inboundTtl;

@@ -207,6 +207,7 @@ test('conversation overrides and Feishu directory isolation take precedence over
     defaultWorkspace: f.base, groupByAgentPreset: true,
   }).load();
   await workspaces.ensure('bot', { defaultAgentPreset: 'research' });
+  await workspaces.setNotification('bot', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = await new ConversationStateStore(join(f.root, 'state.json')).load();
   const scope = createBotWorkspaceScope(f.harness, { botId: 'bot', workspaces, state, agentPresetCatalog: catalog });
   await scope.harness.switchConversationWorkspace('manual', f.manual);
@@ -231,6 +232,7 @@ async function conversationFixture(t) {
     defaultWorkspace: f.base, groupByAgentPreset: true,
   }).load();
   await workspaces.ensure('bot');
+  await workspaces.setNotification('bot', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = await new ConversationStateStore(statePath).load();
   const scope = createBotWorkspaceScope(f.harness, { botId: 'bot', workspaces, state, agentPresetCatalog: catalog });
   const ask = (key) => askInWorkspaceSession({ ...scope, key, text: 'hello' });

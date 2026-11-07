@@ -6,7 +6,7 @@ import { CredentialActionIcon, CredentialBindingPanel } from '../../credential-b
 import { AccountSettingsToggle, CollapsibleAccountSection } from './collapsible-account.js';
 import { channelName, h, localizeTemplate, localizeText } from '../../i18n.js';
 import { installDingtalkStyles } from '../dingtalk/styles.js';
-import { WorkspaceEditor } from '../../workspace-editor.js';
+import { WorkspaceEditor, workspaceEditorLock } from '../../workspace-editor.js';
 import { ContextEnhancementEditor } from '../../context-enhancement.js';
 import {
   AgentPresetCatalogContext,
@@ -124,6 +124,7 @@ export function createTokenChannelSettings(definition) {
               h(AccountSettingsToggle))),
         },
           h(WorkspaceEditor, {
+          ...workspaceEditorLock(account),
             workspace: account.workspace,
             disabled: Boolean(busy),
             onSave: onWorkspaceSave,

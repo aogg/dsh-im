@@ -26,6 +26,7 @@ async function fixture(t) {
   }).load();
   const botId = 'bot_conversation_commands';
   await workspaces.ensure(botId);
+  await workspaces.setNotification(botId, { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = await new ConversationStateStore(join(root, 'state.json')).load();
   const knownSessions = [
     { sessionId: 'session-A', workspace: defaultWorkspace, title: 'Default workspace session' },

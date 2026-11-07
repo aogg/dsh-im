@@ -227,6 +227,7 @@ export function normalizeBotConnection(value, fallbackBotId) {
     connected,
     configured: value.configured !== false,
     workspace: optionalString(value.workspace)?.slice(0, 4_096) ?? "",
+    workspaceSwitchAllowed: value.workspaceSwitchAllowed !== false,
     conversationDirectory: normalizeConversationDirectory(value.conversationDirectory),
     conversationDirectoryOverride: normalizeConversationDirectory(value.conversationDirectoryOverride),
     model: normalizeModelSelection(value.model),

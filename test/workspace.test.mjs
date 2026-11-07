@@ -111,14 +111,27 @@ test('BotWorkspaceStore persists the creation default and keeps bots isolated', 
   const store = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
 
   assert.equal(await store.ensure('bot_one'), defaultWorkspace);
+  await store.setNotification('bot_one', { events: { completed: true }, workspaces: [], directories: ['/'] });
   assert.equal(await store.ensure('bot_two'), defaultWorkspace);
   await store.setWorkspace('bot_one', alternateWorkspace);
 
   assert.equal(store.workspaceFor('bot_one'), alternateWorkspace);
   assert.equal(store.workspaceFor('bot_two'), defaultWorkspace);
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {
-    version: 1,
+    version: 6,
     workspaces: { bot_one: alternateWorkspace, bot_two: defaultWorkspace },
+    notifications: {
+      bot_one: {
+        events: {
+          completed: true, failed: false, question: false,
+          startup: false, shutdown: true, crash: true, timeout: false,
+        },
+        workspaces: [],
+        directories: ['/'],
+        targets: [],
+        timeoutNotice: { main: [40], sub: [40] },
+      },
+    },
   });
 
   const reloaded = await new BotWorkspaceStore(path, { defaultWorkspace: tmpdir() }).load();
@@ -356,6 +369,7 @@ test('workspace writes roll back updates while committed removals stay retired i
   await mkdir(storeDirectory);
   const store = await new BotWorkspaceStore(storePath, { defaultWorkspace }).load();
   await store.ensure('bot_io');
+  await store.setNotification('bot_io', { events: { completed: true }, workspaces: [], directories: ['/'] });
   await store.setWorkspace('bot_io', alternateWorkspace);
 
   await rename(storeDirectory, `${storeDirectory}-saved`);
@@ -399,6 +413,7 @@ test('bot-scoped Harness creates sessions in each bot workspace and switching cl
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await Promise.all([workspaces.ensure('bot_one'), workspaces.ensure('bot_two')]);
+  await workspaces.setNotification('bot_one', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const calls = [];
   const harness = {
     async createSession(options) { calls.push(options); return `session-${calls.length}`; },
@@ -425,6 +440,7 @@ test('an old session cannot be written back while RPC switches the bot workspace
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_race');
+  await workspaces.setNotification('bot_race', { events: { completed: true }, workspaces: [], directories: ['/'] });
   let finishCreation;
   let existenceChecks = 0;
   const harness = {
@@ -468,6 +484,7 @@ test('an old workspace session handle cannot read history, list, select, stop, o
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_session_controls');
+  await workspaces.setNotification('bot_session_controls', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const targetCalls = [];
   const harness = {
     async readSessionHistory(...args) { targetCalls.push(['history', ...args]); },
@@ -505,6 +522,7 @@ test('history results cannot escape a workspace change that happens while readin
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_history');
+  await workspaces.setNotification('bot_history', { events: { completed: true }, workspaces: [], directories: ['/'] });
   let finishRead;
   const calls = [];
   const harness = {
@@ -532,6 +550,7 @@ test('a control mutation that already started keeps its result across a workspac
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_started_controls');
+  await workspaces.setNotification('bot_started_controls', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const started = [];
   let release;
   const gate = new Promise((resolve) => { release = resolve; });
@@ -562,6 +581,7 @@ test('a prompt retries in the new workspace when switching after session creatio
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_prompt');
+  await workspaces.setNotification('bot_prompt', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const createdIn = [];
   const asks = [];
   let sessionNumber = 0;
@@ -616,6 +636,7 @@ test('a workspace switch lets an already-started reply finish and moves the next
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_started_prompt');
+  await workspaces.setNotification('bot_started_prompt', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const createdIn = [];
   const asks = [];
   let sessionNumber = 0;
@@ -687,6 +708,7 @@ test('deleting and rebinding a bot cannot accept an old in-flight session', asyn
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_rebind');
+  await workspaces.setNotification('bot_rebind', { events: { completed: true }, workspaces: [], directories: ['/'] });
   let finishCreation;
   const harness = {
     createSession() {
@@ -798,6 +820,7 @@ test('an old deletion transaction cannot retire a same-id rebound bot', async (t
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_lifecycle');
+  await workspaces.setNotification('bot_lifecycle', { events: { completed: true }, workspaces: [], directories: ['/'] });
   await workspaces.setWorkspace('bot_lifecycle', alternateWorkspace);
   const firstIncarnation = workspaces.incarnationFor('bot_lifecycle');
   let bots = [{ botId: 'bot_lifecycle', lifecycle: 'old' }];
@@ -870,6 +893,7 @@ test('a blocked workspace switch for one bot does not block another bot session'
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await Promise.all([workspaces.ensure('bot_slow'), workspaces.ensure('bot_ready')]);
+  await workspaces.setNotification('bot_slow', { events: { completed: true }, workspaces: [], directories: ['/'] });
   let markClearStarted;
   let releaseClear;
   const clearStarted = new Promise((resolveClear) => { markClearStarted = resolveClear; });
@@ -933,6 +957,7 @@ test('workspace-aware controller decorates status and updates one bot', async (t
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await Promise.all([workspaces.ensure('bot_one'), workspaces.ensure('bot_two')]);
+  await workspaces.setNotification('bot_one', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const cleared = [];
   const controller = createWorkspaceAwareController({
     status() { return { bots: [{ botId: 'bot_one' }, { botId: 'bot_two' }] }; },
@@ -956,6 +981,7 @@ test('workspace updates serialize with deletion and cannot recreate a removed bo
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_delete');
+  await workspaces.setNotification('bot_delete', { events: { completed: true }, workspaces: [], directories: ['/'] });
   await workspaces.setWorkspace('bot_delete', alternateWorkspace);
   let bots = [{ botId: 'bot_delete' }];
   let releaseDelete;
@@ -990,6 +1016,7 @@ test('workspace deletion keeps the durable path until the bot config commits', a
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_durable');
+  await workspaces.setNotification('bot_durable', { events: { completed: true }, workspaces: [], directories: ['/'] });
   await workspaces.setWorkspace('bot_durable', alternateWorkspace);
   let bots = [{ botId: 'bot_durable' }];
   let markDeleteStarted;
@@ -1018,6 +1045,7 @@ test('a failed bot deletion aborts the fence without rewriting its workspace', a
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_abort');
+  await workspaces.setNotification('bot_abort', { events: { completed: true }, workspaces: [], directories: ['/'] });
   await workspaces.setWorkspace('bot_abort', alternateWorkspace);
   const state = { async clearSessions() {} };
   const scope = createBotWorkspaceScope({ async createSession() {} }, {
@@ -1041,7 +1069,10 @@ test('a committed bot deletion stays retired when workspace cleanup persistence 
   await mkdir(storeDirectory);
   const workspaces = await new BotWorkspaceStore(storePath, { defaultWorkspace }).load();
   await workspaces.ensure('bot_commit');
+  await workspaces.setNotification('bot_commit', { events: { completed: true }, workspaces: [], directories: ['/'] });
   await workspaces.setWorkspace('bot_commit', alternateWorkspace);
+  // 惰性绑定只为解锁初始切换；随后解除，让下面的 reconcile 能把文档清空并删除文件。
+  await workspaces.setNotification('bot_commit', null);
   let bots = [{ botId: 'bot_commit' }];
   let markDeleteStarted;
   let releaseDelete;
@@ -1702,6 +1733,7 @@ test('workspace RPC validates payloads and returns the updated public status', a
   const { root, path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_one');
+  await workspaces.setNotification('bot_one', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const base = {
     status() { return { bots: [{ botId: 'bot_one', connected: true }] }; },
     bindCredentials() { return this.status(); },
@@ -1760,6 +1792,7 @@ test('BotWorkspaceStore persists per-bot agent presets without changing workspac
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const store = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await Promise.all([store.ensure('bot_one'), store.ensure('bot_two')]);
+  await store.setNotification('bot_one', { events: { completed: true }, workspaces: [], directories: ['/'] });
 
   assert.equal(store.agentPresetFor('bot_one'), null);
   await store.setAgentPreset('bot_one', 'marketing-jeep');
@@ -1770,16 +1803,40 @@ test('BotWorkspaceStore persists per-bot agent presets without changing workspac
   await store.setWorkspace('bot_one', alternateWorkspace);
   assert.equal(store.agentPresetFor('bot_one'), 'marketing-jeep');
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {
-    version: 1,
+    version: 6,
     workspaces: { bot_one: alternateWorkspace, bot_two: defaultWorkspace },
     agentPresets: { bot_one: 'marketing-jeep' },
+    notifications: {
+      bot_one: {
+        events: {
+          completed: true, failed: false, question: false,
+          startup: false, shutdown: true, crash: true, timeout: false,
+        },
+        workspaces: [],
+        directories: ['/'],
+        targets: [],
+        timeoutNotice: { main: [40], sub: [40] },
+      },
+    },
   });
 
   await store.setAgentPreset('bot_one', null);
   assert.equal(store.agentPresetFor('bot_one'), null);
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {
-    version: 1,
+    version: 6,
     workspaces: { bot_one: alternateWorkspace, bot_two: defaultWorkspace },
+    notifications: {
+      bot_one: {
+        events: {
+          completed: true, failed: false, question: false,
+          startup: false, shutdown: true, crash: true, timeout: false,
+        },
+        workspaces: [],
+        directories: ['/'],
+        targets: [],
+        timeoutNotice: { main: [40], sub: [40] },
+      },
+    },
   });
 
   await writeFile(path, `${JSON.stringify({
@@ -1916,6 +1973,7 @@ test('workspace RPC can set a bot agent preset without switching workspace', asy
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_one');
+  await workspaces.setNotification('bot_one', { events: { completed: true }, workspaces: [], directories: ['/'] });
   await workspaces.setWorkspace('bot_one', alternateWorkspace);
   const catalog = {
     defaultId: 'standard',
@@ -2116,6 +2174,7 @@ test('conversation workspace override persists and resolves over the bot default
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const store = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await store.ensure('bot_conv');
+  await store.setNotification('bot_conv', { events: { completed: true }, workspaces: [], directories: ['/'] });
 
   assert.equal(store.conversationWorkspaceFor('bot_conv', 'group:1'), defaultWorkspace);
   await store.setConversationWorkspace('bot_conv', 'group:1', alternateWorkspace);
@@ -2136,6 +2195,7 @@ test('conversation workspace override clears back to the bot default', async (t)
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const store = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await store.ensure('bot_conv_clear');
+  await store.setNotification('bot_conv_clear', { events: { completed: true }, workspaces: [], directories: ['/'] });
   await store.setConversationWorkspace('bot_conv_clear', 'group:1', alternateWorkspace);
 
   assert.equal(await store.setConversationWorkspace('bot_conv_clear', 'group:1', null), defaultWorkspace);
@@ -2163,6 +2223,7 @@ test('bot-scoped Harness creates a conversation session in its override workspac
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_conv_scope');
+  await workspaces.setNotification('bot_conv_scope', { events: { completed: true }, workspaces: [], directories: ['/'] });
   await workspaces.setConversationWorkspace('bot_conv_scope', 'group:1', alternateWorkspace);
   const calls = [];
   const harness = {
@@ -2182,6 +2243,7 @@ test('switching a conversation workspace clears only that conversation session',
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_conv_switch');
+  await workspaces.setNotification('bot_conv_switch', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const cleared = [];
   const state = {
     async clearSessions() { cleared.push('*'); },
@@ -2263,6 +2325,7 @@ test('binding a conversation to the current bot default is persisted, not a no-o
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const store = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await store.ensure('bot_conv_default');
+  await store.setNotification('bot_conv_default', { events: { completed: true }, workspaces: [], directories: ['/'] });
   assert.equal(store.hasConversationWorkspaceOverride('bot_conv_default', 'group:1'), false);
 
   // The chat pins the workspace it already uses: this must still be a real
@@ -2299,6 +2362,7 @@ test('a conversation workspace switch fences a session binding that raced it', a
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_conv_race');
+  await workspaces.setNotification('bot_conv_race', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const sessions = new Map();
   const state = {
     sessionFor: (key) => sessions.get(key) ?? null,
@@ -2351,6 +2415,7 @@ test('a conversation switch in flight cannot send a prompt into the old workspac
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_conv_send_race');
+  await workspaces.setNotification('bot_conv_send_race', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const sessions = new Map();
   const asked = [];
   const state = {

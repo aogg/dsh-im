@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -213,6 +213,16 @@ test('production preserves workspace/session isolation and reports a committed c
     ...deriveWeixinBotIdentity(accountId), accountId, ownerUserId: 'test-owner', baseUrl: 'https://ilinkai.weixin.qq.com/',
   }));
   for (const bot of bots) await configs.save(bot);
+  // 自 5.8.16 起未绑定通知工作区的机器人锁定在默认 IM 工作区（bot.workspace.set
+  // 会被 workspace-locked-ungrouped 守卫拒绝）。本用例练习 first 的跨目录切换与
+  // 重启保留，先给它绑定通知工作区解锁；second 保持无绑定、留在默认目录。
+  await writeFile(workspacesPath, `${JSON.stringify({
+    version: 6,
+    workspaces: {},
+    notifications: {
+      [bots[0].botId]: { events: { completed: true }, workspaces: [], directories: ['/'] },
+    },
+  }, null, 2)}\n`);
   const credentials = new Map(bots.map(bot => [bot.tokenRef, 'test-login']));
   const logs = [];
   class Harness { ensureRunning = async () => {}; stopManagedProcess() {} }

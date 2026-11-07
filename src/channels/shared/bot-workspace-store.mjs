@@ -71,6 +71,16 @@ function workspaceSessionStale(message) {
   return error;
 }
 
+// 「未绑定通知工作区」的机器人固定在默认 IM 工作区：这类机器人在 IM 助手
+// 中心本就隐藏工作区入口（workspaceSwitchAllowed=false），文本命令与管理页
+// 也一并拒绝，避免从未显式配置过的机器人把会话带去别的工作区目录。复用助手
+// 中心的既有文案，管理页与命令路径拿到的是同一句可读提示。
+function workspaceLockedError() {
+  const error = new Error(t('当前机器人未绑定工作区，暂不能切换。'));
+  error.code = 'workspace-locked-ungrouped';
+  return error;
+}
+
 async function canonicalWorkspacePath(value) {
   return resolve(await realpath(value));
 }
@@ -1394,6 +1404,12 @@ export class BotWorkspaceStore {
       throw error;
     }
     const workspace = await validateWorkspacePath(value, { ungroupedWorkspace: this.#ungroupedWorkspace });
+    // 未绑定通知工作区的机器人只能停留在默认 IM 工作区：显式指回默认目录是
+    // 允许的（等价于一次归位），切到其他目录一律拒绝。
+    if (!this.hasNotificationBinding(id)
+      && !(await sameWorkspacePath(workspace, this.#defaultWorkspace))) {
+      throw workspaceLockedError();
+    }
     return this.#enqueue(id, async () => {
       if (!this.has(id)
         || (incarnation !== undefined && incarnation !== this.incarnationFor(id))) {
@@ -1418,6 +1434,36 @@ export class BotWorkspaceStore {
         throw error;
       }
       return workspace;
+    });
+  }
+
+  /**
+   * 启动时的工作区归位（门禁自愈）：未绑定通知工作区的机器人固定使用默认
+   * IM 工作区（默认即 $DSH_HOME/im；渠道显式配置 workspace 时以配置为准）。
+   * 历史记录漂移到其他目录时，这里把记录拉回默认目录并清空旧工作区的会话
+   * 绑定——否则重启后旧绑定会把新回合继续带去旧目录。已绑定通知工作区的
+   * 机器人不受影响；已在默认目录时是 no-op。返回 { from, to } 表示发生了
+   * 归位，null 表示无需调整。
+   */
+  async constrainBotWorkspace(botId, { clearSessions } = {}) {
+    const id = botIdOf(botId);
+    const locked = resolve(this.#defaultWorkspace);
+    return this.#enqueue(id, async () => {
+      if (!this.has(id)) return null;
+      if (this.hasNotificationBinding(id)) return null;
+      if (await sameWorkspacePath(this.workspaceFor(id), locked)) return null;
+      const previous = this.#workspaces[id];
+      // 与 setWorkspace 相同的顺序：先推进代际再清绑定，最后落盘。
+      this.#generations.set(id, this.#freshGeneration());
+      await clearSessions?.();
+      this.#workspaces[id] = locked;
+      try {
+        await this.#persist();
+      } catch (error) {
+        this.#workspaces[id] = previous;
+        throw error;
+      }
+      return { from: previous, to: locked };
     });
   }
 
@@ -1684,6 +1730,12 @@ export class BotWorkspaceStore {
     const workspace = value === null ? null : await validateWorkspacePath(value, {
       ungroupedWorkspace: this.#ungroupedWorkspace,
     });
+    // 会话级（/conv）覆盖同样受门禁约束：未绑定通知工作区的机器人只能把对话
+    // 指回默认 IM 工作区（含清除覆盖），切到其他目录一律拒绝。
+    if (workspace !== null && !this.hasNotificationBinding(id)
+      && !(await sameWorkspacePath(workspace, this.#defaultWorkspace))) {
+      throw workspaceLockedError();
+    }
     return this.#enqueue(id, async () => {
       const assertCurrentSwitch = () => {
         if (!this.has(id)
@@ -2002,6 +2054,9 @@ export class BotWorkspaceStore {
           ...bot,
           ...(this.aliasFor(bot.botId) ? { bot: withBotAlias(bot.bot, this.aliasFor(bot.botId)) } : {}),
           workspace: this.workspaceFor(bot.botId),
+          // 与 IM 助手中心工作区入口同一门禁：未绑定通知工作区 → false，设置页
+          // 据此锁定工作区编辑器，与命令/管理页的服务端守卫口径一致。
+          workspaceSwitchAllowed: this.hasNotificationBinding(bot.botId),
           conversationDirectory: this.conversationDirectoryFor(bot.botId),
           conversationDirectoryOverride: this.conversationDirectoryOverrideFor(bot.botId),
           agentPreset: this.agentPresetFor(bot.botId),
@@ -3558,4 +3613,34 @@ export function createWorkspaceAwareController(controller, {
       return (...args) => decorate(value.apply(target, args));
     },
   });
+}
+
+/**
+ * 渠道启动时的批量工作区归位：对每个已配置机器人调用 constrainBotWorkspace，
+ * 未绑定通知工作区的机器人被拉回默认 IM 工作区并清空旧会话绑定。逐台容错：
+ * 单台失败（磁盘/状态损坏等）只记录日志，不阻断渠道启动，下次启动重试。
+ * 返回实际发生归位的 [{ botId, from, to }] 列表。
+ */
+export async function constrainConfiguredBotWorkspaces({
+  workspaces,
+  botIds,
+  clearSessionsFor,
+  logger,
+} = {}) {
+  if (!workspaces || typeof workspaces.constrainBotWorkspace !== 'function') return [];
+  const moved = [];
+  for (const botId of botIds ?? []) {
+    try {
+      const result = await workspaces.constrainBotWorkspace(botId, {
+        clearSessions: () => clearSessionsFor?.(botId),
+      });
+      if (result) {
+        moved.push({ botId, ...result });
+        logger?.warn?.(`[dsh-im] bot ${botId} workspace moved back to the default IM directory: ${result.from} -> ${result.to}`);
+      }
+    } catch (error) {
+      logger?.warn?.(`[dsh-im] bot ${botId} workspace constraint failed: ${error?.message ?? error}`);
+    }
+  }
+  return moved;
 }

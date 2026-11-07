@@ -157,6 +157,7 @@ const EN = Object.freeze({
   '会话目录': 'Conversation directories',
   '会话目录隔离': 'Conversation directory isolation',
   '会话目录隔离已开启，工作区由对话自动分配。': 'Conversation directory isolation is enabled. Workspaces are assigned automatically.',
+  '未绑定通知工作区，固定使用默认 IM 工作区。': 'No notification workspace is bound. This bot stays in the default IM workspace.',
   '无法读取会话目录设置。': 'Could not load conversation directory settings.',
   '保存会话目录设置失败。': 'Could not save conversation directory settings.',
   '让每个对话在自己的目录里工作，避免多人使用同一机器人时互相覆盖文件。默认关闭。': 'Give each conversation its own directory to prevent users sharing a bot from overwriting files. Off by default.',

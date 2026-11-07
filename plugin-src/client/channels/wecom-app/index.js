@@ -5,7 +5,7 @@ import * as React from 'react';
 import { WecomLogoGlyph } from '../../channel-logos.js';
 import { AccountSettingsToggle, CollapsibleAccountSection } from '../shared/collapsible-account.js';
 import { h, localizeTemplate } from '../../i18n.js';
-import { WorkspaceEditor } from '../../workspace-editor.js';
+import { WorkspaceEditor, workspaceEditorLock } from '../../workspace-editor.js';
 import { ContextEnhancementEditor } from '../../context-enhancement.js';
 import {
   AgentPresetCatalogContext,
@@ -305,6 +305,7 @@ export function AccountCard({
           onSave: onSettingsSave,
         }),
       h(WorkspaceEditor, {
+          ...workspaceEditorLock(account),
         workspace: account.workspace,
         disabled: Boolean(busy),
         onSave: onWorkspaceSave,

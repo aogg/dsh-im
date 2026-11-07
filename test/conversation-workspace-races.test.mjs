@@ -43,6 +43,7 @@ async function fixture(t, overrides = {}) {
     defaultWorkspace: workspaceA,
   }).load();
   await workspaces.ensure(BOT);
+  await workspaces.setNotification(BOT, { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = await new ConversationStateStore(join(root, 'state.json')).load();
   const created = [];
   const asked = [];

@@ -78,6 +78,7 @@ export function createTokenChannelApi(channel, connectionSummary, {
       connected,
       state: connected ? 'connected' : state,
       workspace: text(value.workspace, '', 4_096),
+      workspaceSwitchAllowed: value.workspaceSwitchAllowed !== false,
       model: normalizeModelSelection(value.model),
       // 「可选模型列表」：未配置读回 []，语义为全部模型。
       modelOptions: normalizeModelOptions(value.modelOptions),

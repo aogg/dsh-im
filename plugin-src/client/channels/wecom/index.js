@@ -6,7 +6,7 @@ import { WecomLogoGlyph } from '../../channel-logos.js';
 import { CredentialActionIcon, CredentialBindingPanel, QrActionIcon } from '../../credential-binding.js';
 import { AccountSettingsToggle, CollapsibleAccountSection } from '../shared/collapsible-account.js';
 import { channelName, h, localizeTemplate } from '../../i18n.js';
-import { WorkspaceEditor } from '../../workspace-editor.js';
+import { WorkspaceEditor, workspaceEditorLock } from '../../workspace-editor.js';
 import { ContextEnhancementEditor } from '../../context-enhancement.js';
 import {
   AgentPresetCatalogContext,
@@ -219,6 +219,7 @@ export function AccountCard({
           h(AccountSettingsToggle)))
       },
         h(WorkspaceEditor, {
+          ...workspaceEditorLock(account),
         workspace: account.workspace,
         disabled: Boolean(busy),
         onSave: onWorkspaceSave,

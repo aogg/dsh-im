@@ -317,6 +317,7 @@ test('card saves, workspace commands and conversation clear prepare only the sel
   }).load();
   const state = await new ConversationStateStore(join(root, 'state.json')).load();
   await workspaces.ensure('bot');
+  await workspaces.setNotification('bot', { events: { completed: true }, workspaces: [], directories: ['/'] });
   const scope = createBotWorkspaceScope(client, { botId: 'bot', workspaces, state });
   const controller = createWorkspaceAwareController({ status: () => ({ bots: [{ botId: 'bot' }] }) }, {
     workspaces, stateFor: async () => state,

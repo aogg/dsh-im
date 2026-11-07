@@ -100,6 +100,7 @@ function normalizeBot(value) {
     connected,
     state: connected ? 'connected' : state,
     workspace: text(value.workspace, '', 4_096),
+    workspaceSwitchAllowed: value.workspaceSwitchAllowed !== false,
     model: normalizeModelSelection(value.model),
     modelOptions: normalizeModelOptions(value.modelOptions),
     agentPreset: normalizeAgentPresetId(value.agentPreset),

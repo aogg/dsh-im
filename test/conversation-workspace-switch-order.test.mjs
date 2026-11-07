@@ -31,6 +31,7 @@ test('/model started during a published /conv waits for its effective workspace'
   const botId = 'bot_switch_order';
   const key = 'direct:one';
   await workspaces.ensure(botId);
+  await workspaces.setNotification(botId, { events: { completed: true }, workspaces: [], directories: ['/'] });
   const state = await new ConversationStateStore(join(root, 'state.json')).load();
 
   // Hold the real store transition before it joins the bot queue, reproducing

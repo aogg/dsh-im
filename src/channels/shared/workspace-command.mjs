@@ -510,6 +510,9 @@ async function runConversationWorkspaceCommand(command, harness, conversationKey
       return commandResult(t(`{message}
 用法：/conv 工作区绝对路径`, { message: error.message }));
     }
+    if (error?.code === 'workspace-locked-ungrouped') {
+      return commandResult(t('当前机器人未绑定工作区，暂不能切换。'));
+    }
     if (error?.code === 'workspace-bot-not-found') {
       return commandResult(t('机器人正在移除或已重新接入，无法切换对话工作区。'));
     }
@@ -528,6 +531,11 @@ export function workspaceSwitchFailureText(error) {
     .includes(error?.code)) {
     return t(`{message}
 用法：/workspace 工作区序号或绝对路径`, { message: error.message });
+  }
+  // 未绑定通知工作区的机器人固定在默认 IM 工作区：/workspace、/wsnew 与
+  // 助手中心入口同一句提示。
+  if (error?.code === 'workspace-locked-ungrouped') {
+    return t('当前机器人未绑定工作区，暂不能切换。');
   }
   if (error?.code === 'workspace-bot-not-found') {
     return t('机器人正在移除或已重新接入，无法切换原会话的工作区。');

@@ -154,6 +154,7 @@ function normalizeBot(value) {
     connected,
     configured: value.configured === true,
     workspace: string(value.workspace).slice(0, 4_096),
+    workspaceSwitchAllowed: value.workspaceSwitchAllowed !== false,
     model: normalizeModelSelection(value.model),
     modelOptions: normalizeModelOptions(value.modelOptions),
     agentPreset: normalizeAgentPresetId(value.agentPreset),

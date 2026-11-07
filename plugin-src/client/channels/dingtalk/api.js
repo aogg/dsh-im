@@ -191,6 +191,7 @@ function normalizeBot(value) {
     connected,
     configured: value.configured !== false,
     workspace: optionalString(value.workspace, 4_096) ?? '',
+    workspaceSwitchAllowed: value.workspaceSwitchAllowed !== false,
     model: normalizeModelSelection(value.model),
     modelOptions: normalizeModelOptions(value.modelOptions),
     agentPreset: normalizeAgentPresetId(value.agentPreset),
