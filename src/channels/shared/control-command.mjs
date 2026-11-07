@@ -53,6 +53,21 @@ export async function steerMessage(text, harness, state, key, {
   return session.steerActiveTurn(steering, control, requestOptions(signal));
 }
 
+/**
+ * Stop the conversation's active turn, shared by `/stop` and the queued
+ * message's "stop current and run now" button. Returns true when a stop was
+ * requested; false when there is nothing running. Throws only when the
+ * Harness session cannot stop turns at all.
+ */
+export async function stopActiveTurnFor(harness, state, key, control, signal) {
+  const session = boundSession(harness, state, key);
+  if (!session) return false;
+  if (typeof session.stopActiveTurn !== 'function') {
+    throw new TypeError('Harness session does not support stopping active turns');
+  }
+  return session.stopActiveTurn(control, requestOptions(signal));
+}
+
 export async function runControlCommand(text, harness, state, key, {
   signal,
   hasImages = false,

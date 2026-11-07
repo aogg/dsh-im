@@ -21,7 +21,22 @@ import { isHistoryCommand, runHistoryCommand } from './history-command.mjs';
 import {
   isControlCommand,
   runControlCommand,
+  steerMessage,
+  stopActiveTurnFor,
 } from './control-command.mjs';
+import { ACTION_CARD_STATUS, ActionCardRegistry } from './action-card.mjs';
+import {
+  QUEUE_CARD_ACTIONS,
+  QUEUE_NOTICE_STATUS,
+  encodeQueueCardAction,
+  handleQueueCardPress,
+  parseQueueCardPress,
+  queueCardButtonSpecs,
+  queueCardText,
+  queueNoticeStatusText,
+  updateQueueCard,
+} from './queue-notice.mjs';
+import { queueContextFor } from './queue-registry.mjs';
 import {
   rememberConnectionTestTarget,
   sendRememberedConnectionTest,
@@ -222,6 +237,13 @@ export class TextHarnessBridge {
   // proactive notices plain-text-only: `sendProactiveText` then ignores the
   // `actions` option and the nx1 callback branch never claims a press.
   #notificationCard;
+  // Queued-message receipts use their own nonce registry: a queue card must
+  // never supersede an approval/question/notification card. Nonce → delivery
+  // route ({ key, entry, target, messageId }).
+  #queueCards = new ActionCardRegistry({ ttlMs: 12 * 60 * 60 * 1000 });
+  #queueCardRoutes = new Map();
+  // The bot's display name on this channel, when the runtime knows it.
+  #botName;
   // The in-process provider registry lookup behind callback buttons; supplied
   // by the runtime from the host plugin's registry.
   #resolveNotificationProvider;
@@ -255,6 +277,7 @@ export class TextHarnessBridge {
     workspaceCard = null,
     approvalCard = null,
     notificationCard = null,
+    botName = null,
     resolveNotificationProvider = null,
     approvalTimeoutMs,
     contextHooks = null,
@@ -281,6 +304,7 @@ export class TextHarnessBridge {
     this.#workspaceCard = workspaceCard ?? null;
     this.#approvalCard = approvalCard ?? null;
     this.#notificationCard = notificationCard ?? null;
+    this.#botName = typeof botName === 'string' && botName.trim() ? botName.trim() : null;
     this.#resolveNotificationProvider = typeof resolveNotificationProvider === 'function'
       ? resolveNotificationProvider : null;
     // Opt-in follow-up lanes for channels whose groups run on rapid consecutive
@@ -622,6 +646,10 @@ export class TextHarnessBridge {
         isQueued: () => this.#queues.has(key),
         enqueue: (enqueueOptions) => this.#enqueueMessage(normalized, messageId, senderId, key, enqueueOptions),
         send: (reply) => this.#bot.sendText(normalized.replyTarget, reply),
+        queueContext: () => this.#queueContext(key),
+        presentQueueNotice: ({ entry, fields }) => this.#presentQueueNotice({
+          entry, fields, target: normalized.replyTarget,
+        }),
       }),
     });
   }
@@ -865,6 +893,7 @@ export class TextHarnessBridge {
   #enqueueMessage(message, messageId, senderId, key, {
     releaseMessageId = true,
     alreadyRecorded = false,
+    queueEntry = null,
   } = {}) {
     // Persist before the message joins the in-memory chain: the chain may wait
     // behind a long turn, and a restart in that window must not lose the input.
@@ -873,13 +902,25 @@ export class TextHarnessBridge {
     const current = previous
       .catch(() => undefined)
       .then(() => pending)
-      .then(() => this.#process(
-        message,
-        messageId,
-        senderId,
-        key,
-        { alreadyRecorded },
-      ))
+      .then(async () => {
+        // A queued message may have been injected as guidance or cancelled
+        // while it waited: decide synchronously (or wait for an in-flight
+        // steer attempt) before starting a turn for it.
+        if (queueEntry) {
+          const decision = await queueEntry.prepareRun();
+          if (decision === 'skip') {
+            message.statusReaction?.clear?.();
+            return null;
+          }
+        }
+        return this.#process(
+          message,
+          messageId,
+          senderId,
+          key,
+          { alreadyRecorded },
+        );
+      })
       .finally(async () => {
         if (releaseMessageId) this.#acceptedMessageIds.delete(messageId);
         if (this.#queues.get(key) === current) this.#queues.delete(key);
@@ -1973,6 +2014,170 @@ export class TextHarnessBridge {
     }
   }
 
+  /** The best-effort context of a queue receipt on this channel. */
+  #queueContext(key) {
+    return queueContextFor(this.#harness, key, {
+      botName: this.#botName ?? t('{label}机器人', { label: this.#descriptor.label }),
+    });
+  }
+
+  /**
+   * Send one queue receipt as a card with the two action buttons. Returns
+   * false — never throws — when this channel cannot render a keyboard, so the
+   * dispatcher's plain-text notice takes over unchanged.
+   */
+  async #presentQueueNotice({ entry, fields, target }) {
+    if (!target || typeof this.#bot?.sendInteractionCard !== 'function'
+      || typeof this.#bot.editInteractionCard !== 'function') return false;
+    const issued = this.#queueCards.issue({
+      conversationKey: `queue:${entry.key}:${entry.messageId}`,
+      kind: 'queue',
+      supersede: false,
+      payload: {},
+    });
+    const nonce = issued.nonce;
+    const markup = {
+      inline_keyboard: [queueCardButtonSpecs().map((button) => ({
+        text: button.label,
+        callback_data: encodeQueueCardAction(nonce, button.action),
+      }))],
+    };
+    let sent;
+    try {
+      sent = await this.#bot.sendInteractionCard(target, {
+        text: queueCardText(fields),
+        markup,
+      });
+    } catch (error) {
+      this.#queueCards.settle(nonce, ACTION_CARD_STATUS.REVOKED);
+      this.#logger.warn?.(
+        `[dsh-im:${this.#descriptor.key}] could not send a queue receipt card; sending text instead:`,
+        error?.message ?? error,
+      );
+      return false;
+    }
+    const messageId = Array.isArray(sent?.providerMessageIds) && sent.providerMessageIds.length > 0
+      ? String(sent.providerMessageIds.at(-1))
+      : null;
+    if (!messageId) {
+      this.#queueCards.settle(nonce, ACTION_CARD_STATUS.REVOKED);
+      return false;
+    }
+    const route = { nonce, key: entry.key, entry, target, messageId };
+    this.#queueCardRoutes.set(nonce, route);
+    entry.onChange((_entry, status) => { void this.#queueEntryChanged(route, status); });
+    this.#pruneQueueCards();
+    // The message may have started (or been steered) while the card was being
+    // sent: render the current state instead of leaving a pressable stale card.
+    if (entry.status !== 'queued') void this.#queueEntryChanged(route, entry.status);
+    return true;
+  }
+
+  #pruneQueueCards() {
+    for (const [nonce] of this.#queueCardRoutes) {
+      if (!this.#queueCards.get(nonce)) this.#queueCardRoutes.delete(nonce);
+    }
+  }
+
+  /** One entry transition (started / steered / cancelled / expired) → card edit. */
+  async #queueEntryChanged(route, status) {
+    const noticeStatus = status === 'steered' ? QUEUE_NOTICE_STATUS.STEERED
+      : status === 'running' ? QUEUE_NOTICE_STATUS.RUNNING
+        : status === 'cancelled' ? QUEUE_NOTICE_STATUS.CANCELLED
+          : status === 'expired' ? QUEUE_NOTICE_STATUS.EXPIRED : null;
+    if (!noticeStatus) return;
+    this.#queueCards.settle(route.nonce, ACTION_CARD_STATUS.RESOLVED);
+    // The stop-and-run press already rendered "已停止当前任务，本条已开始执行".
+    if (noticeStatus === QUEUE_NOTICE_STATUS.RUNNING && route.entry.runRequested) return;
+    await updateQueueCard({
+      text: queueNoticeStatusText(noticeStatus),
+      editCard: ({ text, retireKeyboard }) => this.#editQueueCard(route, text, retireKeyboard),
+      notify: (message) => this.#notifyQueueRoute(route, message),
+      logger: this.#logger,
+      retireKeyboard: true,
+    });
+  }
+
+  async #editQueueCard(route, text, retireKeyboard = true) {
+    const messageId = Number(route?.messageId);
+    if (!Number.isSafeInteger(messageId)) return false;
+    try {
+      await this.#bot.editInteractionCard(route.target, messageId, {
+        ...(typeof text === 'string' && text ? { text } : {}),
+        ...(retireKeyboard ? { markup: { inline_keyboard: [] } } : {}),
+      });
+      return true;
+    } catch (error) {
+      this.#logger.warn?.(
+        `[dsh-im:${this.#descriptor.key}] could not update a queue receipt card:`,
+        error?.message ?? error,
+      );
+      return false;
+    }
+  }
+
+  async #notifyQueueRoute(route, text) {
+    try {
+      await this.#bot.sendText(route.target, text);
+    } catch (error) {
+      this.#logger.error?.(
+        `[dsh-im:${this.#descriptor.key}] could not deliver a queue status message:`,
+        error?.message ?? error,
+      );
+    }
+  }
+
+  /** One qm1 button press: steer this queued message, or stop and run it. */
+  async #handleQueuedMessagePress(callback, press) {
+    const route = this.#queueCardRoutes.get(press.nonce) ?? null;
+    const notify = async (text) => {
+      const target = route?.target ?? callback.replyTarget;
+      if (!target) return;
+      try {
+        await this.#bot.sendText(target, text);
+      } catch (error) {
+        this.#logger.error?.(
+          `[dsh-im:${this.#descriptor.key}] could not deliver a queue press notice:`,
+          error?.message ?? error,
+        );
+      }
+    };
+    if (!route) {
+      await notify(t('这条排队消息已不存在。'));
+      return true;
+    }
+    const kind = callback.kind === 'group' ? 'group' : 'direct';
+    const access = this.#accessPolicy
+      ? evaluateInboundAccess(this.#accessPolicy, {
+        conversationType: kind,
+        senderIds: [cleanText(callback.senderId)].filter(Boolean),
+        text: press.action === QUEUE_CARD_ACTIONS.STEER ? '/steer' : '/stop',
+        isCommand: true,
+      })
+      : { allowed: true };
+    await handleQueueCardPress({
+      registry: this.#queueCards,
+      routes: this.#queueCardRoutes,
+      press,
+      access,
+      pendingInteraction: this.#pendingInteractions.has(route.key)
+        || this.#approvals.hasPending(route.key),
+      isQueueHead: () => route.entry.position === 1,
+      steer: () => steerMessage(route.entry.text, this.#harness, this.#state, route.key, {
+        signal: this.#signal,
+        control: { owner: this, key: route.key },
+        ...(route.entry.meta?.enhancement ? { enhancement: route.entry.meta.enhancement } : {}),
+      }),
+      stop: () => stopActiveTurnFor(
+        this.#harness, this.#state, route.key, { owner: this, key: route.key }, this.#signal,
+      ),
+      editCard: ({ text, retireKeyboard }) => this.#editQueueCard(route, text, retireKeyboard),
+      notify,
+      logger: this.#logger,
+    });
+    return true;
+  }
+
   /** Acknowledge a press so the client stops its spinner; never fails the answer. */
   async #answerInteractionCallback(callback, text) {
     if (typeof this.#bot.answerInteractionCallback !== 'function') return;
@@ -2062,6 +2267,13 @@ export class TextHarnessBridge {
         return false;
       });
       if (handled) return;
+    }
+    // Queued-message receipts own the qm1 namespace and acknowledge the press
+    // first, so a slow steer/stop cannot leave the client spinner running.
+    const queuePress = parseQueueCardPress(callback.data);
+    if (queuePress) {
+      await this.#answerInteractionCallback(callback, '');
+      return this.#handleQueuedMessagePress(callback, queuePress);
     }
     // Notification action cards own the nx1 namespace; like the approval cards
     // they acknowledge the press themselves, so this branch runs before any

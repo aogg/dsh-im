@@ -1,5 +1,7 @@
 import { steerMessage } from './control-command.mjs';
 import { isSharedLocalCommand } from './command-permission.mjs';
+import { QueueEntryRegistry } from './queue-registry.mjs';
+import { queueNoticeFields, queueTextNotice } from './queue-notice.mjs';
 import { evaluateInboundAccess } from './inbound-access.mjs';
 import { normalizeBusyMessageMode } from './message-mode.mjs';
 import { t } from './i18n.mjs';
@@ -18,12 +20,14 @@ export function canAutomaticallySteer(policy, conversationType, senderIds) {
 export class BusyMessageDispatcher {
   #tails = new Map();
   #tasks = new Set();
+  #queue = new QueueEntryRegistry();
 
   dispatch({
     key, messageId, text, commandText = text, eligible, harness, state, status,
     control, signal, enhancement, pendingInteraction, acceptedMessageIds,
     mode = harness.currentBusyMessageMode?.(), onFailure,
     enqueue, isQueued, send, logger = console, onSteered, onError,
+    queueContext = null, presentQueueNotice = null,
   }) {
     // Read once, before any await: a settings change cannot reinterpret this input.
     const steer = normalizeBusyMessageMode(mode) === 'steer'
@@ -39,11 +43,33 @@ export class BusyMessageDispatcher {
     };
     const queue = (alreadyRecorded = false) => {
       const waiting = isQueued();
+      // Only a message that really waits becomes a registry entry: the
+      // receipt reports this message's own position, and a button press can
+      // only act on a message the registry already knows. An immediately
+      // dispatched one has no card and must not leave state behind that would
+      // make a later poll of the same id look already running.
+      let entry = null;
+      if (waiting) {
+        entry = this.#queue.register({
+          key,
+          messageId,
+          text: typeof text === 'string' ? text : (commandText ?? ''),
+          meta: { enhancement, control },
+        });
+      } else {
+        this.#queue.noteRunning(key, Date.now());
+      }
       // Reserve FIFO position before sending the optional receipt.
-      const completion = enqueue({ alreadyRecorded });
+      const completion = entry
+        ? enqueue({ alreadyRecorded, queueEntry: entry })
+        : enqueue({ alreadyRecorded });
       const receipt = waiting
-        ? Promise.resolve().then(() => send(t('已排队，等待前序消息处理。'))).catch((error) => {
-            logger.warn?.('[dsh-im] failed to send queue receipt:', error);
+        ? Promise.resolve()
+          .then(() => this.#sendQueueReceipt({
+            key, entry, queueContext, presentQueueNotice, state, send, logger,
+          }))
+          .catch((error) => {
+            logger.warn?.('[dsh-im] failed to send a queue receipt:', error?.message ?? error);
           })
         : Promise.resolve();
       return { completion: Promise.all([completion, receipt]).then(([result]) => result) };
@@ -86,6 +112,46 @@ export class BusyMessageDispatcher {
     });
     this.#tasks.add(task);
     return task;
+  }
+
+  /**
+   * One receipt per message that actually had to wait: a card on channels with
+   * a keyboard, the same fields plus the command hint as text everywhere else.
+   * A card that cannot be presented falls back to the text notice, so the user
+   * always learns the queue position.
+   */
+  async #sendQueueReceipt({
+    key, entry, queueContext, presentQueueNotice, state, send, logger,
+  }) {
+    const context = typeof queueContext === 'function' ? queueContext({ key, entry }) : null;
+    const sessionId = typeof state?.sessionFor === 'function' ? state.sessionFor(key) : null;
+    const runningSince = Number.isFinite(context?.runningSince)
+      ? context.runningSince
+      : this.#queue.runningSince(key);
+    const fields = queueNoticeFields({
+      position: this.#queue.position(key, entry.messageId),
+      total: this.#queue.total(key),
+      preview: entry.preview,
+      botName: context?.botName ?? null,
+      workspace: context?.workspace ?? null,
+      queuedAt: entry.enqueuedAt,
+      sessionId,
+      taskLabel: context?.taskLabel ?? null,
+      runningSince,
+    });
+    if (typeof presentQueueNotice === 'function') {
+      let presented = false;
+      try {
+        presented = await presentQueueNotice({ entry, fields });
+      } catch (error) {
+        logger.warn?.(
+          '[dsh-im] queue card presentation failed; falling back to the text receipt:',
+          error?.message ?? error,
+        );
+      }
+      if (presented) return;
+    }
+    await send(queueTextNotice(fields));
   }
 
   async whenIdle() {

@@ -118,6 +118,7 @@ export function createBridgeStatus({ allowedSenderCount = 1 } = {}) {
 export class FeishuRuntime {
   #lark;
   #botId;
+  #botName = null;
   #appId;
   #appSecret;
   #domain;
@@ -175,6 +176,7 @@ export class FeishuRuntime {
     consumerMode = 'standalone',
     acceptExternal,
     botId,
+    botName = null,
     appId,
     appSecret,
     domain = 'feishu',
@@ -222,6 +224,7 @@ export class FeishuRuntime {
     this.#acceptExternal = acceptExternal;
     this.#lark = lark;
     this.#botId = nonEmptyString(botId);
+    this.#botName = typeof botName === 'string' && botName.trim() ? botName.trim() : null;
     this.#appId = appId;
     this.#appSecret = appSecret;
     this.#domain = domain;
@@ -396,6 +399,7 @@ export class FeishuRuntime {
         status: this.#status,
         allowedSenderOpenIds: new Set(this.#ownerOpenIds),
         botId: this.#botId,
+        botName: this.#botName,
         appId: this.#appId,
         botOpenId: this.#botOpenId,
         groupResponseMode: this.#groupResponseMode,

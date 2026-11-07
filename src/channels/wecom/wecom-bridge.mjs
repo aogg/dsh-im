@@ -75,6 +75,7 @@ import {
   evaluateInboundAccess,
 } from '../shared/inbound-access.mjs';
 import { t } from '../shared/i18n.mjs';
+import { queueContextFor } from '../shared/queue-registry.mjs';
 import { createWecomStreamSupervisor } from './stream-supervisor.mjs';
 
 const DEFAULT_FILE_UPLOAD_TIMEOUT_MS = 120_000;
@@ -1115,6 +1116,7 @@ export class WecomHarnessBridge {
         source: () => ({ channel: 'wecom', senderId, chatId }),
       },
       isQueued: () => this.#queues.has(key),
+      queueContext: () => queueContextFor(this.#harness, key, { botName: t('{label}机器人', { label: t('企业微信') }) }),
       enqueue: (options) => this.#enqueueMessage(frame, messageId, key, options),
       send: (reply) => this.#sendImmediate(frame, chatId, reply),
     });

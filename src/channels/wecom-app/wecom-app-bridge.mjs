@@ -66,6 +66,7 @@ import {
   evaluateInboundAccess,
 } from '../shared/inbound-access.mjs';
 import { t } from '../shared/i18n.mjs';
+import { queueContextFor } from '../shared/queue-registry.mjs';
 import { WECOM_APP_TEXT_MAX_BYTES, splitUtf8ByBytes } from './wecom-app-api.mjs';
 
 const INTERACTION_RESOLVED_TEXT = () => t('这个问题已在其他客户端处理，无需再次回答。');
@@ -406,6 +407,7 @@ export class WecomAppBridge {
         source: () => ({ channel: 'wecom-app', senderId: sender, chatId: sender }),
       },
       isQueued: () => this.#queues.has(key),
+      queueContext: () => queueContextFor(this.#harness, key, { botName: t('{label}机器人', { label: t('企业微信') }) }),
       enqueue: (options) => this.#enqueueMessage(message, messageId, key, { ...options, sink }),
       send: (reply) => this.#send(sender, reply),
       onError: (error) => this.#handleInteractionFailure(message, messageId, error),

@@ -78,6 +78,7 @@ import {
   evaluateInboundAccess,
 } from '../shared/inbound-access.mjs';
 import { t } from '../shared/i18n.mjs';
+import { queueContextFor } from '../shared/queue-registry.mjs';
 
 const INTERACTION_RESOLVED_TEXT = () => t('这个问题已在其他客户端处理，无需再次回答。');
 const DEFAULT_TYPING_KEEPALIVE_MS = 5_000;
@@ -559,6 +560,7 @@ export class WeixinHarnessBridge {
       pendingInteraction: () => this.#pendingInteractions.has(key) || this.#approvals.hasPending(key),
       enhancement: this.#acceptedMessageIds.get(messageId),
       isQueued: () => this.#queues.has(key),
+      queueContext: () => queueContextFor(this.#harness, key, { botName: t('{label}机器人', { label: t('微信') }) }),
       enqueue: (options) => this.#enqueueMessage(message, messageId, key, options),
       send: (reply) => this.#sendOutOfBand(key, sender, reply, contextToken, runId),
       onError: (error) => this.#handleInteractionFailure(message, messageId, error),

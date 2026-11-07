@@ -56,7 +56,21 @@ import { isHistoryCommand, runHistoryCommand } from '../shared/history-command.m
 import {
   isControlCommand,
   runControlCommand,
+  steerMessage,
+  stopActiveTurnFor,
 } from '../shared/control-command.mjs';
+import {
+  QUEUE_CARD_ACTIONS,
+  QUEUE_NOTICE_STATUS,
+  encodeQueueCardAction,
+  handleQueueCardPress,
+  parseQueueCardPress,
+  queueCardButtonSpecs,
+  queueCardText,
+  queueNoticeStatusText,
+  updateQueueCard,
+} from '../shared/queue-notice.mjs';
+import { queueContextFor } from '../shared/queue-registry.mjs';
 import { rememberConnectionTestTarget } from '../shared/connection-test.mjs';
 import {
   isModelCommand,
@@ -813,6 +827,15 @@ export class FeishuHarnessBridge {
   #notificationCards = new ActionCardRegistry();
   /** nonce → { nonce, notificationId, key, chatId, targetKind, messageId, … } */
   #notificationCardRoutes = new Map();
+  /**
+   * Queued-message receipts keep their own nonce registry and route table:
+   * one card per queued message, independent of notification/approval cards.
+   */
+  #queueCards = new ActionCardRegistry({ ttlMs: 12 * 60 * 60 * 1000 });
+  /** nonce → { nonce, key, chatId, messageId, entry } */
+  #queueCardRoutes = new Map();
+  /** The bot's configured display name, when the runtime knows it. */
+  #botName = null;
   /** notificationId → Set<nonce>, for the sibling-keyboard retirement (§4.6). */
   #notificationCardsByNotice = new Map();
   /**
@@ -866,6 +889,7 @@ export class FeishuHarnessBridge {
     status,
     allowedSenderOpenIds = new Set(),
     botId,
+    botName = null,
     appId,
     botOpenId,
     groupResponseMode = FEISHU_GROUP_RESPONSE_MODES.ALL,
@@ -931,6 +955,7 @@ export class FeishuHarnessBridge {
     this.#status = status;
     this.#allowedSenderOpenIds = allowedSenderOpenIds;
     this.#botId = nonEmptyString(botId);
+    this.#botName = typeof botName === 'string' && botName.trim() ? botName.trim() : null;
     this.#appId = nonEmptyString(appId);
     this.#botOpenId = nonEmptyString(botOpenId);
     this.#groupResponseMode = normalizeFeishuGroupResponseMode(groupResponseMode);
@@ -1655,6 +1680,12 @@ export class FeishuHarnessBridge {
       isQueued: () => this.#queues.has(key),
       enqueue: (options) => this.#enqueueMessage(event, messageId, key, processingReaction, options),
       send: (reply) => this.#send(event.message.chat_id, reply, { replyTo: messageId }),
+      queueContext: () => queueContextFor(this.#harness, key, {
+        botName: this.#botName ?? t('{label}机器人', { label: t('飞书') }),
+      }),
+      presentQueueNotice: ({ entry, fields }) => this.#presentQueueNotice({
+        entry, fields, chatId: event.message.chat_id, replyTo: messageId,
+      }),
       onSteered: () => this.#finishReaction(messageId, processingReaction, 'DONE'),
       onError: (error) => this.#handleMessageFailure(event, messageId, processingReaction, error),
     });
@@ -1731,11 +1762,21 @@ export class FeishuHarnessBridge {
     releaseMessageId = true,
     alreadyRecorded = false,
     finalize = true,
+    queueEntry = null,
   } = {}) {
     const previous = this.#queues.get(key) ?? Promise.resolve();
     const work = previous
       .catch(() => undefined)
-      .then(() => this.#handle(event, key, { alreadyRecorded }));
+      .then(async () => {
+        // A queued message may have been injected as guidance or cancelled
+        // while it waited: decide synchronously (or wait for an in-flight
+        // steer attempt) before starting a turn for it.
+        if (queueEntry) {
+          const decision = await queueEntry.prepareRun();
+          if (decision === 'skip') return null;
+        }
+        return this.#handle(event, key, { alreadyRecorded });
+      });
     const settled = finalize
       ? work
         .then(async (receipt) => {
@@ -2089,6 +2130,166 @@ export class FeishuHarnessBridge {
       return;
     }
     this.#logger.warn?.('[dsh-feishu] ignored a notification command outside the whitelist');
+  }
+
+  /**
+   * Send one queue receipt as a Feishu card with the two action buttons.
+   * Returns false — never throws — when the card cannot be sent, so the
+   * dispatcher's plain-text notice takes over unchanged.
+   */
+  async #presentQueueNotice({ entry, fields, chatId, replyTo }) {
+    if (!chatId) return false;
+    const issued = this.#queueCards.issue({
+      conversationKey: `queue:${entry.key}:${entry.messageId}`,
+      kind: 'queue',
+      supersede: false,
+      payload: {},
+    });
+    const nonce = issued.nonce;
+    const buttons = queueCardButtonSpecs().map((button) => ({
+      label: button.label,
+      style: button.style,
+      kind: 'callback',
+      data: encodeQueueCardAction(nonce, button.action),
+    }));
+    let messageId;
+    try {
+      messageId = await this.#sendCard(chatId, notificationCard({
+        text: queueCardText(fields),
+        buttons,
+      }), { replyTo });
+    } catch (error) {
+      this.#queueCards.settle(nonce, ACTION_CARD_STATUS.REVOKED);
+      this.#logger.warn?.(
+        '[dsh-feishu] could not send a queue receipt card; sending text instead:',
+        error?.message ?? error,
+      );
+      return false;
+    }
+    const cardMessageId = nonEmptyString(messageId);
+    if (!cardMessageId) {
+      this.#queueCards.settle(nonce, ACTION_CARD_STATUS.REVOKED);
+      return false;
+    }
+    const route = { nonce, key: entry.key, chatId, messageId: cardMessageId, entry };
+    this.#queueCardRoutes.set(nonce, route);
+    entry.onChange((_changed, status) => { void this.#queueEntryChanged(route, status); });
+    this.#pruneQueueCards();
+    // The message may have started (or been steered) while the card was being
+    // sent: render the current state instead of leaving a pressable stale card.
+    if (entry.status !== 'queued') void this.#queueEntryChanged(route, entry.status);
+    return true;
+  }
+
+  #pruneQueueCards() {
+    for (const [nonce] of this.#queueCardRoutes) {
+      if (!this.#queueCards.get(nonce)) this.#queueCardRoutes.delete(nonce);
+    }
+  }
+
+  /** One entry transition (started / steered / cancelled / expired) → card edit. */
+  async #queueEntryChanged(route, status) {
+    const noticeStatus = status === 'steered' ? QUEUE_NOTICE_STATUS.STEERED
+      : status === 'running' ? QUEUE_NOTICE_STATUS.RUNNING
+        : status === 'cancelled' ? QUEUE_NOTICE_STATUS.CANCELLED
+          : status === 'expired' ? QUEUE_NOTICE_STATUS.EXPIRED : null;
+    if (!noticeStatus) return;
+    this.#queueCards.settle(route.nonce, ACTION_CARD_STATUS.RESOLVED);
+    // The stop-and-run press already rendered "已停止当前任务，本条已开始执行".
+    if (noticeStatus === QUEUE_NOTICE_STATUS.RUNNING && route.entry.runRequested) return;
+    await updateQueueCard({
+      text: queueNoticeStatusText(noticeStatus),
+      editCard: ({ text, retireKeyboard }) => this.#editQueueCard(route, text, retireKeyboard),
+      notify: (message) => this.#notifyQueueRoute(route, message),
+      logger: this.#logger,
+      retireKeyboard: true,
+    });
+  }
+
+  async #editQueueCard(route, text, _retireKeyboard = true) {
+    if (!route?.messageId) return false;
+    try {
+      const cardJson = notificationCard({
+        text: typeof text === 'string' ? text : '',
+        buttons: [],
+      });
+      const patched = await this.#patchCardMessage(route.chatId, route.messageId, cardJson);
+      return Boolean(patched);
+    } catch (error) {
+      this.#logger.warn?.(
+        '[dsh-feishu] could not update a queue receipt card:',
+        error?.message ?? error,
+      );
+      return false;
+    }
+  }
+
+  async #notifyQueueRoute(route, text) {
+    try {
+      await this.#send(route.chatId, text, { replyTo: route.messageId ?? null });
+    } catch (error) {
+      this.#logger.error?.(
+        '[dsh-feishu] could not deliver a queue status message:',
+        error?.message ?? error,
+      );
+    }
+  }
+
+  /** One qm1 button press: steer this queued message, or stop and run it. */
+  async #handleQueueCardPress(event, { parsed, messageId, operatorOpenId }) {
+    const route = this.#queueCardRoutes.get(parsed.nonce) ?? null;
+    const chatId = route?.chatId
+      ?? nonEmptyString(event?.context?.open_chat_id)
+      ?? nonEmptyString(event?.open_chat_id)
+      ?? nonEmptyString(event?.chat_id);
+    const conversationType = route?.key?.startsWith('p2p:') ? 'direct'
+      : route?.key?.startsWith('group:') ? 'group' : null;
+    const access = this.#accessPolicy
+      ? evaluateInboundAccess(this.#accessPolicy, {
+        conversationType,
+        senderIds: [operatorOpenId],
+        text: parsed.action === QUEUE_CARD_ACTIONS.STEER ? '/steer' : '/stop',
+        isCommand: true,
+      })
+      : { allowed: true };
+    const notify = async (text) => {
+      if (!chatId) return;
+      try {
+        await this.#send(chatId, text, { replyTo: messageId ?? route?.messageId ?? null });
+      } catch (error) {
+        this.#logger.error?.(
+          '[dsh-feishu] could not deliver a queue press notice:',
+          error?.message ?? error,
+        );
+      }
+    };
+    if (!route) {
+      await notify(t('这条排队消息已不存在。'));
+      return {};
+    }
+    await handleQueueCardPress({
+      registry: this.#queueCards,
+      routes: this.#queueCardRoutes,
+      press: parsed,
+      access,
+      pendingInteraction: this.#pendingInteractions.has(route.key)
+        || this.#approvals.hasPending(route.key),
+      isQueueHead: () => route.entry.position === 1,
+      steer: () => steerMessage(route.entry.text, this.#harness, this.#state, route.key, {
+        signal: this.#signal,
+        control: { owner: this, key: route.key },
+        ...(route.entry.meta?.enhancement
+          ? { enhancement: route.entry.meta.enhancement }
+          : {}),
+      }),
+      stop: () => stopActiveTurnFor(
+        this.#harness, this.#state, route.key, { owner: this, key: route.key }, this.#signal,
+      ),
+      editCard: ({ text, retireKeyboard }) => this.#editQueueCard(route, text, retireKeyboard),
+      notify,
+      logger: this.#logger,
+    });
+    return {};
   }
 
   /**
@@ -3118,6 +3319,14 @@ export class FeishuHarnessBridge {
     if (notificationPress) {
       return this.#handleNotificationCardPress(event, {
         parsed: notificationPress,
+        messageId,
+        operatorOpenId,
+      });
+    }
+    const queuePress = parseQueueCardPress(event?.action?.value);
+    if (queuePress) {
+      return this.#handleQueueCardPress(event, {
+        parsed: queuePress,
         messageId,
         operatorOpenId,
       });

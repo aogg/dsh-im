@@ -79,6 +79,7 @@ import {
   evaluateInboundAccess,
 } from '../shared/inbound-access.mjs';
 import { t } from '../shared/i18n.mjs';
+import { queueContextFor } from '../shared/queue-registry.mjs';
 
 const CARD_INITIAL_TEXT = '已连接 DeepSeek Harness，正在思考…';
 const INTERACTION_RESOLVED_TEXT = '这个问题已在其他客户端处理，无需再次回答。';
@@ -859,6 +860,7 @@ export class DingtalkHarnessBridge {
           conversationTitle: message.conversationTitle, chatId: message.conversationId }),
       },
       isQueued: () => this.#queues.has(key),
+      queueContext: () => queueContextFor(this.#harness, key, { botName: t('{label}机器人', { label: t('钉钉') }) }),
       enqueue: (options) => this.#enqueueMessage(message, messageId, sender, key, { ...options, statusReaction }),
       send: (reply) => sessionWebhook && addressed
         ? this.#send(sessionWebhook, reply, this.#atUsersFor(message)) : Promise.resolve(),

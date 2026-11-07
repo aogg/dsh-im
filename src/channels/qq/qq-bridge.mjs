@@ -80,6 +80,7 @@ import {
 } from './qq-menu.mjs';
 import { withSessionBindingLock } from '../shared/session-binding-lock.mjs';
 import { t } from '../shared/i18n.mjs';
+import { queueContextFor } from '../shared/queue-registry.mjs';
 import { isQqMessageAddressed, normalizeQqMentions } from './qq-mention.mjs';
 
 function interactionResolvedText() {
@@ -759,6 +760,7 @@ export class QqHarnessBridge {
           chatId: message.kind === 'group' ? message.groupOpenid : sender }),
       },
       isQueued: () => this.#queues.has(key),
+      queueContext: () => queueContextFor(this.#harness, key, { botName: t('{label}机器人', { label: 'QQ' }) }),
       enqueue: (options) => this.#enqueueMessage(message, messageId, key, options),
       send: (reply) => addressed ? this.#bot.sendText(message.replyTarget, reply) : Promise.resolve(),
       onError: (error) => this.#handleInteractionFailure(message, messageId, error),

@@ -395,6 +395,7 @@ export async function createProductionController(ctx, config = {}, internals = {
         consumerMode: botConfig.consumerMode,
         acceptExternal,
         botId: id,
+        botName: botConfig.botName ?? null,
         repair,
         appId: botConfig.appId,
         appSecret,

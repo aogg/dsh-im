@@ -1668,6 +1668,7 @@ export class TelegramRuntime {
       });
       this.#bridge = new TelegramHarnessBridge({
         bot: client,
+        botName: this.#config?.username ?? null,
         harness: this.#harness,
         state: this.#state,
         contextEnhancement: this.#contextEnhancement,
