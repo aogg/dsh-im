@@ -652,7 +652,11 @@ test('Feishu batch start is busy behind a turn and submitting lets later message
   await batchStarted.promise;
   const laterMessage = bridge.accept(event('batch-queue-later', '提交后的普通消息'));
   await bridge.accept(event('batch-queue-cancel-late', '/cancel'));
-  assert.match(sent.at(-1), /已经提交，无法取消/);
+  // The queued follow-up now gets a queue receipt of its own. On this text-only
+  // fixture that receipt is an interactive card (no plain `text`), so it can
+  // land after the /cancel reply; assert the reply itself, not array order.
+  assert.ok(sent.some((text) => typeof text === 'string' && /已经提交，无法取消/.test(text)),
+    'the late /cancel is still refused with the submitted-batch notice');
   releaseBatch.resolve();
   await Promise.all([submission, laterMessage]);
   await bridge.waitForIdle();

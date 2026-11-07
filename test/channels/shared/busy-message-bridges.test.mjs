@@ -268,3 +268,44 @@ for (const channel of channels) {
     });
   }
 }
+
+// ── 排队回执（文字渠道） ────────────────────────────────────────────────
+// 没有卡片能力的渠道发同样字段的文字回执，并附手动命令提示。这里用真实
+// Bridge 和真实队列触发一次等待，断言用户实际读到的文案，而不是 mock 调用
+// 次数：位置/总数、当前任务、消息预览、机器人、排队时间与命令提示都要在。
+// 飞书与支持内联键盘的 Telegram 发卡片，由各自的 queue-card 测试覆盖。
+
+const textReceiptChannels = [
+  // 独立 Bridge：没有卡片能力，只能发文字。
+  'qq', 'dingtalk', 'wecom', 'wecom-app', 'weixin',
+  // 共享 TextHarnessBridge：测试 bot 只有 sendText，因此走文字降级。
+  'slack', 'discord', 'whatsapp', 'imessage', 'email', 'matrix', 'telegram',
+];
+
+for (const channel of textReceiptChannels) {
+  test(`${channel}: a queued message gets the text receipt with fields and command hint`, async (t) => {
+    const f = fixture(channel);
+    t.after(() => f.first.resolve());
+    const first = f.bridge.accept(f.message('one', 'long task'));
+    await eventually(() => f.asks.length === 1);
+    const queued = f.bridge.accept(f.message('two', '把首页也改成深色'));
+
+    await eventually(() => f.replies.some((text) => text.includes('消息已排队')));
+    const receipts = f.replies.filter((text) => text.includes('消息已排队'));
+    assert.equal(receipts.length, 1, 'only the message that really waits gets a receipt');
+    const receipt = receipts[0];
+    assert.match(receipt, /本话题排队：第 1 条 \/ 共 1 条/u);
+    assert.match(receipt, /当前任务：session-1/u, 'the running task line names the bound session');
+    assert.match(receipt, /消息预览：把首页也改成深色/u);
+    assert.match(receipt, /机器人：[^"，\\]*机器人/u, 'the channel bot name is in the receipt');
+    assert.doesNotMatch(receipt, /工作区：/u, 'a channel without a workspace omits the line');
+    assert.match(receipt, /排队时间：\d{2}:\d{2}:\d{2}/u);
+    assert.match(receipt, /发送 \/steer 内容 可插话；发送 \/stop 可停止当前任务。/u);
+
+    f.first.resolve();
+    await Promise.all([first, queued]);
+    await f.bridge.waitForIdle();
+    assert.equal(f.asks.length, 2, 'the queued message still runs after the first turn');
+    assert.match(f.asks[1].text, /把首页也改成深色/u);
+  });
+}

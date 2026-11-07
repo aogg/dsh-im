@@ -2435,8 +2435,13 @@ test('Telegram private placeholder streams keep controls responsive and ordinary
           assert.deepEqual(sent.map((entry) => entry.text).filter((text) => !/已排队/.test(text)),
             ['正在处理…', 'final answer', '正在处理…', 'follow-up answer'],
             'every turn answers in its own message');
-          assert.deepEqual(edits.map((entry) => entry.messageId), [901],
-            'progress stays on the placeholder');
+          // The queued follow-up carries its own receipt card (message 902);
+          // it is edited once when the message starts, and the streaming
+          // placeholder 901 is never reused for a reply.
+          assert.deepEqual(edits.map((entry) => entry.messageId), [901, 902],
+            'progress stays on the placeholder; only the queue receipt card is edited');
+          assert.match(edits[1].text, /排队消息已开始执行/,
+            'the queue receipt reports that the queued message started');
           assert.deepEqual(deleted, [901, 904], 'every finished turn drops its placeholder');
         } else {
           await bounded(bridge.accept(incoming(101, action === 'stop' ? '/stop' : '/steer add ANDROID_OK')),
