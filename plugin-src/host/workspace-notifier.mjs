@@ -14,6 +14,10 @@ import {
 } from '../../src/channels/shared/notification-actions.mjs';
 import { normalizeBindingPath } from '../../src/channels/shared/workspace-binding.mjs';
 import { createNotificationGuard } from './notification-guards.mjs';
+import {
+  DEFAULT_NOTIFICATION_RESOLVE_TIMEOUT_MS,
+  runNotificationProviders,
+} from './notification-injection.mjs';
 
 const MAX_PROMPT_LENGTH = 120;
 /**
@@ -651,6 +655,55 @@ async function hostEventSendOptions(event, {
 }
 
 /**
+ * The configured pre-send budget for the notification-provider chain, or the
+ * shared 400ms default (`config.notificationProviders.resolveTimeoutMs`).
+ */
+function resolveInjectionTimeout(notificationProviderConfig) {
+  const configured = notificationProviderConfig?.resolveTimeoutMs;
+  return typeof configured === 'number' && Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_NOTIFICATION_RESOLVE_TIMEOUT_MS;
+}
+
+/**
+ * Send the notices a provider appended (`Decision.add`) after the main notice
+ * went out: same admitted targets, no buttons, no extra rate-guard budget (the
+ * main notification already paid for this burst). Best-effort: a failed target
+ * is warned about, never thrown.
+ */
+async function sendAdditionalNotices(deliveryService, admitted, additions, {
+  event = 'notification',
+  logger = console,
+} = {}) {
+  if (!Array.isArray(additions) || additions.length === 0) return;
+  for (const addition of additions) {
+    const options = addition?.notice
+      ? { format: 'markdown', notice: addition.notice }
+      : { format: 'markdown' };
+    const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
+      match.botId, match.target, addition.text, options,
+    )));
+    const failed = results.filter((result) => result.status === 'rejected');
+    if (failed.length > 0) {
+      logger.warn?.(
+        `[dsh-im] ${event} appended notification delivery failed for ${failed.length}/${admitted.length} target(s)`,
+      );
+    }
+  }
+}
+
+/**
+ * Channels involved in one fan-out, for the provider context. Taken before the
+ * rate guards admit anyone, so it describes the notification rather than the
+ * targets that happened to survive the bucket.
+ */
+function fanOutChannels(targets) {
+  return [...new Set((Array.isArray(targets) ? targets : [])
+    .map((match) => match?.channel)
+    .filter((channel) => typeof channel === 'string' && channel))];
+}
+
+/**
  * Send one host-level notice (startup/shutdown/crash) to every bot that
  * checked `event`. Host events are workspace-independent, so the recipient
  * lookup is the same listing the startup notice uses. `text` is always the
@@ -665,7 +718,8 @@ export async function sendHostEventNotice(deliveryService, event, text, {
   guard = null,
   notice = null,
   actionProviders = null,
-
+  notificationProviders = null,
+  notificationProviderConfig = null,
 } = {}) {
   let targets;
   try {
@@ -674,6 +728,26 @@ export async function sendHostEventNotice(deliveryService, event, text, {
     logger.warn?.(`[dsh-im] ignored ${event} notification lookup failure [${error?.code ?? error?.name}]`);
     return 0;
   }
+  // 没有接收目标就没有「这次通知」：不调用提供者（与回合通知一致）。
+  if (targets.length === 0) return 0;
+  // 发送前管线：宿主级事件没有会话，sessionId/workspace/workspaceLabel 一律 null，
+  // 因此带 workspaces 过滤的提供者不会命中（与通知提供者的过滤口径一致）。
+  // 跑在 guard 之前：取消不消耗限流额度。
+  const injection = await runNotificationProviders(notificationProviders, {
+    event,
+    sessionId: null,
+    workspace: null,
+    workspaceLabel: null,
+    title: null,
+    severity: notice?.severity ?? null,
+    text,
+    notice,
+    channels: fanOutChannels(targets),
+  }, {
+    logger,
+    resolveTimeoutMs: resolveInjectionTimeout(notificationProviderConfig),
+  });
+  if (injection.cancelled) return 0;
   const admitted = guard
     ? targets.filter((match) => guard.admit(match.botId, match.targetId))
     : targets;
@@ -681,10 +755,10 @@ export async function sendHostEventNotice(deliveryService, event, text, {
     logger.debug?.(`[dsh-im] ${event} notification suppressed for ${targets.length - admitted.length} target(s) by rate guards`);
   }
   if (admitted.length === 0) return 0;
-  const options = await hostEventSendOptions(event, { actionProviders, logger, notice });
+  const options = await hostEventSendOptions(event, { actionProviders, logger, notice: injection.notice });
 
   const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
-    match.botId, match.target, text, options,
+    match.botId, match.target, injection.text, options,
   )));
   const failed = results.filter((result) => result.status === 'rejected');
   if (failed.length > 0) {
@@ -692,6 +766,7 @@ export async function sendHostEventNotice(deliveryService, event, text, {
       `[dsh-im] ${event} notification delivery failed for ${failed.length}/${admitted.length} target(s)`,
     );
   }
+  await sendAdditionalNotices(deliveryService, admitted, injection.additions, { event, logger });
   return admitted.length;
 }
 
@@ -712,6 +787,8 @@ export async function scheduleStartupNotice(deliveryService, {
   unrefTimer = true,
   guard = null,
   actionProviders = null,
+  notificationProviders = null,
+  notificationProviderConfig = null,
 } = {}) {
   // A startup belongs to a freshly booted host; a later plugin reload must
   // stay silent, so the uptime gate comes before any lookup.
@@ -745,8 +822,24 @@ export async function scheduleStartupNotice(deliveryService, {
     if (targets.length === 0) return null;
   }
   const startup = startupNotice();
-  const text = startup.text;
   if (!waited) await waitOnce();
+  // 发送前管线与回合通知同一套规则：宿主事件不带会话/工作区，取消同样不消耗
+  // 限流额度（跑在 guard 之前）。
+  const injection = await runNotificationProviders(notificationProviders, {
+    event: 'startup',
+    sessionId: null,
+    workspace: null,
+    workspaceLabel: null,
+    title: null,
+    severity: startup.notice?.severity ?? null,
+    text: startup.text,
+    notice: startup.notice,
+    channels: fanOutChannels(targets),
+  }, {
+    logger,
+    resolveTimeoutMs: resolveInjectionTimeout(notificationProviderConfig),
+  });
+  if (injection.cancelled) return 0;
   const admitted = guard
     ? targets.filter((match) => guard.admit(match.botId, match.targetId))
     : targets;
@@ -754,10 +847,12 @@ export async function scheduleStartupNotice(deliveryService, {
     logger.debug?.(`[dsh-im] startup notification suppressed for ${targets.length - admitted.length} target(s) by rate guards`);
   }
   if (admitted.length === 0) return 0;
-  const options = await hostEventSendOptions('startup', { actionProviders, logger, notice: startup.notice });
+  const options = await hostEventSendOptions('startup', {
+    actionProviders, logger, notice: injection.notice,
+  });
 
   const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
-    match.botId, match.target, text, options,
+    match.botId, match.target, injection.text, options,
   )));
   const failed = results.filter((result) => result.status === 'rejected');
   if (failed.length > 0) {
@@ -765,12 +860,16 @@ export async function scheduleStartupNotice(deliveryService, {
       `[dsh-im] startup notification delivery failed for ${failed.length}/${admitted.length} target(s)`,
     );
   }
+  await sendAdditionalNotices(deliveryService, admitted, injection.additions, {
+    event: 'startup', logger,
+  });
   return admitted.length;
 }
 
 export function createWorkspaceNotifier({
   deliveryService, logger = console, inputScope, workspaceEntries = null, guard = null,
   actionProviders = null, notificationActions = null,
+  notificationProviders = null, notificationProviderConfig = null,
 }) {
   const turns = new Map();
   const sent = new Set();
@@ -785,6 +884,10 @@ export function createWorkspaceNotifier({
     && Number.isFinite(configuredResolveTimeoutMs) && configuredResolveTimeoutMs > 0
     ? configuredResolveTimeoutMs
     : NOTIFICATION_RESOLVE_TIMEOUT_MS;
+  // 发送前注入用的注册表与时限：注册表同样是进程内单例（由 host 插件创建并传
+  // 进来），没有注册表时管线直接跳过，行为与没有这个功能时逐字节一致。
+  const injectionProviders = notificationProviders ?? null;
+  const injectionTimeoutMs = resolveInjectionTimeout(notificationProviderConfig);
 
   const remember = (key) => {
     sent.add(key);
@@ -941,6 +1044,29 @@ export function createWorkspaceNotifier({
       logger.debug?.(`[dsh-im] workspace notification (${event}) has no recipient for ${workspace}`);
       return;
     }
+    const entries = workspaceEntriesNow();
+    const workspaceLabelText = label ?? workspaceLabel(workspace, entries);
+    // Provider buttons are collected once per notification, not once per
+    // target: one fan-out is one user-visible notification (§4.6).
+    const notificationId = randomUUID();
+    // 发送前管线（本功能的扩展点）：别的插件可以在这里改写正文/结构化通知、
+    // 追加要发送的通知，或者取消整次扇出。取消发生在 remember(key) 与 guard
+    // 准入之前：不消耗限流额度、不发送、不收集按钮。管线失败一律 fail-open
+    // （见 notification-injection.mjs），不会挡住原通知。
+    const injection = await runNotificationProviders(injectionProviders, {
+      event,
+      notificationId,
+      sessionId: state.sessionId,
+      workspace,
+      workspaceLabel: workspaceLabelText,
+      title: title ?? sessionTitle(state.session),
+      severity,
+      text,
+      notice,
+      channels: fanOutChannels(targets),
+    }, { logger, resolveTimeoutMs: injectionTimeoutMs });
+    if (injection.cancelled) return;
+    const noticeText = injection.text;
     remember(key);
     const admitted = guard
       ? targets.filter((match) => guard.admit(match.botId, match.targetId, error))
@@ -952,11 +1078,6 @@ export function createWorkspaceNotifier({
       );
       return;
     }
-    const entries = workspaceEntriesNow();
-    const workspaceLabelText = label ?? workspaceLabel(workspace, entries);
-    // Provider buttons are collected once per notification, not once per
-    // target: one fan-out is one user-visible notification (§4.6).
-    const notificationId = randomUUID();
     const buttons = await collectNoticeButtons({
       event,
       context: {
@@ -967,7 +1088,7 @@ export function createWorkspaceNotifier({
         workspaceLabel: workspaceLabelText,
         title: title ?? sessionTitle(state.session),
         severity,
-        text,
+        text: noticeText,
         channels: [...new Set(admitted
           .map((match) => match?.channel)
           .filter((channel) => typeof channel === 'string' && channel))],
@@ -980,7 +1101,7 @@ export function createWorkspaceNotifier({
     // notice 与 actions 共存：notice 决定飞书样式卡（severity/横幅），actions
     // 决定按钮区。没有按钮时保持 severity 线的原形状，没有 notice 时保持
     // 操作按钮线的原形状——两条线各自的无回归路径都不变。
-    const base = noticeDeliveryOptions(notice);
+    const base = noticeDeliveryOptions(injection.notice);
     const options = buttons && buttons.length > 0
       ? {
         ...base,
@@ -993,7 +1114,7 @@ export function createWorkspaceNotifier({
       : base;
 
     const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
-      match.botId, match.target, text, options,
+      match.botId, match.target, noticeText, options,
     )));
     const failed = results.filter((result) => result.status === 'rejected');
     if (failed.length > 0) {
@@ -1001,6 +1122,9 @@ export function createWorkspaceNotifier({
         `[dsh-im] workspace notification delivery failed for ${failed.length}/${admitted.length} target(s)`,
       );
     }
+    // 追加通知：主通知发出后按同一批已准入目标 best-effort 补发，不带按钮、
+    // 不再过一次限流（这次扇出已经付过额度），单条失败只 warn。
+    await sendAdditionalNotices(deliveryService, admitted, injection.additions, { event, logger });
   };
 
   const processEvent = async (sessionId, session, event, origin) => {
@@ -1212,6 +1336,8 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
   notificationLimits = null,
   actionProviders = null,
   notificationActions = null,
+  notificationProviders = null,
+  notificationProviderConfig = null,
 } = {}) {
   if (typeof ctx?.on !== 'function') throw new TypeError('Workspace notifications require Host session events');
   // The rate/merge guard is shared with the host lifecycle (startup, shutdown,
@@ -1234,6 +1360,9 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
     // the explicit option exists so tests and future hosts can inject one.
     actionProviders: actionProviders ?? deliveryService?.actionProviders ?? null,
     notificationActions,
+    // 发送前注入：进程内单例注册表（host 插件创建）+ 插件 config 的时限覆盖。
+    notificationProviders,
+    notificationProviderConfig,
   });
   const disposeEvent = ctx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session);

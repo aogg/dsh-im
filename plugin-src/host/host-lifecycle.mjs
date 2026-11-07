@@ -165,6 +165,8 @@ export async function reconcileHostCrashNotice(deliveryService, {
   bootId,
   guard = null,
   actionProviders = null,
+  notificationProviders = null,
+  notificationProviderConfig = null,
   readFileImpl = readFile,
   unlinkImpl = unlink,
   now = Date.now,
@@ -186,11 +188,16 @@ export async function reconcileHostCrashNotice(deliveryService, {
   }
   // 崩溃通知：纯文本按历史文案发送，同时带上结构化 notice（fatal，飞书渲染
   // ❌[致命] 红色卡片；其它渠道只读 text，内容逐字不变），并把动作提供者注册表
-  // 交给收集器（宿主事件跳过 provider resolve，仅用于按钮校验）。
+  // 交给收集器（宿主事件跳过 provider resolve，仅用于按钮校验）；通知提供者
+  // 注册表照常透传——宿主事件的提供者可以改写/追加/取消这条崩溃通知。
   const crash = crashNotice(now());
   await sendHostEventNotice(deliveryService, 'crash', crash.text, {
-    logger, guard, notice: crash.notice, actionProviders,
-
+    logger,
+    guard,
+    notice: crash.notice,
+    actionProviders,
+    notificationProviders,
+    notificationProviderConfig,
   });
   return true;
 }
@@ -213,6 +220,8 @@ export function installHostExitNotice(ctx, deliveryService, {
   writeFileImpl = writeFile,
   mkdirImpl = mkdir,
   setTimer = setTimeout,
+  notificationProviders = null,
+  notificationProviderConfig = null,
 } = {}) {
   if (!cleanExitFile || !bootId) throw new TypeError('Host exit notice requires a marker file and a boot id');
   if (typeof processLike?.on !== 'function' || typeof processLike?.removeListener !== 'function') {
@@ -242,10 +251,16 @@ export function installHostExitNotice(ctx, deliveryService, {
         logger.warn?.(`[dsh-im] clean-exit marker write failed [${error?.code ?? error?.name}]`);
       }
       try {
-        // 停止通知：text 保持历史文案，notice（stop）让飞书渲染灰色停止卡
+        // 停止通知：text 保持历史文案，notice（stop）让飞书渲染灰色停止卡；
+        // 通知提供者同样可以在发送前改写/追加/取消这条通知（管线时限有上界，
+        // 仍受下面 ~3 秒的退出天花板约束）。
         const shutdown = shutdownNotice();
         await sendHostEventNotice(deliveryService, 'shutdown', shutdown.text, {
-          logger, guard, notice: shutdown.notice,
+          logger,
+          guard,
+          notice: shutdown.notice,
+          notificationProviders,
+          notificationProviderConfig,
         });
       } catch (error) {
         logger.warn?.(`[dsh-im] shutdown notification failed [${error?.code ?? error?.name}]`);
@@ -291,6 +306,8 @@ export function installHostLifecycle(ctx, deliveryService, {
   config = {},
   guard = null,
   actionProviders = null,
+  notificationProviders = null,
+  notificationProviderConfig = null,
   bootId = randomUUID(),
   heartbeatIntervalMs = HEARTBEAT_INTERVAL_MS,
   deadlineMs = EXIT_NOTICE_DEADLINE_MS,
@@ -328,9 +345,13 @@ export function installHostLifecycle(ctx, deliveryService, {
     bootId,
     guard,
     // The crash notice goes through the same collector as turn notices; host
-    // events still skip provider resolve (§4.3), so this only supplies the
-    // collector's registry argument.
+    // events still skip the action-provider resolve (§4.3), so this only
+    // supplies the collector's registry argument. The notification-provider
+    // registry does run there: a plugin may rewrite/append to/cancel the crash
+    // notice right before it is fanned out.
     actionProviders,
+    notificationProviders,
+    notificationProviderConfig,
     readFileImpl,
     unlinkImpl,
   }).then(
@@ -354,6 +375,8 @@ export function installHostLifecycle(ctx, deliveryService, {
     writeFileImpl,
     mkdirImpl,
     setTimer,
+    notificationProviders,
+    notificationProviderConfig,
   });
   if (typeof ctx?.effect === 'function') {
     ctx.effect(() => {
