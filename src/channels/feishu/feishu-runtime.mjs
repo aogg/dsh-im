@@ -806,7 +806,28 @@ export class FeishuRuntime {
     }, options);
   }
 
-  async sendProactiveText(target, text, { signal, format = 'plain', receipt = false, notice = null } = {}) {
+  /**
+   * 事件通知回投 IM 来源话题时的可回复锚点：`originTopic` 是宿主侧按会话键
+   * 还原的话题维度（`:managed:` 自带根消息 id、`:thread:` 带 threadId）。交给
+   * 桥按持久托管登记/内存锚点表解析；解析不出返回 null，投递退化为聊天级新
+   * 消息（保投递优先于保话题，与桥内既有降级一致）。
+   */
+  #originNoticeAnchor(originTopic) {
+    if (!originTopic || typeof originTopic !== 'object' || !this.#bridge
+      || typeof this.#bridge.armOriginTopicAnchor !== 'function') return null;
+    const anchor = this.#bridge.armOriginTopicAnchor({
+      topicKey: originTopic.conversationKey,
+      ...(typeof originTopic.rootMessageId === 'string' && originTopic.rootMessageId
+        ? { topicRootMessageId: originTopic.rootMessageId } : {}),
+      ...(typeof originTopic.threadId === 'string' && originTopic.threadId
+        ? { topicThreadId: originTopic.threadId } : {}),
+    });
+    return typeof anchor === 'string' && anchor ? anchor : null;
+  }
+
+  async sendProactiveText(target, text, {
+    signal, format = 'plain', receipt = false, notice = null, originTopic = null,
+  } = {}) {
     if (!this.#status.ready || !this.#client) {
       const error = new Error('飞书机器人尚未连接');
       error.code = 'bot-not-connected';
@@ -835,17 +856,42 @@ export class FeishuRuntime {
     const activeSignal = signal
       ? AbortSignal.any([signal, this.#abortController.signal])
       : this.#abortController.signal;
+    // IM 来源通知：解析话题锚点，后续 create/reply 都带它，消息以
+    // reply_in_thread 落进 /new 创建的话题，而不是聊天主 feed。
+    const replyTo = this.#originNoticeAnchor(originTopic);
     if (format === 'markdown') {
-      return this.#sendProactiveMarkdown({ receiveIdType, receiveId, text, notice, receipt, activeSignal });
+      return this.#sendProactiveMarkdown({ receiveIdType, receiveId, text, notice, receipt, activeSignal, replyTo });
     }
     const response = await this.#createProactiveMessage(
-      receiveIdType, receiveId, 'text', JSON.stringify({ text }), activeSignal,
+      receiveIdType, receiveId, 'text', JSON.stringify({ text }), activeSignal, replyTo,
     );
     return this.#proactiveSendResult(response, receiveId, receipt);
   }
 
-  /** 一条主动消息的 im.message.create 调用（卡片/文本共用）。 */
-  #createProactiveMessage(receiveIdType, receiveId, msgType, content, activeSignal) {
+  /**
+   * 一条主动消息的 im.message.create 调用（卡片/文本共用）。带 `replyTo` 时改用
+   * message.reply + reply_in_thread，把通知送回话题；引用消息被删/撤回或回复
+   * 失败时自动回退到聊天级 create，保证通知绝不丢失。
+   */
+  async #createProactiveMessage(receiveIdType, receiveId, msgType, content, activeSignal, replyTo = null) {
+    if (replyTo) {
+      try {
+        return await waitForFeishuOperation(() => this.#client.im.v1.message.reply({
+          path: { message_id: replyTo },
+          data: { msg_type: msgType, content, reply_in_thread: true },
+        }), {
+          signal: activeSignal,
+          timeoutMs: this.#requestTimeoutMs,
+          stage: `origin notice reply (${this.#requestTimeoutMs}ms)`,
+        });
+      } catch (error) {
+        if (activeSignal.aborted) throw error;
+        this.#logger.warn?.(
+          '[dsh-feishu] origin topic notice reply failed; falling back to chat-level send:',
+          error?.message ?? String(error),
+        );
+      }
+    }
     return waitForFeishuOperation(() => this.#client.im.v1.message.create({
       params: { receive_id_type: receiveIdType },
       data: {
@@ -882,7 +928,7 @@ export class FeishuRuntime {
    * 超限时交给分页链路，内容一字不丢。宿主带结构化 notice 时先试 severity
    * 样式卡（上色 + 异常红横幅），被飞书拒绝时降级重试一次裸 markdown 卡。
    */
-  async #sendProactiveMarkdown({ receiveIdType, receiveId, text, notice, receipt, activeSignal }) {
+  async #sendProactiveMarkdown({ receiveIdType, receiveId, text, notice, receipt, activeSignal, replyTo = null }) {
     const singleCard = JSON.stringify({
       schema: '2.0',
       body: { elements: [{ tag: 'markdown', content: text }] },
@@ -896,7 +942,7 @@ export class FeishuRuntime {
       let styledResponse = null;
       try {
         const response = await this.#createProactiveMessage(
-          receiveIdType, receiveId, 'interactive', styled, activeSignal,
+          receiveIdType, receiveId, 'interactive', styled, activeSignal, replyTo,
         );
         // 业务 code 非 0 同样是「样式卡被拒」：必须在这里（try 内）抛出，
         // 才能落进下方 catch 走降级。恢复 ae043d28 原契约——其 dispatch()
@@ -923,10 +969,10 @@ export class FeishuRuntime {
       if (styledResponse) return this.#proactiveSendResult(styledResponse, receiveId, receipt);
     }
     if (Buffer.byteLength(singleCard, 'utf8') <= NOTICE_CARD_MAX_BYTES) {
-      const response = await this.#createProactiveMessage(receiveIdType, receiveId, 'interactive', singleCard, activeSignal);
+      const response = await this.#createProactiveMessage(receiveIdType, receiveId, 'interactive', singleCard, activeSignal, replyTo);
       return this.#proactiveSendResult(response, receiveId, receipt);
     }
-    return this.#sendPaginatedNotice({ receiveIdType, receiveId, text, notice, receipt, activeSignal });
+    return this.#sendPaginatedNotice({ receiveIdType, receiveId, text, notice, receipt, activeSignal, replyTo });
   }
 
   /**
@@ -937,10 +983,10 @@ export class FeishuRuntime {
    *    发送，每段显式标注页码（第 x/y 页 · 共 n 字），内容一字不丢，只是
    *    没有翻页按钮。回执以最后一段为准。
    */
-  async #sendPaginatedNotice({ receiveIdType, receiveId, text, notice, receipt, activeSignal }) {
+  async #sendPaginatedNotice({ receiveIdType, receiveId, text, notice, receipt, activeSignal, replyTo = null }) {
     if (notice && typeof notice.noticeId === 'string' && notice.noticeId && this.#bridge) {
       const messageId = await this.#bridge.presentNoticeCard(notice, {
-        chatId: receiveId, receiveIdType,
+        chatId: receiveId, receiveIdType, ...(replyTo ? { replyTo } : {}),
       });
       if (!receipt) return { sent: true };
       if (typeof messageId !== 'string' || !messageId || messageId.length > 512) {
@@ -962,7 +1008,7 @@ export class FeishuRuntime {
       lastResponse = await this.#createProactiveMessage(receiveIdType, receiveId, 'interactive', JSON.stringify({
         schema: '2.0',
         body: { elements: [{ tag: 'markdown', content: `${label}${page}` }] },
-      }), activeSignal);
+      }), activeSignal, replyTo);
     }
     return this.#proactiveSendResult(lastResponse, receiveId, receipt);
   }

@@ -154,6 +154,44 @@ export function validateModelOptions(value) {
   return options;
 }
 
+/**
+ * 「全部」哨兵：`<provider>/*` 表示该提供商下的全部模型，包括保存配置之后
+ * 目录里新增的模型。它沿用普通条目的 `provider/model` 形状，读写两侧的
+ * normalize/validate 无需改动；消费侧用 modelOptionsAllowed 谓词展开，而不是
+ * 在保存时展开成当时的具体模型 id —— 这正是「新增模型自动补充」的关键。
+ */
+export const MODEL_OPTION_ALL = '*';
+
+/** 构造一个提供商的「全部」条目 id；provider 非法时返回 null。 */
+export function allModelsOptionId(provider) {
+  const id = cleanId(provider, MAX_PROVIDER_ID_LENGTH);
+  return id ? `${id}/${MODEL_OPTION_ALL}` : null;
+}
+
+/** 条目是「全部」哨兵时返回其 provider，否则 null。 */
+export function allModelsProviderOf(option) {
+  const normalized = normalizeModelOption(option);
+  if (!normalized || !normalized.endsWith(`/${MODEL_OPTION_ALL}`)) return null;
+  return normalized.slice(0, -(MODEL_OPTION_ALL.length + 1));
+}
+
+/**
+ * 一条 `provider/model` 是否被「可选模型列表」允许。未配置（null/空数组）=
+ * 全部模型；精确命中；或命中该 provider 的「全部」哨兵。`options` 既可以是
+ * 原始列表，也可以是已经构造好的 Set（目录裁剪的热路径避免重复归一化）。
+ */
+export function modelOptionsAllowed(options, provider, model) {
+  let allowed;
+  if (options instanceof Set) allowed = options;
+  else if (Array.isArray(options)) allowed = new Set(normalizeModelOptions(options));
+  else return true;
+  if (allowed.size === 0) return true;
+  const p = cleanId(provider, MAX_PROVIDER_ID_LENGTH);
+  const m = cleanId(model, MAX_MODEL_ID_LENGTH);
+  if (!p || !m) return false;
+  return allowed.has(`${p}/${m}`) || allowed.has(`${p}/${MODEL_OPTION_ALL}`);
+}
+
 export function normalizeModelCatalog(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return { groups: [], failures: [] };

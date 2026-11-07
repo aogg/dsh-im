@@ -113,7 +113,7 @@ test('ssh:// directories cover remote workspaces without touching the local file
 });
 
 function harness({
-  workspace, delivered, workspaceEntries, targets = null,
+  workspace, delivered, workspaceEntries, targets = null, originTarget = null,
   actionProviders = null, notificationActions = null, logger = null,
 } = {}) {
   const service = {
@@ -124,6 +124,8 @@ function harness({
       target: { targetId: 'tgt_one', kind: 'user', route: { openId: 'ou_one' } },
     }]),
     listSessionSyncTargets: async () => [],
+    resolveSessionOriginTarget: async (sessionId) => (typeof originTarget === 'function'
+      ? originTarget(sessionId) : originTarget),
     sendWorkspaceNotice: async (botId, target, text, options) => {
       delivered.push({ botId, targetId: target.targetId, text, options });
       return { sent: true };
@@ -1643,4 +1645,71 @@ test('an empty in-memory prompt table (host restart) never throws and falls back
   // interaction 为非对象时原样透传，不挂 questionNotice。
   await notifier.presentQuestion(SESSION.id, '/code/www/demo', null, {});
   assert.equal(lastPresentedQuestion(delivered).args[2], null);
+});
+
+// ── IM 创建的会话：事件通知回投来源聊天/话题 ─────────────────────────────
+
+const ORIGIN_TOPIC = Object.freeze({
+  conversationKey: 'group:oc_x:managed:om_root',
+  rootMessageId: 'om_root',
+});
+
+function originNoticeTarget({ chatId = 'oc_x', topic = ORIGIN_TOPIC } = {}) {
+  return {
+    channel: 'feishu',
+    botId: 'bot-a',
+    targetId: '__origin_notice__',
+    target: { targetId: '__origin_notice__', kind: 'group', route: { chatId } },
+    route: { chatId },
+    originTopic: topic,
+  };
+}
+
+test('IM-created session notices go to the origin topic instead of the same-chat workspace target', async () => {
+  const delivered = [];
+  const { notifier } = harness({
+    workspace: '/code/www/demo', delivered,
+    targets: [{
+      channel: 'feishu', botId: 'bot-a', targetId: 'tgt_main',
+      target: { targetId: 'tgt_main', kind: 'group', route: { chatId: 'oc_x' } },
+    }],
+    originTarget: originNoticeTarget(),
+  });
+  await runTurn(notifier, SESSION);
+  // 同一聊天的工作区目标让位：通知只回投到 /new 创建的话题，不在主 feed 重复。
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].targetId, '__origin_notice__');
+  assert.match(delivered[0].text, /任务完成/);
+  assert.deepEqual(delivered[0].options.originTopic, ORIGIN_TOPIC);
+});
+
+test('an IM origin in another chat is added on top of the workspace notification targets', async () => {
+  const delivered = [];
+  const { notifier } = harness({
+    workspace: '/code/www/demo', delivered,
+    targets: [{
+      channel: 'feishu', botId: 'bot-a', targetId: 'tgt_monitor',
+      target: { targetId: 'tgt_monitor', kind: 'group', route: { chatId: 'oc_monitor' } },
+    }],
+    originTarget: originNoticeTarget({ chatId: 'oc_topic' }),
+  });
+  await runTurn(notifier, SESSION);
+  assert.equal(delivered.length, 2);
+  assert.deepEqual(delivered.map((entry) => entry.targetId).sort(),
+    ['__origin_notice__', 'tgt_monitor']);
+  assert.equal(delivered.find((entry) => entry.targetId === '__origin_notice__')
+    .options.originTopic.rootMessageId, 'om_root');
+  assert.equal(delivered.find((entry) => entry.targetId === 'tgt_monitor')
+    .options.originTopic, undefined);
+});
+
+test('origin lookup failure keeps the historical workspace fan-out', async () => {
+  const delivered = [];
+  const { notifier } = harness({
+    workspace: '/code/www/demo', delivered,
+    originTarget: () => { throw new Error('origin lookup failed'); },
+  });
+  await runTurn(notifier, SESSION);
+  assert.equal(delivered.length, 1);
+  assert.equal(delivered[0].targetId, 'tgt_one');
 });

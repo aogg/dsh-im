@@ -227,3 +227,43 @@ test('an English interface renders the provider controls in English', async (t) 
   );
   assert.equal(view.root.findByProps({ type: 'search' }).props.placeholder, 'Search models or providers');
 });
+
+test('the provider "全部" row saves a wildcard covering models added later', async (t) => {
+  const { view, calls, saved } = await mount(t);
+  const item = () => providerItems(view.root)[0];
+  await act(async () => providerToggle(view.root, '展开 OpenAI 的模型').props.onClick());
+  const allRows = () => view.root.findAllByProps({ className: 'dim-modelOptionRow dim-modelOptionRowAll' });
+  assert.equal(allRows().length, 1, 'only the expanded group renders its 全部 row');
+  assert.match(text(allRows()[0]), /全部（含以后新增的模型）/);
+  assert.equal(modelRows(view.root).length, 2, 'the 全部 row is not counted as a normal model row');
+  // 勾选「全部」：组内模型全部显示已勾选且不可再单独改动；计数变 2/2。
+  await act(async () => allRows()[0].findByType('input').props
+    .onChange({ target: { checked: true } }));
+  assert.equal(allRows()[0].findByType('input').props.checked, true);
+  assert.match(text(item()), /2\/2/);
+  const rows = () => item().findAllByProps({ className: 'dim-modelOptionRow' });
+  assert.deepEqual(rows().map((row) => row.findByType('input').props.checked), [true, true]);
+  assert.deepEqual(rows().map((row) => row.findByType('input').props.disabled), [true, true]);
+  // 保存：目录里不存在的哨兵按「未知 id」追加在末尾，服务端据此自动纳入新增模型。
+  await act(async () => button(view.root, '保存').props.onClick());
+  assert.deepEqual(calls.at(-1).payload.models, ['openai/*']);
+  assert.deepEqual(saved.at(-1), ['openai/*']);
+  // 取消「全部」→ 当前模型全部显式勾选，便于继续逐个调整。
+  await act(async () => allRows()[0].findByType('input').props
+    .onChange({ target: { checked: false } }));
+  assert.equal(allRows()[0].findByType('input').props.checked, false);
+  assert.match(text(item()), /2\/2/);
+});
+
+test('a saved "全部" wildcard renders as an all-covering group and survives 只看已选', async (t) => {
+  const { view } = await mount(t, { models: ['openai/*'] });
+  const items = () => providerItems(view.root);
+  assert.match(text(items()[0]), /2\/2/);
+  await act(async () => providerToggle(view.root, '展开 OpenAI 的模型').props.onClick());
+  const allRow = view.root.findAllByProps({ className: 'dim-modelOptionRow dim-modelOptionRowAll' })[0];
+  assert.equal(allRow.findByType('input').props.checked, true);
+  // 只看已选：整组都算已选，不把组过滤掉。
+  await act(async () => button(view.root, '只看已选').props.onClick());
+  assert.ok(items().length >= 1);
+  assert.match(text(items()[0]), /OpenAI/);
+});

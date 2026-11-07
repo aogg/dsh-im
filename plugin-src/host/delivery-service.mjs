@@ -16,6 +16,8 @@ const BOT_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/;
 const TARGET_ID_PATTERN = /^[A-Za-z0-9._:@-]{1,128}$/;
 const CHANNEL_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const DRAFT_TARGET_ID = '__test__';
+/** Synthetic delivery target id for notices routed to a Session's origin IM chat. */
+const ORIGIN_NOTICE_TARGET_ID = '__origin_notice__';
 
 const ADAPTER_METHODS = Object.freeze([
   'ownsBot',
@@ -815,7 +817,7 @@ export class DeliveryService {
    * An invalid shape is ignored rather than failing the delivery.
    */
   async sendWorkspaceNotice(botId, target, text, {
-    signal, format = 'plain', notice = null, actions,
+    signal, format = 'plain', notice = null, actions, originTopic = null,
   } = {}) {
     const id = botIdOf(botId);
     if (typeof text !== 'string' || !text.trim()) throw deliveryError('bad-request', 'Invalid notice text');
@@ -845,6 +847,7 @@ export class DeliveryService {
         // notice 与 actions 同一张卡：飞书据此渲染「样式卡 + 按钮」。
         const card = await this.#sendProactiveCardVia(registration.adapter, id, normalized, text, {
           signal, format, actions: normalizedActions, notice: styledNotice,
+          ...(originTopic ? { originTopic } : {}),
         });
         if (card) return { sent: true };
       }
@@ -860,6 +863,8 @@ export class DeliveryService {
         // markdown 下发，支持的渠道（飞书）据此渲染样式卡与超限分页卡；
         // 形状不对时按无 notice 处理。
         ...(styledNotice ? { notice: styledNotice } : {}),
+        // IM 来源通知：话题维度透传到渠道层，由飞书按 reply_in_thread 回投话题。
+        ...(originTopic ? { originTopic } : {}),
       });
       if (result === false || result?.sent === false) throw deliveryError('delivery-failed');
       return { sent: true };
@@ -982,6 +987,73 @@ export class DeliveryService {
       }
       return false;
     }
+  }
+
+  /**
+   * Resolve the IM conversation that created `sessionId` into a notification
+   * fan-out target. Prefers the live chat binding (describeConversation) and
+   * falls back to the archived origin of a bot-created Session. Returns a match
+   * shaped like listWorkspaceNotificationTargets plus an `originTopic`
+   * descriptor (Feishu managed/thread keys) that the channel uses to thread the
+   * notice back into the topic instead of dropping it in the chat main feed.
+   * Read-only and best-effort: any failure answers null, and the caller keeps
+   * the historical workspace-target fan-out untouched.
+   */
+  async resolveSessionOriginTarget(sessionId) {
+    if (typeof sessionId !== 'string' || !sessionId) return null;
+    let described = null;
+    try {
+      described = await this.describeConversation(sessionId);
+    } catch {
+      described = null;
+    }
+    let archived = null;
+    if (!described && typeof this.#sessionOriginArchive?.originOf === 'function') {
+      try {
+        archived = this.#sessionOriginArchive.originOf(sessionId);
+      } catch {
+        archived = null;
+      }
+    }
+    const botId = described?.botId ?? archived?.botId ?? null;
+    const conversationKey = described?.conversationKey ?? archived?.conversationKey ?? null;
+    if (!botId || typeof conversationKey !== 'string' || !conversationKey) return null;
+    let adapter;
+    try {
+      adapter = await this.#adapterFor(botId);
+    } catch {
+      return null;
+    }
+    if (typeof adapter.originTarget !== 'function') return null;
+    let target;
+    try {
+      target = adapter.originTarget(conversationKey);
+    } catch {
+      return null;
+    }
+    if (!target || typeof target.kind !== 'string' || !target.route) return null;
+    const topic = target.topic ?? null;
+    return {
+      channel: adapter.channel,
+      botId,
+      targetId: ORIGIN_NOTICE_TARGET_ID,
+      target: {
+        targetId: ORIGIN_NOTICE_TARGET_ID,
+        kind: target.kind,
+        route: structuredClone(target.route),
+      },
+      // 话题维度交给渠道层还原 reply_in_thread 锚点；非话题键为 null（聊天级）。
+      originTopic: topic ? {
+        conversationKey: typeof target.conversationKey === 'string' && target.conversationKey
+          ? target.conversationKey : conversationKey,
+        ...(typeof topic.rootMessageId === 'string' && topic.rootMessageId
+          ? { rootMessageId: topic.rootMessageId } : {}),
+        ...(typeof topic.threadId === 'string' && topic.threadId
+          ? { threadId: topic.threadId } : {}),
+      } : null,
+      // 供编排层按「同一聊天」去重：避免通知在主 feed 与话题里重复出现。
+      route: structuredClone(target.route),
+    };
   }
 
   /**
@@ -1243,7 +1315,7 @@ export class DeliveryService {
    * path it used before actions existed.
    */
   async #sendProactiveCardVia(adapter, botId, target, text, {
-    signal, format, actions, notice = null,
+    signal, format, actions, notice = null, originTopic = null,
   }) {
     if (typeof adapter.sendProactiveCard !== 'function') return null;
     const result = await adapter.sendProactiveCard(botId, target, {
@@ -1259,6 +1331,7 @@ export class DeliveryService {
       signal,
       ...(format === 'markdown' ? { format } : {}),
       ...(notice ? { notice } : {}),
+      ...(originTopic ? { originTopic } : {}),
     });
     if (!result || result.sent !== true) return null;
     const messageId = typeof result.messageId === 'string' || typeof result.messageId === 'number'

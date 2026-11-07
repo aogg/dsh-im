@@ -3,6 +3,7 @@ import * as React from 'react';
 import {
   EMPTY_MODEL_CATALOG,
   modelCatalogEntry,
+  modelOptionsAllowed,
   modelSelectionId,
   normalizeModelCatalog,
   normalizeModelOptions,
@@ -48,10 +49,11 @@ export function ModelEditor({ model = null, allowedModels = null, disabled = fal
   const currentId = current ? modelSelectionId(current) : null;
   // 当前模型在完整目录里存在、但被「可选模型列表」排除：仍可显示/继续运行，
   // 只是不能被再次选中；提示语要与「模型已不可用」区分开。
-  const currentRestricted = Boolean(currentId) && restricted && !allowedSet.has(currentId);
+  const currentRestricted = Boolean(currentId) && restricted
+    && !modelOptionsAllowed(allowedSet, current.provider, current.model);
   const restrictedGroups = restricted
     ? catalog.groups
-      .map((group) => ({ ...group, models: group.models.filter((choice) => allowedSet.has(`${group.id}/${choice.id}`)) }))
+      .map((group) => ({ ...group, models: group.models.filter((choice) => modelOptionsAllowed(allowedSet, group.id, choice.id)) }))
       .filter((group) => group.models.length > 0)
     : catalog.groups;
   const reasoning = entry?.reasoning;

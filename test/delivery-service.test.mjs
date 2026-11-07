@@ -1212,3 +1212,61 @@ test('workspace question text fallback stays byte-identical without questionNoti
   });
   assert.equal(adapter.sends[1][2], t('本会话有问题等待回答，请在桌面端回答。'));
 });
+
+// ── IM 创建的会话：来源会话/话题 → 事件通知投递目标 ──────────────────────
+
+test('resolveSessionOriginTarget maps a live managed-topic binding into a notice target', async () => {
+  const service = createDeliveryService();
+  const adapter = memoryAdapter({ channel: 'feishu', botId: 'bot_one' });
+  adapter.describeConversationBySession = async () => ({
+    channel: 'feishu', botId: 'bot_one', botName: 'B',
+    conversationKey: 'group:oc_x:managed:om_root',
+    chatType: 'group', chatId: 'oc_x', threadId: null, senderId: null,
+  });
+  adapter.originTarget = (key) => ({
+    targetId: '__origin__', conversationKey: key,
+    kind: 'group', route: { chatId: 'oc_x' },
+    topic: { kind: 'managed', scope: 'group:oc_x', id: 'om_root', rootMessageId: 'om_root' },
+  });
+  service.registerAdapter(adapter);
+  const origin = await service.resolveSessionOriginTarget('session-1');
+  assert.equal(origin.channel, 'feishu');
+  assert.equal(origin.botId, 'bot_one');
+  assert.equal(origin.targetId, '__origin_notice__');
+  assert.deepEqual(origin.target, {
+    targetId: '__origin_notice__', kind: 'group', route: { chatId: 'oc_x' },
+  });
+  assert.deepEqual(origin.originTopic, {
+    conversationKey: 'group:oc_x:managed:om_root', rootMessageId: 'om_root',
+  });
+  assert.deepEqual(origin.route, { chatId: 'oc_x' });
+});
+
+test('resolveSessionOriginTarget falls back to the archived origin and degrades plain chat keys', async () => {
+  const service = createDeliveryService();
+  const adapter = memoryAdapter({ channel: 'feishu', botId: 'bot_one' });
+  adapter.describeConversationBySession = async () => null;
+  adapter.originTarget = (key) => ({
+    targetId: '__origin__', conversationKey: key,
+    kind: 'user', route: { openId: 'ou_user' },
+  });
+  service.registerAdapter(adapter);
+  service.attachSessionOriginArchive({
+    originOf: () => ({ channel: 'feishu', botId: 'bot_one', conversationKey: 'p2p:ou_user' }),
+  });
+  const origin = await service.resolveSessionOriginTarget('session-2');
+  assert.equal(origin.targetId, '__origin_notice__');
+  assert.equal(origin.originTopic, null, 'plain chat keys have no topic to thread into');
+  assert.deepEqual(origin.target.route, { openId: 'ou_user' });
+});
+
+test('resolveSessionOriginTarget answers null when a session has no IM origin', async () => {
+  const service = createDeliveryService();
+  const adapter = memoryAdapter({ channel: 'feishu', botId: 'bot_one' });
+  adapter.describeConversationBySession = async () => null;
+  adapter.originTarget = () => ({ targetId: '__origin__', kind: 'user', route: { openId: 'ou_user' } });
+  service.registerAdapter(adapter);
+  assert.equal(await service.resolveSessionOriginTarget('session-3'), null);
+  assert.equal(await service.resolveSessionOriginTarget(''), null);
+  assert.equal(await service.resolveSessionOriginTarget(null), null);
+});

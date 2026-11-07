@@ -1097,3 +1097,65 @@ test('checked history refuses a result after the runtime stops during SDK listin
  {messageId:'anchor',conversationId:'chat',actorId:'human'},{scope:'group',limit:1});
  await started;await runtime.stop();release();await assert.rejects(pending,{code:'bot-not-connected'});
 });
+
+test('an IM-origin notice is threaded into the managed topic instead of the chat main feed', async () => {
+  const runtime = new FeishuRuntime({
+    lark: fakeLark(), appId: 'app', appSecret: 'secret', ownerOpenIds: ['*'],
+    harness: { async ensureRunning() {} }, state: { hasSeen: () => false },
+  });
+  const starting = runtime.start();
+  await waitFor(() => FakeWSClient.instances.length === 1);
+  FakeWSClient.instances[0].becomeReady();
+  await starting;
+  const client = FakeClient.instances[0];
+  const replies = [];
+  client.im.v1.message.reply = async (request) => {
+    replies.push(request);
+    return { code: 0, data: { message_id: 'om_topic_notice' } };
+  };
+  const result = await runtime.sendProactiveText(
+    { kind: 'group', route: { chatId: 'oc_topic_chat' } },
+    '⏰[超时] 会话运行超时',
+    {
+      format: 'markdown',
+      originTopic: {
+        conversationKey: 'group:oc_topic_chat:managed:om_root',
+        rootMessageId: 'om_root',
+      },
+    },
+  );
+  assert.equal(result.sent, true);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].path.message_id, 'om_root');
+  assert.equal(replies[0].data.reply_in_thread, true);
+  assert.equal(FakeClient.sent.length, 0, 'no main-feed message when the topic reply succeeds');
+  await runtime.stop();
+});
+
+test('an IM-origin notice degrades to a chat-level send when the topic reply fails', async () => {
+  const runtime = new FeishuRuntime({
+    lark: fakeLark(), appId: 'app', appSecret: 'secret', ownerOpenIds: ['*'],
+    harness: { async ensureRunning() {} }, state: { hasSeen: () => false },
+    logger: { warn() {}, debug() {}, info() {}, error() {} },
+  });
+  const starting = runtime.start();
+  await waitFor(() => FakeWSClient.instances.length === 1);
+  FakeWSClient.instances[0].becomeReady();
+  await starting;
+  const client = FakeClient.instances[0];
+  client.im.v1.message.reply = async () => { throw new Error('root recalled'); };
+  const result = await runtime.sendProactiveText(
+    { kind: 'group', route: { chatId: 'oc_topic_chat' } },
+    '任务通知',
+    {
+      originTopic: {
+        conversationKey: 'group:oc_topic_chat:managed:om_root',
+        rootMessageId: 'om_root',
+      },
+    },
+  );
+  assert.equal(result.sent, true);
+  assert.equal(FakeClient.sent.length, 1, 'delivery wins over topic placement');
+  assert.equal(FakeClient.sent[0].data.receive_id, 'oc_topic_chat');
+  await runtime.stop();
+});

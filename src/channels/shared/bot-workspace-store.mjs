@@ -34,6 +34,7 @@ import {
 import {
   confirmsModelSelection,
   modelCatalogEntry,
+  modelOptionsAllowed,
   modelSelectionId,
   normalizeModelCatalog,
   sameModelSelection,
@@ -1580,7 +1581,7 @@ export class BotWorkspaceStore {
       const currentId = modelSelectionId(current);
       let stored = models;
       let defaultModelMerged = false;
-      if (currentId && !stored.includes(currentId)) {
+      if (currentId && !modelOptionsAllowed(stored, current?.provider, current?.model)) {
         stored = [...stored, currentId];
         defaultModelMerged = true;
       }
@@ -2278,18 +2279,21 @@ function restrictModelCatalog(catalog, options) {
   if (!options || options.length === 0) return catalog;
   if (!catalog || typeof catalog !== 'object' || !Array.isArray(catalog.groups)) return catalog;
   const allowed = new Set(options);
-  const currentId = catalog.current && typeof catalog.current.provider === 'string'
-    && typeof catalog.current.model === 'string'
-    ? `${catalog.current.provider}/${catalog.current.model}`
-    : null;
+  const currentProvider = catalog.current && typeof catalog.current.provider === 'string'
+    ? catalog.current.provider : null;
+  const currentModel = catalog.current && typeof catalog.current.model === 'string'
+    ? catalog.current.model : null;
+  const currentId = currentProvider && currentModel ? `${currentProvider}/${currentModel}` : null;
   const groups = [];
   let currentListed = false;
   for (const group of catalog.groups) {
     if (!group || typeof group !== 'object' || !Array.isArray(group.models)) return catalog;
     const models = group.models.filter((model) => {
+      // 「全部」哨兵按 provider 展开：目录里现在以及保存配置后新增的模型都算
+      // 允许，不依赖保存时的目录快照。
       const matches = model && typeof model === 'object'
         && typeof model.id === 'string'
-        && allowed.has(`${group.id}/${model.id}`);
+        && modelOptionsAllowed(allowed, group.id, model.id);
       if (matches && currentId !== null && `${group.id}/${model.id}` === currentId) {
         currentListed = true;
       }
@@ -2301,7 +2305,11 @@ function restrictModelCatalog(catalog, options) {
   return {
     ...catalog,
     groups,
-    ...(currentId !== null && !currentListed ? { modelOptionsRestricted: true } : {}),
+    // 当前模型不在目录里但被「全部」哨兵覆盖时，不算被排除（避免误报
+    // 「当前模型不在可选列表」）；目录查询失败/无 current 维持原语义。
+    ...(currentId !== null && !currentListed
+      && !modelOptionsAllowed(allowed, currentProvider, currentModel)
+      ? { modelOptionsRestricted: true } : {}),
   };
 }
 
@@ -2618,7 +2626,7 @@ export function createBotWorkspaceScope(
           const model = validateModelSelection(value);
           if (model) {
             const allowed = allowedModels();
-            if (allowed && !allowed.includes(`${model.provider}/${model.model}`)) {
+            if (allowed && !modelOptionsAllowed(allowed, model.provider, model.model)) {
               throw notAllowedModel();
             }
             if (typeof target.listModels !== 'function') throw unavailableModel();
@@ -2655,7 +2663,7 @@ export function createBotWorkspaceScope(
           if (!isCurrentScope()) return null;
           const allowed = allowedModels();
           const fitsAllowed = (candidate) => candidate && (!allowed
-            || allowed.includes(`${candidate.provider}/${candidate.model}`));
+            || modelOptionsAllowed(allowed, candidate.provider, candidate.model));
           const workspace = await memoryWorkspaceFor(
             typeof options.conversationKey === 'string' && options.conversationKey
               ? options.conversationKey
@@ -3031,7 +3039,7 @@ export function createBotWorkspaceScope(
               workspaces.modelFor(botId),
             ];
             model = candidates.find((candidate) => candidate && (!allowed
-              || allowed.includes(`${candidate.provider}/${candidate.model}`))) ?? null;
+              || modelOptionsAllowed(allowed, candidate.provider, candidate.model))) ?? null;
           }
           const sessionId = await target.createSession({
             ...createOptions,
@@ -3133,7 +3141,7 @@ export function createBotWorkspaceScope(
             const provider = typeof selection?.provider === 'string' ? selection.provider : '';
             const model = typeof selection?.model === 'string' ? selection.model : '';
             if (!provider || !model) return;
-            if (allowed.includes(`${provider}/${model}`)) return;
+            if (modelOptionsAllowed(allowed, provider, model)) return;
             let current = null;
             try {
               const catalog = await invokeCurrentSession('getSessionModels', [], 'model listing');
@@ -3405,7 +3413,7 @@ export function createWorkspaceAwareController(controller, {
       // 模型拒绝保存（服务端强制，错误码 model-not-allowed 由 RPC 层翻译成
       // 明确文案）。
       const allowed = workspaces.modelOptionsFor?.(botId) ?? null;
-      if (model && allowed && !allowed.includes(`${model.provider}/${model.model}`)) {
+      if (model && allowed && !modelOptionsAllowed(allowed, model.provider, model.model)) {
         throw notAllowedModel();
       }
       const catalog = model && modelCatalog

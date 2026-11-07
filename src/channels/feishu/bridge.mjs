@@ -1860,6 +1860,18 @@ export class FeishuHarnessBridge {
    */
   async sendProactiveCard(target, payload = {}, options = {}) {
     options.signal?.throwIfAborted();
+    // IM 来源通知：按宿主给的话题维度还原锚点，把通知卡 reply_in_thread 送回
+    // /new 创建的话题；解析不出时 replyTo 为 null，保持聊天级新消息（原行为）。
+    const originTopic = options?.originTopic;
+    const replyTo = originTopic
+      ? nonEmptyString(this.#armOriginTopicReply({
+        topicKey: originTopic.conversationKey,
+        ...(typeof originTopic.rootMessageId === 'string' && originTopic.rootMessageId
+          ? { topicRootMessageId: originTopic.rootMessageId } : {}),
+        ...(typeof originTopic.threadId === 'string' && originTopic.threadId
+          ? { topicThreadId: originTopic.threadId } : {}),
+      }))
+      : null;
     const actions = payload?.actions;
     const buttons = Array.isArray(actions?.buttons) ? actions.buttons : [];
     const text = typeof payload?.text === 'string' ? payload.text : '';
@@ -1897,7 +1909,7 @@ export class FeishuHarnessBridge {
       messageId = await this.#sendCard(route.receiveId, notice
         ? noticeCard(notice, { buttons: cardButtons })
         : notificationCard({ text, buttons: cardButtons }),
-      { key, receiveIdType: route.receiveIdType });
+      { key, receiveIdType: route.receiveIdType, ...(replyTo ? { replyTo } : {}) });
     } catch (error) {
       // The keyboard never became visible: retire the nonce so a replayed press
       // gets the shared "unknown" notice instead of a ghost dispatch.
@@ -3754,6 +3766,9 @@ export class FeishuHarnessBridge {
       const modelId = action.slice('model:select:'.length);
       await this.#handleModelSelect(key, chatId, modelId, {
         updateMessageId: messageId, replyTo: messageId, offset: modelOffset,
+        // modelOffset 为 null = 这张卡是助手中心菜单卡（不是模型列表卡）。
+        // 从菜单卡下拉直接切换时不要换成「切换模型·更多」列表卡。
+        refreshMenu: modelOffset === null,
       });
       return;
     }
@@ -3761,6 +3776,7 @@ export class FeishuHarnessBridge {
       const effort = action.slice('reasoning:select:'.length);
       await this.#handleReasoningSelect(key, chatId, effort, {
         updateMessageId: messageId, replyTo: messageId, offset: modelOffset,
+        refreshMenu: modelOffset === null,
       });
       return;
     }
@@ -4320,7 +4336,7 @@ export class FeishuHarnessBridge {
    * 内（有界 + TTL，重启后视为过期）。返回卡片 messageId 供回执使用。
    * 失败时抛错——调用方按投递失败告警，不做静默降级。
    */
-  async presentNoticeCard(notice, { chatId, receiveIdType = 'chat_id' } = {}) {
+  async presentNoticeCard(notice, { chatId, receiveIdType = 'chat_id', replyTo = null } = {}) {
     if (typeof chatId !== 'string' || !chatId) {
       throw new Error('Feishu notice card requires a chat id');
     }
@@ -4348,7 +4364,10 @@ export class FeishuHarnessBridge {
     const state = { ...base, pages, createdAt: Date.now() };
     // 卡片路由由 #sendCard 内部登记进 #cardKeys，回调侧据此走统一访问策略；
     // messageId 回填进状态，翻页 patch 用它定位原卡。
-    const messageId = await this.#sendCard(chatId, noticeCard(state, { page: 0 }), { key });
+    const messageId = await this.#sendCard(chatId, noticeCard(state, { page: 0 }), {
+      key,
+      ...(nonEmptyString(replyTo) ? { replyTo: nonEmptyString(replyTo) } : {}),
+    });
     state.messageId = messageId;
     this.#noticeCards.delete(storeKey);
     this.#noticeCards.set(storeKey, state);
@@ -4811,7 +4830,9 @@ export class FeishuHarnessBridge {
    * catalog validation, busy checks, pending-interaction checks and the
    * session binding lock stay in one place.
    */
-  async #handleReasoningSelect(key, chatId, effort, { updateMessageId = null, replyTo = null, offset = null } = {}) {
+  async #handleReasoningSelect(key, chatId, effort, {
+    updateMessageId = null, replyTo = null, offset = null, refreshMenu = false,
+  } = {}) {
     try {
       const command = effort === REASONING_DEFAULT_SENTINEL ? '/reasoning --default' : `/reasoning ${effort}`;
       const result = await runModelCommand(command, this.#harness, this.#state, key, {
@@ -4827,9 +4848,12 @@ export class FeishuHarnessBridge {
       return;
     }
     try {
-      await this.#showModelCard(key, chatId, { updateMessageId, offset });
+      // 从助手中心菜单卡下拉直接切换推理等级时原地刷新菜单卡，不跳到
+      // 「切换模型·更多」列表卡；从模型列表卡操作时沿用列表卡窗口。
+      if (refreshMenu) await this.#sendMenuCard(key, chatId, { updateMessageId, replyTo });
+      else await this.#showModelCard(key, chatId, { updateMessageId, offset });
     } catch (error) {
-      this.#logger.warn?.('[dsh-feishu] model card refresh failed after reasoning select:', error.message);
+      this.#logger.warn?.('[dsh-feishu] card refresh failed after reasoning select:', error.message);
     }
   }
 
@@ -4880,7 +4904,9 @@ export class FeishuHarnessBridge {
     }
   }
 
-  async #handleModelSelect(key, chatId, modelId, { updateMessageId = null, replyTo = null, offset = null } = {}) {
+  async #handleModelSelect(key, chatId, modelId, {
+    updateMessageId = null, replyTo = null, offset = null, refreshMenu = false,
+  } = {}) {
     try {
       const result = await runModelCommand(
         `/model ${modelId}`, this.#harness, this.#state, key, {
@@ -4898,9 +4924,13 @@ export class FeishuHarnessBridge {
       return;
     }
     try {
-      await this.#showModelCard(key, chatId, { updateMessageId, offset });
+      // 从助手中心菜单卡下拉直接切换模型时原地刷新菜单卡（当前页直接切换），
+      // 不把这张卡换成「切换模型·更多」列表卡；从模型列表卡操作时仍沿用
+      // 列表卡窗口，保持原有「刷新不跳窗」语义。
+      if (refreshMenu) await this.#sendMenuCard(key, chatId, { updateMessageId, replyTo });
+      else await this.#showModelCard(key, chatId, { updateMessageId, offset });
     } catch (error) {
-      this.#logger.warn?.('[dsh-feishu] model card refresh failed after model select:', error.message);
+      this.#logger.warn?.('[dsh-feishu] card refresh failed after model select:', error.message);
     }
   }
 
@@ -7450,6 +7480,16 @@ export class FeishuHarnessBridge {
     if (!anchor) return null;
     this.#rememberTopicReply(anchor, topicKey);
     return anchor;
+  }
+
+  /**
+   * 供宿主侧主动通知（非提问卡）解析话题锚点：`context` 是
+   * `{ topicKey, topicRootMessageId?, topicThreadId? }`，返回可回复的根消息 id，
+   * 解析不出返回 null（投递退化为聊天级）。与提问卡的 #armOriginTopicReply
+   * 同一套持久/内存锚点查找，不猜消息 id。
+   */
+  armOriginTopicAnchor(context) {
+    return this.#armOriginTopicReply(context ?? {});
   }
 
   async presentSessionSyncApproval(interaction, context, options = {}) {

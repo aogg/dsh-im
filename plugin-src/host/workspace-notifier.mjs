@@ -681,7 +681,8 @@ async function sendAdditionalNotices(deliveryService, admitted, additions, {
       ? { format: 'markdown', notice: addition.notice }
       : { format: 'markdown' };
     const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
-      match.botId, match.target, addition.text, options,
+      match.botId, match.target, addition.text,
+      match.originTopic ? { ...options, originTopic: match.originTopic } : options,
     )));
     const failed = results.filter((result) => result.status === 'rejected');
     if (failed.length > 0) {
@@ -1038,6 +1039,25 @@ export function createWorkspaceNotifier({
       logger.warn?.(`[dsh-im] ignored workspace notification lookup failure [${error?.code ?? error?.name}]`);
       return;
     }
+    // IM 创建的会话：事件通知回投到创建该会话的 IM 独立聊天/话题（例如 /new
+    // 创建的飞书话题），而不是发送 /new 的地方。解析失败/无来源一律保持既有
+    // 工作区通知目标扇出，零回归；同一聊天的工作区目标让位，避免主 feed 与
+    // 话题里重复出现同一条通知。
+    if (typeof deliveryService?.resolveSessionOriginTarget === 'function') {
+      let origin = null;
+      try {
+        origin = await deliveryService.resolveSessionOriginTarget(state.sessionId);
+      } catch (error) {
+        logger.debug?.(`[dsh-im] ignored session origin lookup [${error?.code ?? error?.name}]`);
+      }
+      if (origin) {
+        const sameRoute = (match) => match.botId === origin.botId
+          && match.target?.kind === origin.target.kind
+          && (match.target?.route?.chatId ?? null) === (origin.route?.chatId ?? null)
+          && (match.target?.route?.openId ?? null) === (origin.route?.openId ?? null);
+        targets = [...targets.filter((match) => !sameRoute(match)), origin];
+      }
+    }
     if (targets.length === 0) {
       // No recipient: previously a silent return, now one debug line so the
       // "why did nothing arrive" question has an answer in the host log.
@@ -1114,7 +1134,8 @@ export function createWorkspaceNotifier({
       : base;
 
     const results = await Promise.allSettled(admitted.map((match) => deliveryService.sendWorkspaceNotice(
-      match.botId, match.target, noticeText, options,
+      match.botId, match.target, noticeText,
+      match.originTopic ? { ...options, originTopic: match.originTopic } : options,
     )));
     const failed = results.filter((result) => result.status === 'rejected');
     if (failed.length > 0) {

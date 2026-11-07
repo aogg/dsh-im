@@ -7,13 +7,18 @@ import { HarnessClient } from '../src/channels/shared/harness-client.mjs';
 
 import {
   EMPTY_MODEL_CATALOG,
+  allModelsOptionId,
+  allModelsProviderOf,
   confirmsModelSelection,
   listModelCatalog,
   modelCatalogHas,
+  modelOptionsAllowed,
   modelSelectionId,
   normalizeModelCatalog,
+  normalizeModelOptions,
   normalizeModelSelection,
   sameModelSelection,
+  validateModelOptions,
   validateModelSelection,
 } from '../src/channels/shared/model-setting.mjs';
 import {
@@ -660,4 +665,67 @@ test('a restricted model list filters the inheritance candidates level by level'
   assert.deepEqual(await scope.harness.rememberedModel({ conversationKey: 'direct:u' }),
     { provider: 'openai', model: 'gpt-5-mini' });
   assert.deepEqual(await scope.harness.rememberedModel(), { provider: 'openai', model: 'gpt-5-mini' });
+});
+
+test('provider "全部" sentinel reuses the existing option validation and expands as a predicate', () => {
+  const all = allModelsOptionId('openai');
+  assert.equal(all, 'openai/*');
+  assert.equal(allModelsOptionId(''), null);
+  assert.equal(allModelsProviderOf(all), 'openai');
+  assert.equal(allModelsProviderOf('openai/gpt-5'), null);
+  assert.equal(allModelsProviderOf('bad'), null);
+  // 沿用普通 provider/model 形状：读写两侧的校验无需改动，旧文档缺该字段照常读入。
+  assert.deepEqual(
+    normalizeModelOptions(['openai/*', 'openai/gpt-5', 'openai/*', 'nope']),
+    ['openai/*', 'openai/gpt-5'],
+  );
+  assert.deepEqual(validateModelOptions([all]), [all]);
+  // 未配置 = 全部；精确命中；provider 通配命中；其它 provider 不命中。
+  assert.equal(modelOptionsAllowed(null, 'openai', 'gpt-5'), true);
+  assert.equal(modelOptionsAllowed([], 'openai', 'gpt-5'), true);
+  assert.equal(modelOptionsAllowed(['openai/gpt-5'], 'openai', 'gpt-5'), true);
+  assert.equal(modelOptionsAllowed(['openai/gpt-5'], 'openai', 'brand-new'), false);
+  assert.equal(modelOptionsAllowed([all], 'openai', 'brand-new'), true);
+  assert.equal(modelOptionsAllowed([all], 'deepseek', 'v3'), false);
+  assert.equal(modelOptionsAllowed(new Set([all]), 'openai', 'brand-new'), true);
+});
+
+test('a provider "全部" option automatically covers models added after the config was saved', async (t) => {
+  const { workspaces } = await scopeFixture(t);
+  const state = { sessionFor: () => null, setSession: async () => true };
+  // 保存时目录里只有 gpt-5 / gpt-5-mini；这里用哨兵，不展开成当时的具体 id。
+  await workspaces.setModelOptions('bot_one', ['openai/*']);
+  const extended = {
+    groups: [
+      {
+        id: 'openai', name: 'OpenAI', models: [
+          { id: 'gpt-5', name: 'GPT-5' },
+          { id: 'gpt-5-mini', name: 'GPT-5 mini' },
+          { id: 'gpt-6-new', name: 'GPT-6 (added later)' },
+        ],
+      },
+      { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'v3', name: 'V3' }] },
+    ],
+    current: { provider: 'openai', model: 'gpt-5' },
+    failures: [],
+  };
+  const scope = createBotWorkspaceScope({
+    async listModels() { return extended; },
+    async createSession() { return 'session-1'; },
+    async selectSessionModel(_id, model) { return { selected: model }; },
+  }, { botId: 'bot_one', workspaces, state });
+  // 目录出口：该 provider 的全部模型（含保存后新增的）保留，其它 provider 裁掉；
+  // 当前模型仍被允许，不误报 modelOptionsRestricted。
+  const catalog = await scope.harness.listModels();
+  assert.deepEqual(catalog.groups.map((g) => [g.id, g.models.map((m) => m.id)]), [
+    ['openai', ['gpt-5', 'gpt-5-mini', 'gpt-6-new']],
+  ]);
+  assert.equal(catalog.modelOptionsRestricted, undefined);
+  // 写入口：保存配置时还不存在的模型也能选（服务端强制，不依赖前端过滤）。
+  await scope.harness.updateModel({ provider: 'openai', model: 'gpt-6-new' });
+  // 其它 provider 依旧拒绝；哨兵不越权。
+  await assert.rejects(
+    scope.harness.updateModel({ provider: 'deepseek', model: 'v3' }),
+    { code: 'model-not-allowed' },
+  );
 });

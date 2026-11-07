@@ -619,6 +619,17 @@ export function createDeliveryAdapter({
           : target.conversationKey,
       });
     },
+    /**
+     * Map one IM conversation key to its origin delivery target, keeping the
+     * Feishu topic dimension (managed/thread) so a proactive notice can be
+     * threaded back into the topic instead of landing in the chat main feed.
+     * Read-only pure derivation; returns null for keys this channel cannot map.
+     * Used by DeliveryService when routing session notifications to the chat
+     * that created the Session.
+     */
+    originTarget(conversationKey) {
+      return originConversationTarget(channel, conversationKey);
+    },
     createTarget: (botId, target) => workspaces.createDeliveryTarget(
       botId,
       normalizeDeliveryTarget(channel, target),

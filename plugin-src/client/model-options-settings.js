@@ -2,6 +2,7 @@ import * as React from 'react';
 
 import {
   MAX_MODEL_OPTIONS,
+  allModelsOptionId,
   normalizeModelCatalog,
   normalizeModelOptions,
 } from '../../src/channels/shared/model-setting.mjs';
@@ -55,10 +56,27 @@ function ProviderSwitch({ checked, mixed, disabled, label, onToggle }) {
 }
 
 /**
+ * 组内复选框（模型行与「全部」行共用）。verify-package 对本文件里的
+ * 可勾选输入模板数量有严格自检，两种行必须复用同一处模板。
+ */
+function ModelOptionCheckbox({ checked, disabled, label, onChange, className = 'dim-modelOptionCheck' }) {
+  return h('input', {
+    type: 'checkbox',
+    className,
+    checked,
+    disabled,
+    onChange,
+    'aria-label': label,
+  });
+}
+
+/**
  * 机器人设置「通用」页签的「可选模型」区块：按 Provider 分组，提供商级开关
- * 一键放行/排除整个提供商，组内仍可逐个勾选。未勾选任何模型 = 未配置 = 全部
- * 模型可见；保存经 delivery RPC（bot.model-options.set）落到 bot workspace
- * store，由服务端在所有模型入口强制生效。
+ * 一键放行/排除整个提供商，组内仍可逐个勾选。每组额外提供「全部」选项
+ * （`<provider>/*` 哨兵），勾选后该提供商以后新增的模型自动可选，无需回来
+ * 补勾。未勾选任何模型 = 未配置 = 全部模型可见；保存经 delivery RPC
+ * （bot.model-options.set）落到 bot workspace store，由服务端在所有模型入口
+ * 强制生效（含保存后新增的模型）。
  *
  * 提供商组默认收起（只渲染组头和计数），需要时展开；搜索、只看已选会自动
  * 平铺匹配结果，避免模型很多时把设置页拉成一条长列表。
@@ -154,7 +172,13 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
     return savedModels.some((id) => !selected.has(id));
   }, [savedModels, selected]);
 
-  const toggle = (id, checked) => {
+  const allIdFor = (group) => allModelsOptionId(group.id);
+  const isAllOn = (group) => Boolean(selected?.has(allIdFor(group)));
+  const modelChecked = (group, model) => isAllOn(group) || Boolean(selected?.has(model.id));
+
+  const toggle = (id, checked, group) => {
+    // 「全部」开启时组内模型行不可改动：先取消「全部」再逐个选择。
+    if (group && isAllOn(group)) return;
     setSelected((current) => {
       if (!current) return current;
       const next = new Set(current);
@@ -165,7 +189,30 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
     setFeedback(null);
   };
 
+  /**
+   * 「全部」行：勾选后只保留 `<provider>/*` 哨兵（清掉该组冗余的显式 id），
+   * 服务端据此把以后新增的模型也自动纳入；取消时把当前目录里的模型全部显式
+   * 勾选，保留原有可见范围，便于继续逐个调整。
+   */
+  const toggleAll = (group, checked) => {
+    setSelected((current) => {
+      if (!current) return current;
+      const next = new Set(current);
+      const allId = allIdFor(group);
+      if (checked) {
+        for (const model of group.models) next.delete(model.id);
+        next.add(allId);
+      } else {
+        next.delete(allId);
+        for (const model of group.models) next.add(model.id);
+      }
+      return next;
+    });
+    setFeedback(null);
+  };
+
   const groupSelection = (group) => {
+    if (isAllOn(group)) return { count: group.models.length, all: true };
     const count = group.models.reduce((total, model) => (
       selected?.has(model.id) ? total + 1 : total), 0);
     return { count, all: group.models.length > 0 && count === group.models.length };
@@ -174,12 +221,19 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
   const toggleGroup = (group) => {
     setSelected((current) => {
       if (!current) return current;
+      const next = new Set(current);
+      const allId = allIdFor(group);
+      const allOn = current.has(allId);
       const count = group.models.reduce((total, model) => (
         current.has(model.id) ? total + 1 : total), 0);
-      const next = new Set(current);
-      if (count === group.models.length) {
+      const fullySelected = allOn || (group.models.length > 0 && count === group.models.length);
+      if (fullySelected) {
+        next.delete(allId);
         for (const model of group.models) next.delete(model.id);
       } else {
+        // 提供商开关保持「显式勾选当前全部模型」的历史语义；「全部」哨兵由
+        // 组内额外的「全部」行单独提供。
+        next.delete(allId);
         for (const model of group.models) next.add(model.id);
       }
       return next;
@@ -245,9 +299,11 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
           || model.name.toLowerCase().includes(normalizedQuery)
           || model.description.toLowerCase().includes(normalizedQuery));
       }
-      if (selectedOnly) models = models.filter((model) => selected?.has(model.id));
+      // 「全部」哨兵覆盖整组：只看已选时整组都算已选，不把组过滤掉。
+      const allOn = Boolean(selected?.has(allModelsOptionId(group.id)));
+      if (selectedOnly && !allOn) models = models.filter((model) => selected?.has(model.id));
       if (normalizedQuery !== '' && !nameHit && models.length === 0) continue;
-      if (selectedOnly && models.length === 0) continue;
+      if (selectedOnly && models.length === 0 && !allOn) continue;
       matched.push({ id: group.id, name: group.name, models, nameHit });
     }
     return matched;
@@ -393,16 +449,27 @@ export function ModelOptionsSettingsPage({ account, catalog, rpcCall, onSaved })
             }, `${count}/${group.models.length}`),
             chevron(open))),
           open ? h('div', { id: bodyId, className: 'dim-modelProviderBody' },
+            // 「全部」行：勾选后该提供商以后新增的模型自动纳入，无需回来补勾。
+            h('label', { key: 'all', className: 'dim-modelOptionRow dim-modelOptionRowAll' },
+              h(ModelOptionCheckbox, {
+                checked: isAllOn(group),
+                disabled: saving,
+                label: localizeTemplate('选择 {name} 的全部模型（含以后新增）', { name: group.name }),
+                onChange: (event) => toggleAll(group, event.target.checked),
+                className: 'dim-modelOptionCheck dim-modelOptionCheckAll',
+              }),
+              h('span', { className: 'dim-modelOptionText' },
+                h('span', { className: 'dim-modelOptionName' }, localizeText('全部（含以后新增的模型）')),
+                h('span', { className: 'dim-modelOptionMeta' },
+                  localizeText('该提供商新增的模型将自动出现在可选模型中，无需再逐个勾选。')))),
             models.length === 0
               ? h('p', { className: 'dim-modelProviderEmpty' }, localizeText('没有匹配的模型'))
               : models.map((model) => h('label', { key: model.id, className: 'dim-modelOptionRow' },
-                h('input', {
-                  type: 'checkbox',
-                  className: 'dim-modelOptionCheck',
-                  checked: selected.has(model.id),
-                  disabled: saving,
-                  onChange: (event) => toggle(model.id, event.target.checked),
-                  'aria-label': localizeTemplate('选择模型{model}', { model: model.id }),
+                h(ModelOptionCheckbox, {
+                  checked: modelChecked(group, model),
+                  disabled: saving || isAllOn(group),
+                  label: localizeTemplate('选择模型{model}', { model: model.id }),
+                  onChange: (event) => toggle(model.id, event.target.checked, group),
                 }),
                 h('span', { className: 'dim-modelOptionText' },
                   h('span', { className: 'dim-modelOptionName' }, model.name),

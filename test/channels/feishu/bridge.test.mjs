@@ -7038,8 +7038,11 @@ test('bot model persistence failure degrades to session-level without blocking t
   assert.equal(textReply.path.message_id, 'om_card_1');
   assert.match(JSON.parse(textReply.data.content).text, /模型已切换为/);
   assert.equal(selected.model, 'model-05', 'the session-level switch must survive');
+  // 从助手中心菜单卡下拉直接切换：原地刷新菜单卡（当前页直接切换），不再把
+  // 这张卡换成「切换模型·更多」列表卡；✓ 落在菜单下拉的当前项上。
   const refreshed = patches.at(-1);
-  assert.match(JSON.stringify(refreshed), /provider\/model-05 ✓/);
+  assert.equal(refreshed.header.title.content, '🤖 助手中心');
+  assert.match(JSON.stringify(refreshed), /✓ Provider - Model 5/);
 });
 
 // ── 菜单「更多」哨兵路由 + 预设/工作区列表翻页回调 ──────────────────────────
@@ -14794,4 +14797,45 @@ test('the assistant center locates the menu dropdown and the model card at the r
   const degradedMenu = selectsFromCard(sent.at(-1).content).find((select) => select.name === 'model_pick');
   assert.equal(degradedMenu.initial_index, 1);
   assert.equal(JSON.stringify(sent.at(-1).content).includes('private-memory-store-offline'), false);
+});
+
+test('an IM-origin notification card is threaded into the managed topic', async () => {
+  const sends = [];
+  const replies = [];
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(
+      async (outgoing) => sends.push(outgoing),
+      async () => ({ code: 0 }),
+      async (request) => {
+        replies.push(request);
+        return { code: 0, data: { message_id: 'om_topic_card' } };
+      },
+    ),
+    channel: {},
+    harness: {},
+    state: stateFixture().state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    botId: 'bot_feishu_1',
+  });
+  // 托管话题根消息 id 直接作锚点；无锚点时返回 null（聊天级降级）。
+  assert.equal(bridge.armOriginTopicAnchor({
+    topicKey: 'group:oc_x:managed:om_root', topicRootMessageId: 'om_root',
+  }), 'om_root');
+  assert.equal(bridge.armOriginTopicAnchor({ topicKey: 'group:oc_x' }), null);
+  const result = await bridge.sendProactiveCard(FEISHU_NOTICE_TARGET, {
+    text: '✅ 任务完成\nSession ID：session-1',
+    actions: feishuNoticeActions(),
+  }, {
+    originTopic: {
+      conversationKey: 'group:oc_x:managed:om_root',
+      rootMessageId: 'om_root',
+    },
+  });
+  assert.equal(result.sent, true);
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].path.message_id, 'om_root');
+  assert.equal(replies[0].data.reply_in_thread, true);
+  assert.equal(replies[0].data.msg_type, 'interactive');
+  assert.equal(sends.length, 0, 'no main-feed card when the topic reply succeeds');
 });
