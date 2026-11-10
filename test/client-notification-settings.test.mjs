@@ -7,8 +7,10 @@ import TestRenderer from 'react-test-renderer';
 import { en } from '../plugin-src/client/i18n.js';
 import { RU } from '../plugin-src/client/i18n-ru.js';
 import {
+  HOST_REQUEST_REJECTED,
   NotificationSettingsPage,
   WorkspaceBindingSettingsPage,
+  notificationErrorMessage,
   notificationEventsEnabled,
 } from '../plugin-src/client/notification-settings.js';
 
@@ -543,4 +545,94 @@ test('the workspace binding tab also carries timeoutNotice in its saves', async 
   assert.deepEqual(saved.payload.config.directories, ['/code/www', '/code/www/my']);
   // 旧的 number 阈值随文档提交时转身为数组，而不是丢字段让存储层重置。
   assert.deepEqual(saved.payload.config.timeoutNotice, { main: [70], sub: [35] });
+});
+
+// 宿主没有事件通知接口时（例如装上的宿主是不含该功能的上游版本，或设置页与宿主
+// 版本不一致），宿主只回一句英文 bad-request；页面必须换成能照着做的中文提示，
+// 不能把英文原文摊给用户，并且「重新读取」按钮保留。
+test('missing host endpoint shows an actionable Chinese message instead of the raw English one', async (t) => {
+  const rpcCall = async (endpoint) => {
+    if (endpoint === 'notification.get') {
+      return { ok: false, error: { code: 'bad-request', message: 'Invalid delivery request.', details: {} } };
+    }
+    return { ok: true, value: [] };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_e6587e698c9a42839407ec7fdcb55dd7' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+
+  const alert = renderer.root.findByProps({ role: 'alert' });
+  const message = textOf(alert.findByType('p'));
+  assert.equal(message, HOST_REQUEST_REJECTED);
+  assert.doesNotMatch(message, /Invalid delivery request/u, '不把宿主英文原文透传给用户');
+  assert.match(message, /重启 DSH/u, '告诉用户更新/重启后再试');
+  const labels = renderer.root.findAllByType('button').map((entry) => textOf(entry));
+  assert.ok(labels.includes('重新读取'), '仍保留重新读取入口');
+});
+
+test('a host that explains the rejection in Chinese is shown verbatim', async (t) => {
+  const hostMessage = '当前运行的 DSH-IM 宿主没有提供「notification.get」接口：设置页与宿主版本可能不一致。';
+  const rpcCall = async (endpoint) => (endpoint === 'notification.get'
+    ? { ok: false, error: { code: 'bad-request', message: hostMessage, details: {} } }
+    : { ok: true, value: [] });
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_one' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+  assert.equal(textOf(renderer.root.findByProps({ role: 'alert' }).findByType('p')), hostMessage);
+  assert.equal(notificationErrorMessage({ code: 'bad-request', message: hostMessage }, '兜底'), hostMessage);
+});
+
+test('a save rejected with the raw English bad-request also lands as Chinese feedback', async (t) => {
+  const rpcCall = async (endpoint) => {
+    if (endpoint === 'notification.get') {
+      return {
+        ok: true,
+        value: {
+          config: { events: { completed: true, failed: false, question: false, startup: false, shutdown: false, crash: false, timeout: false } },
+          targets: [],
+        },
+      };
+    }
+    if (endpoint === 'notification.set') {
+      return { ok: false, error: { code: 'bad-request', message: 'Invalid delivery request.', details: {} } };
+    }
+    return { ok: true, value: [] };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_one' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+
+  const checkbox = eventCheckboxes(renderer.root)
+    .find((entry) => entry.props['aria-label'] === '异常结束');
+  await act(async () => {
+    checkbox.props.onChange({ target: { checked: true } });
+    await flush();
+  });
+  const feedback = renderer.root.findByProps({ className: 'dim-targetFeedback' });
+  assert.equal(textOf(feedback), HOST_REQUEST_REJECTED);
+  assert.equal(feedback.props['data-tone'], 'error');
 });

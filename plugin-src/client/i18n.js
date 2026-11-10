@@ -220,6 +220,7 @@ const EN = Object.freeze({
   '无法读取通知设置，请稍后重试。': 'Could not load notification settings; try again later.',
   '通知设置暂不可用。': 'Notification settings are unavailable.',
   '保存失败，请稍后重试。': 'Could not save; try again later.',
+  '宿主拒绝了通知设置请求：当前运行的 DSH-IM 宿主可能没有提供事件通知接口（设置页与宿主版本不一致），或请求内容与该宿主版本不兼容。请更新或重新安装 DSH-IM，重启 DSH 后刷新本页再试。': 'The Host rejected the notification request: the running DSH-IM Host may not provide the event-notification API (the settings page and the Host are on different versions), or the request does not match that Host version. Update or reinstall DSH-IM, restart DSH, then reload this page.',
   '机器人群聊行为': 'Bot in groups',
   '新群聊默认设置': 'Default for new groups',
   '响应条件': 'React to',

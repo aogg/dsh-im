@@ -1,6 +1,7 @@
 import { isAbsolute } from 'node:path';
 
 import { validateModelOptions } from '../../src/channels/shared/model-setting.mjs';
+import { isSshBindingEntry, normalizeBindingPath } from '../../src/channels/shared/workspace-binding.mjs';
 import { registerManagementRpc } from '../management-rpc.mjs';
 import { resolveRpcAuthority } from './rpc-authority.mjs';
 
@@ -99,6 +100,20 @@ function validTimeoutNotice(value) {
   return Object.values(value).every(validTimeoutThresholds);
 }
 
+/**
+ * 一个通知绑定条目：本地绝对路径，或 `ssh://<别名>/<远端绝对路径>` 远程键。
+ * 与存储层 `normalizeNotificationPaths` 完全同一口径（远程键必须带主机名与
+ * 路径，本地条目必须绝对路径）——否则远程工作区绑定会出现「存储层接受、
+ * RPC 以一句英文 bad-request 拒绝」的错位。
+ */
+function validNotificationBinding(value) {
+  if (typeof value !== 'string' || !value.trim()) return false;
+  const entry = value.trim();
+  // ssh:// 远程键交给共享的绑定解析器判定（host 无关，不碰本地文件系统）。
+  if (isSshBindingEntry(entry)) return normalizeBindingPath(entry) !== null;
+  return isAbsolute(entry);
+}
+
 function validNotificationConfig(value) {
   if (!isRecord(value)) return false;
   const keys = Object.keys(value);
@@ -115,7 +130,7 @@ function validNotificationConfig(value) {
     const list = value[field];
     if (list === undefined) continue;
     if (!Array.isArray(list) || list.length > 64
-      || list.some((item) => typeof item !== 'string' || !item.trim() || !isAbsolute(item.trim()))) return false;
+      || list.some((item) => !validNotificationBinding(item))) return false;
   }
   const targets = value.targets;
   if (targets !== undefined
@@ -197,6 +212,20 @@ function validPayload(endpoint, payload) {
     && validBotId(payload.botId) && validTargetId(payload.targetId);
 }
 
+/**
+ * 校验失败的对外错误：错误码保持 `bad-request`（客户端与既有测试按码分派），
+ * 但 message 换成人能看懂、能照着操作的中文。未知接口与已知接口参数不合法分开说，
+ * 因为前者几乎总是「设置页与宿主版本不一致」，后者是请求内容问题。
+ */
+function invalidRequestMessage(endpoint) {
+  if (!ENDPOINTS.has(endpoint)) {
+    return `当前运行的 DSH-IM 宿主没有提供「${String(endpoint)}」接口：设置页与宿主版本可能不一致。`
+      + '请更新或重新安装 DSH-IM，重启 DSH 后刷新本页再试。';
+  }
+  return '宿主拒绝了这个设置请求：请求内容不合法，或与当前宿主版本不兼容。'
+    + '请刷新设置页后重试；若持续失败，请更新或重新安装 DSH-IM 并重启 DSH。';
+}
+
 function publicError(error) {
   const code = PUBLIC_ERRORS.has(error?.code) ? error.code : 'delivery-failed';
   return { code, message: code, details: {} };
@@ -219,7 +248,7 @@ export function createDeliveryRpcHandler(service, { listWorkspaces } = {}) {
     if (!validPayload(endpoint, payload)) {
       return {
         ok: false,
-        error: { code: 'bad-request', message: 'Invalid delivery request.', details: {} },
+        error: { code: 'bad-request', message: invalidRequestMessage(endpoint), details: {} },
       };
     }
     if (signal?.aborted) {

@@ -94,6 +94,25 @@ async function invoke(rpcCall, endpoint, payload) {
   return result;
 }
 
+/**
+ * 宿主没有提供事件通知接口时给用户能照着做的说明。最常见的原因不是参数脏，
+ * 而是设置页（本地/开发版）与宿主（例如被换成了不含该功能的上游版本）版本
+ * 不一致——那时宿主只会回一句 ``Invalid delivery request.``，直接摊在页面上
+ * 既看不出原因也没法处理。
+ */
+export const HOST_REQUEST_REJECTED = '宿主拒绝了通知设置请求：当前运行的 DSH-IM 宿主可能没有提供事件通知接口（设置页与宿主版本不一致），或请求内容与该宿主版本不兼容。请更新或重新安装 DSH-IM，重启 DSH 后刷新本页再试。';
+
+/**
+ * 展示给用户的错误文案：宿主自己给了中文说明就照用（新宿主会说明缺哪个接口），
+ * 只把英文/无信息量的 `bad-request` 换成可操作的中文提示。
+ */
+export function notificationErrorMessage(error, fallback) {
+  const message = typeof error?.message === 'string' ? error.message.trim() : '';
+  if (message && /[\u3400-\u9fff]/u.test(message)) return message;
+  if (error?.code === 'bad-request') return HOST_REQUEST_REJECTED;
+  return message || fallback;
+}
+
 function Button({ children, kind = 'secondary', ...props }) {
   return h('button', {
     ...props,
@@ -149,7 +168,7 @@ function useNotificationConfig({ account, rpcCall }) {
       setPhase('ready');
     } catch (caught) {
       if (!mounted.current) return;
-      setError(caught?.message || '无法读取通知设置，请稍后重试。');
+      setError(notificationErrorMessage(caught, '无法读取通知设置，请稍后重试。'));
       setPhase('error');
     }
   }, [account.botId, rpcCall]);
@@ -183,7 +202,7 @@ function useNotificationConfig({ account, rpcCall }) {
       if (next.timeoutNotice) setTimeoutNotice(next.timeoutNotice);
       setFeedback('已保存');
     } catch (caught) {
-      setFeedback(caught?.message || '保存失败，请稍后重试。');
+      setFeedback(notificationErrorMessage(caught, '保存失败，请稍后重试。'));
     } finally {
       if (mounted.current) setSaving(false);
     }

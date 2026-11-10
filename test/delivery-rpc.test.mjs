@@ -228,3 +228,107 @@ test('notification.set accepts timeoutNotice arrays as well as the legacy number
   })).error.code, 'bad-request', '未知事件键依旧拒绝');
   assert.equal(setCalls.length, 6, '被拒绝的请求不会触达 service');
 });
+
+test('notification bindings accept ssh:// remote entries exactly like the store', async () => {
+  const { service, calls } = serviceFixture();
+  service.setNotification = async (botId, config) => {
+    calls.push(config);
+    return { saved: true };
+  };
+  const handle = createDeliveryRpcHandler(service);
+  const events = { completed: true };
+  // 与存储层 normalizeNotificationPaths、设置页 isBindableDirectory 同一口径：
+  // 本地绝对路径与 `ssh://<别名>/<路径>` 远程键都放行——远程工作区本来就没有
+  // 本地路径，只认 isAbsolute 会让「存储层能存、RPC 却拒」变成一句英文报错。
+  const config = {
+    events,
+    workspaces: ['ssh://win/D:/code/www/my/proj'],
+    directories: ['ssh://win/D:/code/www', '/code/www'],
+    targets: [],
+    timeoutNotice: { main: [40], sub: [40] },
+  };
+  const accepted = await handle('notification.set', { botId: 'bot_one', config });
+  assert.equal(accepted.ok, true, 'ssh:// 远程工作区绑定应被宿主接受');
+  assert.deepEqual(calls[0], config, '放行的配置原样转发给 service');
+
+  // ssh:// 只有在带主机名与路径时才成立；其余非法条目继续整单拒绝。
+  for (const [field, entry] of [
+    ['workspaces', 'relative/dir'],
+    ['directories', 'ssh:///no-host'],
+    ['directories', 'ssh://host'],
+    ['workspaces', ''],
+    ['directories', 42],
+  ]) {
+    const rejected = await handle('notification.set', {
+      botId: 'bot_one',
+      config: { events, [field]: [entry] },
+    });
+    assert.equal(rejected.ok, false, `${field}=${JSON.stringify(entry)} 应继续拒绝`);
+    assert.equal(rejected.error.code, 'bad-request');
+  }
+});
+
+test('notification.get accepts the bot ids the channels actually generate', async () => {
+  const { service } = serviceFixture();
+  service.getNotification = async (botId) => ({ botId, config: null, targets: [] });
+  const handle = createDeliveryRpcHandler(service);
+  for (const botId of [
+    'bot_e6587e698c9a42839407ec7fdcb55dd7', // 飞书 provisioning：bot_<uuid 去横线>
+    'feishu_0123456789abcdef01234567', // 令牌渠道：<前缀>_<sha256 前 24 位>
+    'tg_0123456789abcdef01234567',
+  ]) {
+    assert.equal((await handle('notification.get', { botId })).ok, true, botId);
+  }
+});
+
+test('bad requests keep the bad-request code but carry an actionable Chinese message', async () => {
+  const { service } = serviceFixture();
+  const handle = createDeliveryRpcHandler(service);
+
+  const unknown = await handle('notification.get.legacy', { botId: 'bot_one' });
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.error.code, 'bad-request', '错误码语义不变');
+  assert.match(unknown.error.message, /宿主没有提供「notification\.get\.legacy」接口/u);
+  assert.match(unknown.error.message, /重启 DSH/u, '告诉用户更新/重启，而不是英文原句');
+
+  const invalid = await handle('notification.get', { botId: 'bot_one', channel: 'feishu' });
+  assert.equal(invalid.error.code, 'bad-request');
+  assert.match(invalid.error.message, /[\u3400-\u9fff]/u, '消息是中文，不把英文原文透传给用户');
+  assert.doesNotMatch(invalid.error.message, /Invalid delivery request/u);
+  assert.deepEqual(invalid.error.details, {});
+});
+
+// 上游 @xmanrui/dsh-im（5.9 / 5.10）没有事件通知与可选模型接口：合并上游时如果
+// 整份 delivery-rpc.mjs 被上游版本覆盖，设置页就会从「有数据」退化成一句
+// bad-request。这里用功能级断言把 fork 自己的接口钉住。
+test('fork-only settings endpoints stay reachable through the delivery RPC', async () => {
+  const { service } = serviceFixture();
+  service.getNotification = async (botId) => ({ botId, config: null, targets: [] });
+  service.setNotification = async (botId, config) => ({ botId, config });
+  service.getModelOptions = async (botId) => ({ botId, models: null });
+  service.setModelOptions = async (botId, models) => ({ botId, models });
+  const handle = createDeliveryRpcHandler(service, {
+    listWorkspaces: async () => [{ path: '/code/www/my/github/dsh-im' }],
+  });
+
+  assert.deepEqual(await handle('notification.get', { botId: 'bot_one' }), {
+    ok: true,
+    value: { botId: 'bot_one', config: null, targets: [] },
+  });
+  assert.deepEqual(await handle('notification.set', {
+    botId: 'bot_one',
+    config: { events: { completed: true } },
+  }), { ok: true, value: { botId: 'bot_one', config: { events: { completed: true } } } });
+  assert.deepEqual(await handle('workspace.list', {}), {
+    ok: true,
+    value: [{ path: '/code/www/my/github/dsh-im' }],
+  });
+  assert.deepEqual(await handle('bot.model-options.get', { botId: 'bot_one' }), {
+    ok: true,
+    value: { botId: 'bot_one', models: null },
+  });
+  assert.deepEqual(await handle('bot.model-options.set', { botId: 'bot_one', models: [] }), {
+    ok: true,
+    value: { botId: 'bot_one', models: [] },
+  });
+});
