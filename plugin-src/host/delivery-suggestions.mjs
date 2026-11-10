@@ -165,6 +165,13 @@ export function privateDeliverySuggestionFromConversationKey(channel, key) {
   return deliverySuggestionFromConversationKey(channel, key);
 }
 
+/**
+ * Marks the suggestion that stands for the bot's own first private chat. The
+ * label and the explanation are composed by the settings UI in the user's
+ * language; the host only says which row carries that meaning.
+ */
+export const BOT_SELF_ORIGIN = 'bot-self';
+
 function routeIdentity(value) {
   if (!isRecord(value?.route) || typeof value.kind !== 'string') return null;
   return JSON.stringify([
@@ -209,4 +216,40 @@ export function deliverySuggestionsFromSessions(channel, sessions) {
     suggestions.push(suggestion);
   }
   return suggestions;
+}
+
+/**
+ * The bot's own first private chat ("机器人本体" in the settings page): the
+ * private conversation key this bot persisted first. A state's `sessions` map
+ * keeps insertion order — a key moves to the end only when it is cleared and
+ * bound again — so the first private key is the first private chat the bot
+ * ever served. Only a private key counts, and only a bound one: with no private
+ * chat to point at the shared route table has nothing to derive, and this
+ * returns null instead of inventing a recipient.
+ */
+export function botSelfDeliverySuggestion(channel, sessions) {
+  if (!CHANNELS.has(channel) || !isRecord(sessions)) return null;
+  for (const key of Object.keys(sessions)) {
+    if (typeof sessions[key] !== 'string' || !sessions[key]) continue;
+    const suggestion = privateDeliverySuggestionFromConversationKey(channel, key);
+    if (suggestion) return suggestion;
+  }
+  return null;
+}
+
+/**
+ * Everything the 投递设置 picker lists: the bot's own first private chat first
+ * (tagged so the client can name it in the user's language), then every other
+ * distinct route. The self route wins a route it shares with a plain private
+ * suggestion, so the picker never shows the same chat twice.
+ */
+export function deliverySuggestionsWithBotSelf(channel, sessions) {
+  const suggestions = deliverySuggestionsFromSessions(channel, sessions);
+  const botSelf = botSelfDeliverySuggestion(channel, sessions);
+  if (!botSelf) return suggestions;
+  const selfIdentity = routeIdentity(botSelf);
+  return [
+    { ...botSelf, origin: BOT_SELF_ORIGIN },
+    ...suggestions.filter((suggestion) => routeIdentity(suggestion) !== selfIdentity),
+  ];
 }

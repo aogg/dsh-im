@@ -195,7 +195,21 @@ function cleanDisplayName(value) {
   return typeof value === 'string' && value.trim() ? value.trim().slice(0, 80) : null;
 }
 
+/**
+ * 宿主给的「机器人本体」建议（origin=bot-self）：这一条代表该机器人第一个私聊
+ * 用户。名字和说明由设置页按当前语言拼，宿主只说明这一行是哪条语义。
+ */
+const BOT_SELF_SUGGESTION = Object.freeze({
+  name: '机器人本体',
+  hint: '发给第一个和你私聊的用户',
+});
+
+function isBotSelfSuggestion(suggestion) {
+  return suggestion?.origin === 'bot-self';
+}
+
 function suggestionDisplayName(suggestion) {
+  if (isBotSelfSuggestion(suggestion)) return localizeText(BOT_SELF_SUGGESTION.name);
   return cleanDisplayName(
     suggestion?.name ?? suggestion?.displayName ?? suggestion?.label,
   );
@@ -447,10 +461,14 @@ function TargetForm({
 function suggestionOptionLabel(definition, suggestion, added) {
   const name = suggestionDisplayName(suggestion);
   const type = localizeText(kindLabel(definition, suggestion.kind));
-  const route = fieldsFor(definition, suggestion.kind)
-    .map((field) => maskRouteValue(suggestion.route?.[field.key]))
-    .filter(Boolean)
-    .join(' · ');
+  // 「机器人本体」不摊原始 ID：它代表第一个私聊用户，用一句说明比一串打码 ID 好读。
+  const botSelf = isBotSelfSuggestion(suggestion);
+  const route = botSelf
+    ? localizeText(BOT_SELF_SUGGESTION.hint)
+    : fieldsFor(definition, suggestion.kind)
+      .map((field) => maskRouteValue(suggestion.route?.[field.key]))
+      .filter(Boolean)
+      .join(' · ');
   return [name, type, route, added ? localizeText('已添加') : null]
     .filter(Boolean)
     .join(' · ');

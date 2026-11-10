@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
-  deliverySuggestionsFromSessions,
+  BOT_SELF_ORIGIN,
+  deliverySuggestionsWithBotSelf,
   deliverySuggestionFromConversationKey,
   privateConversationKeyMatchesTarget,
   privateDeliverySuggestionFromConversationKey,
@@ -181,6 +182,31 @@ export function normalizeDeliveryTarget(channel, value, { targetIdRequired = tru
   normalized.kind = requiredString(value.kind, 'target.kind');
   normalized.route = normalizeRoute(channel, normalized.kind, value.route);
   return normalized;
+}
+
+/**
+ * Strictly validate and copy one 投递设置 suggestion row: a route plus optional
+ * display metadata. A suggestion is never saved as-is — the settings page fills
+ * a targetId and posts a normal target — so it carries no targetId, and its
+ * `origin` only tells the client which row means "the bot's own first private
+ * chat" (`BOT_SELF_ORIGIN`) so the label can be composed in the user's language.
+ */
+export function normalizeDeliverySuggestion(channel, value) {
+  if (!isRecord(value)) throw invalidTarget('suggestion must be an object');
+  const extra = Object.keys(value).find((key) => !['name', 'kind', 'route', 'origin'].includes(key));
+  if (extra !== undefined) throw invalidTarget('suggestion contains an unknown field');
+  const normalized = normalizeDeliveryTarget(
+    channel,
+    {
+      ...(value.name === undefined ? {} : { name: value.name }),
+      kind: value.kind,
+      route: value.route,
+    },
+    { targetIdRequired: false },
+  );
+  if (value.origin === undefined) return normalized;
+  if (value.origin !== BOT_SELF_ORIGIN) throw invalidTarget('suggestion.origin is not supported');
+  return { ...normalized, origin: value.origin };
 }
 
 function targetWithoutSessionSync(target) {
@@ -569,12 +595,10 @@ export function createDeliveryAdapter({
       if (!state || typeof state.snapshot !== 'function') {
         throw new TypeError('delivery suggestion state cannot be inspected');
       }
-      const suggestions = deliverySuggestionsFromSessions(channel, state.snapshot()?.sessions);
-      return suggestions.map((suggestion) => normalizeDeliveryTarget(
-        channel,
-        suggestion,
-        { targetIdRequired: false },
-      ));
+      // 第一行固定是「机器人本体」：这台机器人第一个私聊会话（见
+      // botSelfDeliverySuggestion），已有私聊时才出现。
+      const suggestions = deliverySuggestionsWithBotSelf(channel, state.snapshot()?.sessions);
+      return suggestions.map((suggestion) => normalizeDeliverySuggestion(channel, suggestion));
     },
     notificationConfig: (botId) => workspaces.notificationFor(botId),
     listNotificationBots: () => workspaces.listNotificationBots(),

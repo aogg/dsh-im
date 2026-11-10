@@ -20,7 +20,9 @@ import {
   normalizeDeliveryTarget,
 } from '../plugin-src/host/delivery-adapter.mjs';
 import {
+  botSelfDeliverySuggestion,
   deliverySuggestionsFromSessions,
+  deliverySuggestionsWithBotSelf,
   privateDeliverySuggestionFromConversationKey,
 } from '../plugin-src/host/delivery-suggestions.mjs';
 
@@ -146,6 +148,14 @@ const SESSION_SUGGESTIONS = {
   },
 };
 
+/**
+ * 第一行固定是「机器人本体」建议（该机器人第一个私聊会话，origin=bot-self），
+ * 与同路由的普通建议合并成一条；其余建议顺序不变。
+ */
+function withBotSelf(suggestions) {
+  return [{ ...suggestions[0], origin: 'bot-self' }, ...suggestions.slice(1)];
+}
+
 const PRIVATE_TARGETS = {
   matrix: { targetId: 'private', kind: 'dm', route: { userId: '@alice:example.org' } },
   weixin: { targetId: 'private', kind: 'user', route: { toUserId: 'wx-user' } },
@@ -191,7 +201,7 @@ test('all ten delivery adapters validate and forward one stable target', async (
     const listed = await adapter.listTargets(`bot-${channel}`);
     assert.deepEqual(listed.map(({ sessionSync: _sessionSync, ...entry }) => entry), [target]);
     assert.equal(listed[0].sessionSync.enabled, false);
-    assert.deepEqual(await adapter.listSuggestions(`bot-${channel}`), suggestions);
+    assert.deepEqual(await adapter.listSuggestions(`bot-${channel}`), withBotSelf(suggestions));
     assert.deepEqual(
       await adapter.sendText(`bot-${channel}`, target, 'hello', { signal: undefined }),
       { sent: true },
@@ -533,6 +543,84 @@ test('suggestion parser strictly filters malformed keys, de-duplicates routes, a
   assert.deepEqual(deliverySuggestionsFromSessions('unknown', sessions), []);
 });
 
+test('the bot-self suggestion is the first private conversation and wins its route', async () => {
+  // 私聊键不一定是第一个：群键先入、两个私聊键随后。取「第一个私聊」而不是
+  // 「第一个会话」，且与同路由的普通建议合并成一条（不重复出现）。
+  const sessions = {
+    'group:oc_group': 'session-group',
+    'p2p:ou_first': 'session-first',
+    'p2p:ou_second': 'session-second',
+  };
+  const adapter = createDeliveryAdapter({
+    channel: 'feishu',
+    workspaces: {},
+    coreController: {},
+    stateFor: async () => ({ snapshot: () => ({ sessions }) }),
+  });
+  assert.deepEqual(await adapter.listSuggestions('bot-feishu'), [
+    { kind: 'user', route: { openId: 'ou_first' }, origin: 'bot-self' },
+    { kind: 'group', route: { chatId: 'oc_group' } },
+    { kind: 'user', route: { openId: 'ou_second' } },
+  ]);
+
+  // 最早那个私聊没了以后，落到下一个私聊键（而不是落到群）。
+  const withoutFirst = { 'group:oc_group': 'session-group', 'p2p:ou_second': 'session-second' };
+  const second = createDeliveryAdapter({
+    channel: 'feishu',
+    workspaces: {},
+    coreController: {},
+    stateFor: async () => ({ snapshot: () => ({ sessions: withoutFirst }) }),
+  });
+  assert.deepEqual(await second.listSuggestions('bot-feishu'), [
+    { kind: 'user', route: { openId: 'ou_second' }, origin: 'bot-self' },
+    { kind: 'group', route: { chatId: 'oc_group' } },
+  ]);
+});
+
+test('a bot with no private conversation gets no bot-self suggestion', async () => {
+  const groupOnly = { 'group:oc_group': 'session-group', 'group:oc_other': 'session-other' };
+  const adapter = createDeliveryAdapter({
+    channel: 'feishu',
+    workspaces: {},
+    coreController: {},
+    stateFor: async () => ({ snapshot: () => ({ sessions: groupOnly }) }),
+  });
+  assert.deepEqual(await adapter.listSuggestions('bot-feishu'), [
+    { kind: 'group', route: { chatId: 'oc_group' } },
+    { kind: 'group', route: { chatId: 'oc_other' } },
+  ]);
+
+  // 没有绑定 Session 的私聊键不算「私聊用户」；没有任何会话时什么都不造。
+  assert.equal(botSelfDeliverySuggestion('feishu', { 'p2p:ou_first': '' }), null);
+  assert.equal(botSelfDeliverySuggestion('feishu', {}), null);
+  assert.equal(botSelfDeliverySuggestion('matrix', null), null);
+  // 邮箱等无法从会话键推导私聊的渠道永远不会出现本体目标。
+  assert.equal(botSelfDeliverySuggestion('email', { 'user:someone@example.com': 's' }), null);
+  assert.deepEqual(deliverySuggestionsWithBotSelf('email', {}), []);
+});
+
+test('the bot-self suggestion keeps the channel private route shape', () => {
+  assert.deepEqual(
+    deliverySuggestionsWithBotSelf('telegram', {
+      'group:-100:42': 'session-topic',
+      'direct:88': 'session-direct',
+    }),
+    [
+      { kind: 'chat', route: { chatId: '88' }, origin: 'bot-self' },
+      { kind: 'topic', route: { chatId: '-100', messageThreadId: 42 } },
+    ],
+  );
+  assert.deepEqual(
+    deliverySuggestionsWithBotSelf('wecom', { 'direct:member-one': 'session-user' }),
+    [{ kind: 'user', route: { chatId: 'member-one' }, origin: 'bot-self' }],
+  );
+  // 本体建议仍只有 kind/route/origin 三个字段，不带任何 Session 信息。
+  assert.deepEqual(
+    Object.keys(deliverySuggestionsWithBotSelf('slack', { 'direct:D123456': 'secret-session' })[0]),
+    ['kind', 'route', 'origin'],
+  );
+});
+
 test('all ten adapters list suggestions from reloaded bot state while no runtime is connected', async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-delivery-suggestions-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -555,7 +643,7 @@ test('all ten adapters list suggestions from reloaded bot state while no runtime
     });
     assert.deepEqual(
       await adapter.listSuggestions(`bot-${channel}`),
-      SESSION_SUGGESTIONS[channel].suggestions.slice(0, 1),
+      withBotSelf(SESSION_SUGGESTIONS[channel].suggestions.slice(0, 1)),
       channel,
     );
   }

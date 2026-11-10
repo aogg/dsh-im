@@ -67,6 +67,8 @@ test('event notification tab renders the DSH startup checkbox and saves it addit
 
   const checkboxes = eventCheckboxes(renderer.root);
   assert.deepEqual(checkboxes.map((entry) => entry.props['aria-label']), [
+    // 「通知事件」标题行的一键全选，随后是 7 个事件勾选。
+    '全选通知事件',
     '任务完成', '异常结束', '交互提问', '会话超时', 'DSH 启动', 'DSH 停止', '异常退出',
   ]);
   const states = Object.fromEntries(checkboxes.map((entry) => [
@@ -635,4 +637,250 @@ test('a save rejected with the raw English bad-request also lands as Chinese fee
   const feedback = renderer.root.findByProps({ className: 'dim-targetFeedback' });
   assert.equal(textOf(feedback), HOST_REQUEST_REJECTED);
   assert.equal(feedback.props['data-tone'], 'error');
+});
+
+// ── 一键全选（通知事件 / 接收目标两排）────────────────────────────────────────
+
+function selectAll(root, label) {
+  return root.findAllByType('input')
+    .find((entry) => entry.props.type === 'checkbox' && entry.props['aria-label'] === label);
+}
+
+test('one click checks every notification event through a single save, a second click clears them', async (t) => {
+  const calls = [];
+  const rpcCall = async (endpoint, payload) => {
+    calls.push({ endpoint, payload });
+    if (endpoint === 'notification.get') {
+      return {
+        ok: true,
+        value: {
+          config: { events: { completed: true }, targets: [] },
+          targets: [],
+        },
+      };
+    }
+    if (endpoint === 'workspace.list') return { ok: true, value: [] };
+    return { ok: true, value: {} };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_select_all_events' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+
+  // 只开了一个事件：全选控件是 indeterminate（部分选中），本身不算勾上。
+  let all = selectAll(renderer.root, '全选通知事件');
+  assert.equal(all.props.checked, false);
+  assert.equal(all.props['data-mixed'], 'true');
+  assert.ok(textOf(renderer.root.findByProps({ className: 'dim-targetSelectAll' })).includes('全选'));
+
+  const setsBefore = calls.filter((call) => call.endpoint === 'notification.set').length;
+  await act(async () => {
+    all.props.onChange({ target: { checked: true } });
+    await flush();
+  });
+  // 一次 notification.set，不是 7 次。
+  const saved = calls.filter((call) => call.endpoint === 'notification.set');
+  assert.equal(saved.length - setsBefore, 1, '一键全选只发一次保存请求');
+  assert.deepEqual(saved.at(-1).payload.config.events, {
+    completed: true, failed: true, question: true, timeout: true,
+    startup: true, shutdown: true, crash: true,
+  });
+  // 保存后的回显：全选控件勾上、不再 indeterminate，7 个事件也全部勾上。
+  all = selectAll(renderer.root, '全选通知事件');
+  assert.equal(all.props.checked, true);
+  assert.equal(all.props['data-mixed'], 'false');
+  assert.deepEqual(
+    eventCheckboxes(renderer.root)
+      .filter((entry) => entry.props['aria-label'] !== '全选通知事件')
+      .map((entry) => entry.props.checked),
+    [true, true, true, true, true, true, true],
+  );
+
+  // 再点一次 = 取消全选（全清）。
+  await act(async () => {
+    all.props.onChange({ target: { checked: false } });
+    await flush();
+  });
+  assert.deepEqual(calls.filter((call) => call.endpoint === 'notification.set').at(-1)
+    .payload.config.events, {
+    completed: false, failed: false, question: false, timeout: false,
+    startup: false, shutdown: false, crash: false,
+  });
+  assert.equal(selectAll(renderer.root, '全选通知事件').props.checked, false);
+  assert.equal(
+    eventCheckboxes(renderer.root)
+      .filter((entry) => entry.props['aria-label'] !== '全选通知事件')
+      .every((entry) => entry.props.checked === false),
+    true,
+  );
+});
+
+test('the recipients row checks and clears every delivery target with one save', async (t) => {
+  const calls = [];
+  const rpcCall = async (endpoint, payload) => {
+    calls.push({ endpoint, payload });
+    if (endpoint === 'notification.get') {
+      return {
+        ok: true,
+        value: {
+          config: { events: { completed: true }, targets: ['tgt_one'] },
+          targets: [
+            { targetId: 'tgt_one', name: '值班群', kind: 'group' },
+            { targetId: 'tgt_two', name: '机器人本体', kind: 'user' },
+          ],
+        },
+      };
+    }
+    if (endpoint === 'workspace.list') return { ok: true, value: [] };
+    return { ok: true, value: {} };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_select_all_targets' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+
+  let all = selectAll(renderer.root, '全选接收目标');
+  assert.equal(all.props.checked, false);
+  assert.equal(all.props['data-mixed'], 'true', '只勾了一个目标时是部分选中');
+
+  await act(async () => {
+    all.props.onChange({ target: { checked: true } });
+    await flush();
+  });
+  const savedOn = calls.filter((call) => call.endpoint === 'notification.set');
+  assert.equal(savedOn.length, 1, '一键全选只发一次保存请求');
+  assert.deepEqual(savedOn[0].payload.config.targets, ['tgt_one', 'tgt_two']);
+  // 勾选保存不变：事件与超时阈值一起提交，不被全选顺手改掉。
+  assert.deepEqual(savedOn[0].payload.config.events, {
+    completed: true, failed: false, question: false, timeout: false,
+    startup: false, shutdown: false, crash: false,
+  });
+  assert.deepEqual(savedOn[0].payload.config.timeoutNotice, { main: [40], sub: [40] });
+  all = selectAll(renderer.root, '全选接收目标');
+  assert.equal(all.props.checked, true);
+  assert.equal(all.props['data-mixed'], 'false');
+
+  // 再点一次 = 全清，一次请求。
+  await act(async () => {
+    all.props.onChange({ target: { checked: false } });
+    await flush();
+  });
+  const savedOff = calls.filter((call) => call.endpoint === 'notification.set');
+  assert.equal(savedOff.length, 2);
+  assert.deepEqual(savedOff[1].payload.config.targets, []);
+  assert.equal(selectAll(renderer.root, '全选接收目标').props.checked, false);
+});
+
+test('the recipients select-all is absent when the bot has no delivery target', async (t) => {
+  const rpcCall = async (endpoint) => {
+    if (endpoint === 'notification.get') {
+      return { ok: true, value: { config: { events: {} }, targets: [] } };
+    }
+    if (endpoint === 'workspace.list') return { ok: true, value: [] };
+    return { ok: true, value: {} };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_no_targets' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+
+  // 事件那一排永远有 7 项，全选照常渲染；接收目标是空的，不渲染无意义的全选。
+  assert.ok(selectAll(renderer.root, '全选通知事件'));
+  assert.equal(selectAll(renderer.root, '全选接收目标'), undefined);
+  assert.deepEqual(
+    renderer.root.findAllByType('p').map(textOf).filter((text) => text.includes('还没有投递目标')),
+    ['还没有投递目标；先在「投递设置」里新建一个。'],
+  );
+});
+
+test('both select-all switches are disabled while a save is still in flight', async (t) => {
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  let firstSet = true;
+  const calls = [];
+  const rpcCall = async (endpoint, payload) => {
+    calls.push({ endpoint, payload });
+    if (endpoint === 'notification.get') {
+      return {
+        ok: true,
+        value: {
+          config: { events: { completed: true }, targets: ['tgt_one'] },
+          targets: [
+            { targetId: 'tgt_one', name: '值班群', kind: 'group' },
+            { targetId: 'tgt_two', name: '机器人本体', kind: 'user' },
+          ],
+        },
+      };
+    }
+    if (endpoint === 'workspace.list') return { ok: true, value: [] };
+    if (endpoint === 'notification.set' && firstSet) {
+      firstSet = false;
+      await pending;
+    }
+    return { ok: true, value: {} };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_saving_disabled' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+
+  await act(async () => {
+    selectAll(renderer.root, '全选通知事件').props.onChange({ target: { checked: true } });
+    await flush();
+  });
+  // 保存未落地：两排全选开关和所有单勾都禁用，避免重复提交。
+  assert.equal(selectAll(renderer.root, '全选通知事件').props.disabled, true);
+  assert.equal(selectAll(renderer.root, '全选接收目标').props.disabled, true);
+  assert.ok(eventCheckboxes(renderer.root).every((entry) => entry.props.disabled === true));
+
+  await act(async () => {
+    release();
+    await flush();
+  });
+  assert.equal(selectAll(renderer.root, '全选通知事件').props.disabled, false);
+  assert.equal(selectAll(renderer.root, '全选接收目标').props.disabled, false);
+});
+
+test('the select-all and bot-self strings exist in the English and Russian dictionaries', () => {
+  assert.equal(en['全选通知事件'], 'Select all notification events');
+  assert.equal(RU['全选通知事件'], 'Выбрать все события уведомлений');
+  assert.equal(en['全选接收目标'], 'Select all recipients');
+  assert.equal(RU['全选接收目标'], 'Выбрать всех получателей');
+  assert.equal(en['机器人本体'], 'Bot itself');
+  assert.equal(RU['机器人本体'], 'Сам бот');
+  assert.equal(en['发给第一个和你私聊的用户'], 'Sent to the first user who messaged this bot privately');
+  assert.equal(
+    RU['发给第一个和你私聊的用户'],
+    'Отправляется первому пользователю, который написал боту в личные сообщения',
+  );
+  // 全选按钮本身的文字复用既有词条。
+  assert.equal(en['全选'], 'Select all');
 });

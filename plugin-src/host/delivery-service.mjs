@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import { DEFAULT_TIMEOUT_NOTICE_MINUTES } from '../../src/channels/shared/bot-workspace-store.mjs';
-import { normalizeDeliveryTarget } from './delivery-adapter.mjs';
+import { normalizeDeliverySuggestion, normalizeDeliveryTarget } from './delivery-adapter.mjs';
 import { COMPETITIVE_APPROVAL_CHANNELS } from '../../src/channels/shared/harness-approval.mjs';
 import { t } from '../../src/channels/shared/i18n.mjs';
 import { validateModelOptions } from '../../src/channels/shared/model-setting.mjs';
@@ -376,10 +376,9 @@ export class DeliveryService {
       return {
         botId: id,
         channel: adapter.channel,
-        suggestions: suggestions.map((suggestion) => normalizeDeliveryTarget(
+        suggestions: suggestions.map((suggestion) => normalizeDeliverySuggestion(
           adapter.channel,
           suggestion,
-          { targetIdRequired: false },
         )),
       };
     } catch (error) {

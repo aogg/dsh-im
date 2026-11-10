@@ -203,6 +203,39 @@ test('DeliveryService revalidates suggestions before exposing adapter output', a
   await assert.rejects(service.listSuggestions('bot_one'), { code: 'invalid-target' });
 });
 
+test('DeliveryService keeps the bot-self marker and rejects an unknown suggestion origin', async () => {
+  const service = createDeliveryService();
+  const adapter = memoryAdapter();
+  service.registerAdapter(adapter);
+
+  // 「机器人本体」建议：只有 kind/route/origin，origin 只允许 bot-self。
+  adapter.listSuggestions = () => [{
+    kind: 'chat',
+    route: { chatId: '123' },
+    origin: 'bot-self',
+  }];
+  assert.deepEqual(await service.listSuggestions('bot_one'), {
+    botId: 'bot_one',
+    channel: 'telegram',
+    suggestions: [{ kind: 'chat', route: { chatId: '123' }, origin: 'bot-self' }],
+  });
+
+  adapter.listSuggestions = () => [{
+    kind: 'chat',
+    route: { chatId: '123' },
+    origin: 'somewhere-else',
+  }];
+  await assert.rejects(service.listSuggestions('bot_one'), { code: 'invalid-target' });
+
+  // targetId 仍然不会被建议带进目标列表：suggestion 不是目标。
+  adapter.listSuggestions = () => [{
+    targetId: 'tgt_sneaky',
+    kind: 'chat',
+    route: { chatId: '123' },
+  }];
+  await assert.rejects(service.listSuggestions('bot_one'), { code: 'invalid-target' });
+});
+
 test('DeliveryService maps an adapter abort to cancelled', async () => {
   const service = createDeliveryService();
   const adapter = memoryAdapter();

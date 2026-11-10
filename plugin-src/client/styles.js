@@ -580,6 +580,11 @@ const CSS = String.raw`
 .dim-targetSessionSyncCopy small { color: var(--dsw-alias-label-secondary, #646a73); font-size: 11px; line-height: 17px; }
 .dim-targetSessionSync input { width: 16px; height: 16px; flex: none; margin: 0; accent-color: var(--dsw-alias-state-business-primary, #3370ff); }
 .dim-targetSessionSync:has(input:disabled) { cursor: default; }
+.dim-targetSelectAll { min-width: 0; display: inline-flex; align-items: center; justify-self: end; align-self: start; gap: 6px; color: var(--dsw-alias-label-secondary, #646a73); font-size: 12px; line-height: 20px; white-space: nowrap; cursor: pointer; }
+.dim-targetSelectAll span { flex: none; }
+.dim-targetSelectAll input { width: 16px; height: 16px; flex: none; margin: 0; accent-color: var(--dsw-alias-state-business-primary, #3370ff); }
+.dim-targetSelectAll input:indeterminate { accent-color: var(--dsw-alias-state-business-primary, #3370ff); }
+.dim-targetSelectAll:has(input:disabled) { cursor: default; opacity: .6; }
 .dim-targetFeedback { grid-column: 1 / -1; margin: 0; color: var(--dsw-alias-label-secondary, #646a73); font-size: 11px; line-height: 17px; }
 .dim-targetFeedback[data-tone="success"] { color: var(--dsw-alias-state-success-primary, #20a162); }
 .dim-targetFeedback[data-tone="error"], .dim-targetFormError { color: var(--dsw-alias-state-error-primary, #d54941); }

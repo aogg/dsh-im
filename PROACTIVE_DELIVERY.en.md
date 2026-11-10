@@ -30,6 +30,7 @@ Targets belong to this bot record. Removing a bot also removes its delivery targ
 After selecting **New target**, the page opens a **Choose from conversations** dropdown:
 
 - Suggestions come from conversation mappings already persisted for this bot. They are neither a platform address book nor a complete, strictly time-ordered recent-chat list.
+- The first entry is **Bot itself**: the first user who messaged this bot privately, resolved from the earliest private conversation this bot persisted. It needs no prior group chat, and it is absent while the bot has no private conversation at all.
 - A suggestion contains only the target type and native platform ID required for delivery. It does not contain a Harness `sessionId`, message text, message ID, conversation name, or last-active time.
 - A target already configured in the dropdown is marked **Added** and disabled.
 - When the dropdown is empty, send the bot a message on that platform and select **Refresh**. If it still does not appear, use **Enter manually (advanced)**.

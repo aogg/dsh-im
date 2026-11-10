@@ -1171,6 +1171,114 @@ test('recent conversation names remain platform data in the English UI', async (
   );
 });
 
+test('the bot-self suggestion names and creates the first private chat target', async (t) => {
+  let targets = [];
+  const calls = [];
+  const rpcCall = async (endpoint, payload) => {
+    calls.push({ endpoint, payload });
+    if (endpoint === DELIVERY_ENDPOINTS.list) {
+      return { ok: true, value: { targets: structuredClone(targets) } };
+    }
+    if (endpoint === DELIVERY_ENDPOINTS.listSuggestions) {
+      // 宿主把「机器人本体」（origin=bot-self）排在第一位。
+      return {
+        ok: true,
+        value: {
+          suggestions: [
+            { kind: 'user', route: { openId: 'ou_first_private_123456' }, origin: 'bot-self' },
+            { kind: 'group', route: { chatId: 'oc_group_secret_123456' } },
+          ],
+        },
+      };
+    }
+    if (endpoint === DELIVERY_ENDPOINTS.create) {
+      targets = [...targets, structuredClone(payload.target)];
+      return { ok: true, value: structuredClone(payload.target) };
+    }
+    throw new Error(`unexpected endpoint ${endpoint}`);
+  };
+  const renderer = await mount(t, {
+    channel: 'feishu', account: connectedAccount, rpcCall, onBack() {},
+  });
+
+  await act(async () => {
+    button(renderer.root, '新建目标').props.onClick();
+    await flush();
+  });
+  const select = renderer.root.findByProps({ name: 'suggestion' });
+  const options = select.findAllByType('option');
+  const botSelf = options.find((option) => textOf(option).includes('机器人本体'));
+  assert.ok(botSelf, '建议下拉里能看到「机器人本体」');
+  // 显示可读：名字 + 类型 + 一句说明，不摊裸 ID，也不出现 undefined。
+  assert.equal(textOf(botSelf), '机器人本体 · 私聊 · 发给第一个和你私聊的用户');
+  assert.doesNotMatch(textOf(botSelf), /ou_first_private|undefined/);
+  // 别的建议照旧只显示打码路由。
+  assert.match(textOf(options.find((option) => textOf(option).includes('群聊'))), /oc_gr/);
+
+  await act(async () => {
+    select.props.onChange({ target: { value: botSelf.props.value } });
+    await flush();
+  });
+  const form = renderer.root.findByType('form');
+  // 创建出来后名字就是「机器人本体」，路由是那个私聊用户。
+  assert.equal(form.findByProps({ name: 'name' }).props.value, '机器人本体');
+  assert.equal(form.findByProps({ name: 'kind' }).props.value, 'user');
+  assert.equal(form.findByProps({ name: 'openId' }).props.value, 'ou_first_private_123456');
+  assert.match(form.findByProps({ name: 'targetId' }).props.value, /^tgt_[0-9a-f]{16}$/);
+
+  await act(async () => {
+    await form.props.onSubmit({ preventDefault() {} });
+    await flush();
+  });
+  const create = calls.find((call) => call.endpoint === DELIVERY_ENDPOINTS.create);
+  assert.equal(create.payload.target.name, '机器人本体');
+  assert.equal(create.payload.target.kind, 'user');
+  assert.deepEqual(create.payload.target.route, { openId: 'ou_first_private_123456' });
+  // 建好后就是普通投递目标：列表里出现，「事件通知 → 接收目标」按通用链路可勾选。
+  const row = renderer.root.findByProps({ 'data-target-id': create.payload.target.targetId });
+  assert.match(textOf(row), /机器人本体/);
+});
+
+test('the bot-self name and hint follow the active UI language', async (t) => {
+  setImTranslator((key) => en[key] ?? key);
+  t.after(() => setImTranslator(null));
+  const rpcCall = async (endpoint) => {
+    if (endpoint === DELIVERY_ENDPOINTS.list) return { ok: true, value: { targets: [] } };
+    if (endpoint === DELIVERY_ENDPOINTS.listSuggestions) {
+      return {
+        ok: true,
+        value: {
+          suggestions: [{ kind: 'user', route: { openId: 'ou_secret_123456' }, origin: 'bot-self' }],
+        },
+      };
+    }
+    throw new Error(`unexpected endpoint ${endpoint}`);
+  };
+  const renderer = await mount(t, {
+    channel: 'feishu', account: connectedAccount, rpcCall, onBack() {},
+  });
+
+  await act(async () => {
+    button(renderer.root, 'New target').props.onClick();
+    await flush();
+  });
+  const option = renderer.root.findByProps({ name: 'suggestion' })
+    .findAllByType('option')
+    .find((entry) => textOf(entry).includes('Bot itself'));
+  assert.ok(option, '英文界面下用英文名字显示这条建议');
+  assert.equal(textOf(option), 'Bot itself · Direct message · Sent to the first user who messaged this bot privately');
+
+  await act(async () => {
+    renderer.root.findByProps({ name: 'suggestion' })
+      .props.onChange({ target: { value: option.props.value } });
+    await flush();
+  });
+  assert.equal(
+    renderer.root.findByType('form').findByProps({ name: 'name' }).props.value,
+    'Bot itself',
+  );
+});
+
 test('target create, edit, copy, and delete use the minimal RPC payloads', async (t) => {
   const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
   const copied = [];

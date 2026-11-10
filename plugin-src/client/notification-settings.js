@@ -122,6 +122,45 @@ function Button({ children, kind = 'secondary', ...props }) {
   }, children);
 }
 
+/** 一行勾选：通知事件的一行和接收目标的一行共用这一处 input 模板。 */
+function RowCheckbox({ checked, disabled, label, onChange }) {
+  return h('input', {
+    type: 'checkbox',
+    checked,
+    disabled,
+    onChange,
+    'aria-label': label,
+  });
+}
+
+/**
+ * 一整排的「全选」开关。部分勾选时置为 indeterminate（视觉上「部分选中」），
+ * 此时点一次补齐成全选，再点一次全清；原生 checkbox 的 indeterminate 只能经
+ * ref 设置，另外挂一个 data-mixed 让状态可读（测试与样式都按它判断）。
+ */
+function SelectAllCheckbox({ checked, mixed, disabled, label, onChange }) {
+  const ref = React.useRef(null);
+  React.useEffect(() => {
+    if (ref.current) ref.current.indeterminate = Boolean(mixed);
+  }, [mixed]);
+  return h('label', { className: 'dim-targetSelectAll' },
+    h('input', {
+      ref,
+      type: 'checkbox',
+      checked,
+      disabled,
+      'data-mixed': mixed ? 'true' : 'false',
+      'aria-label': label,
+      onChange: (event) => onChange(event.target.checked),
+    }),
+    h('span', null, '全选'));
+}
+
+/** 事件勾选全集：只认 EVENT_OPTIONS 里的 7 个键，配置里的其他键原样保留。 */
+function allEventsSelected(events) {
+  return EVENT_OPTIONS.every((option) => events?.[option.key] === true);
+}
+
 /**
  * Shared loader/saver for the one notification config both settings pages edit.
  * The data model stays a single notification.get/set document; only the UI is
@@ -237,10 +276,25 @@ export function NotificationSettingsPage({ account, rpcCall }) {
     void save({ events: next });
   };
 
+  /** 一键勾选/取消全部通知事件：一次 notification.set，不是 7 次。 */
+  const toggleAllEvents = (enabled) => {
+    const next = { ...events };
+    for (const option of EVENT_OPTIONS) next[option.key] = enabled;
+    void save({ events: next });
+  };
+
   const toggleTarget = (targetId, checked) => {
     const next = checked
       ? [...new Set([...selectedTargets, targetId])]
       : selectedTargets.filter((entry) => entry !== targetId);
+    void save({ targets: next });
+  };
+
+  /** 一键勾选/取消全部接收目标；全选只增不减，已配置的其他 id 不会被顺手删掉。 */
+  const toggleAllTargets = (checked) => {
+    const next = checked
+      ? [...new Set([...selectedTargets, ...targets.map((target) => target.targetId)])]
+      : [];
     void save({ targets: next });
   };
 
@@ -278,6 +332,11 @@ export function NotificationSettingsPage({ account, rpcCall }) {
       h(Button, { onClick: () => void load() }, '重新读取'));
   }
 
+  const eventsAll = allEventsSelected(events);
+  const eventsSome = !eventsAll && EVENT_OPTIONS.some((option) => events?.[option.key] === true);
+  const selectedCount = targets.filter((target) => selectedTargets.includes(target.targetId)).length;
+  const targetsAll = targets.length > 0 && selectedCount === targets.length;
+
   return h('section', { className: 'dim-deliveryTargets' },
     h('div', { className: 'dim-deliverySectionHeading' },
       h('div', null,
@@ -286,16 +345,22 @@ export function NotificationSettingsPage({ account, rpcCall }) {
     h('section', { className: 'dim-targetRow' },
       h('div', { className: 'dim-targetSummary' },
         h('div', { className: 'dim-targetTitle' }, h('strong', null, '通知事件'))),
+      h(SelectAllCheckbox, {
+        checked: eventsAll,
+        mixed: eventsSome,
+        disabled: saving,
+        label: '全选通知事件',
+        onChange: toggleAllEvents,
+      }),
       EVENT_OPTIONS.map((option) => h('label', { key: option.key, className: 'dim-targetSessionSync' },
         h('span', { className: 'dim-targetSessionSyncCopy' },
           h('strong', null, option.label),
           h('small', null, option.hint)),
-        h('input', {
-          type: 'checkbox',
+        h(RowCheckbox, {
           checked: events[option.key] === true,
           disabled: saving,
+          label: option.label,
           onChange: (event) => toggleEvent(option.key, event.target.checked),
-          'aria-label': option.label,
         })))),
     h('section', { className: 'dim-targetRow' },
       h('div', { className: 'dim-targetSummary' },
@@ -314,7 +379,17 @@ export function NotificationSettingsPage({ account, rpcCall }) {
     h('section', { className: 'dim-targetRow' },
       h('div', { className: 'dim-targetSummary' },
         h('div', { className: 'dim-targetTitle' }, h('strong', null, '接收目标')),
-        h('p', null, '不勾选时发送给该机器人的全部投递目标。'))),
+        h('p', null, '不勾选时发送给该机器人的全部投递目标。')),
+      // 没有投递目标时整排都是空的，全选开关没有意义，不渲染。
+      targets.length > 0
+        ? h(SelectAllCheckbox, {
+            checked: targetsAll,
+            mixed: selectedCount > 0 && !targetsAll,
+            disabled: saving,
+            label: '全选接收目标',
+            onChange: toggleAllTargets,
+          })
+        : null),
     targets.length === 0
       ? h('p', { className: 'dim-deliveryState' }, '还没有投递目标；先在「投递设置」里新建一个。')
       : h('div', { className: 'dim-targetList' }, targets.map((target) => h('label', {
@@ -324,12 +399,11 @@ export function NotificationSettingsPage({ account, rpcCall }) {
         h('span', { className: 'dim-targetSessionSyncCopy' },
           h('strong', null, target.name || target.targetId),
           h('small', null, target.kind)),
-        h('input', {
-          type: 'checkbox',
+        h(RowCheckbox, {
           checked: selectedTargets.includes(target.targetId),
           disabled: saving,
+          label: target.targetId,
           onChange: (event) => toggleTarget(target.targetId, event.target.checked),
-          'aria-label': target.targetId,
         })))),
     feedback ? h('p', {
       className: 'dim-targetFeedback',
