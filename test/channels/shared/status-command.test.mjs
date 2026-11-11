@@ -112,7 +112,11 @@ test('status reports connection, workspace, session, model, preset and a running
     '绑定会话：session-abcd…',
     '当前模型：deepseek-official/deepseek-v4-pro',
     'Agent Preset（预设）：营销预设（marketing-jeep）',
-    '运行中任务：有（发送 /stop 可停止）',
+    '🧭 IM 规划状态：运行中',
+    '📥 排队消息：0 条',
+    '▶️ 运行中任务：session-abcd…（已运行 0 秒）',
+    '❓ 等待回答：0 个（提问 0 · 审批 0）',
+    '📤 待推送结果：0 条',
   ]);
 });
 
@@ -130,8 +134,13 @@ test('status stays one readable message when the chat has no session or task', a
     '绑定会话：未绑定（发送消息后自动创建）',
     '当前模型：暂无（创建会话后显示）',
     'Agent Preset（预设）：跟随 Host 默认',
+    '🧭 IM 规划状态：空闲',
+    '📥 排队消息：0 条',
+    '▶️ 运行中任务：无',
+    '❓ 等待回答：0 个（提问 0 · 审批 0）',
+    '📤 待推送结果：0 条',
   ]);
-  assert.doesNotMatch(text, /运行中任务/);
+  assert.match(text, /运行中任务：无/, 'the plan block reports an idle task rather than omitting it');
 });
 
 test('a failing status field degrades independently instead of failing the command', async () => {
@@ -148,6 +157,11 @@ test('a failing status field degrades independently instead of failing the comma
     'Telegram机器人与 DeepSeek Harness 连接正常。',
     `工作区：${WORKSPACE}`,
     '绑定会话：session-abcd…',
+    '🧭 IM 规划状态：空闲',
+    '📥 排队消息：0 条',
+    '▶️ 运行中任务：无',
+    '❓ 等待回答：0 个（提问 0 · 审批 0）',
+    '📤 待推送结果：0 条',
   ]);
 });
 
@@ -170,7 +184,11 @@ test('status localizes every added line', async (t) => {
     'Session: session-abcd…',
     'Current model: deepseek-official/deepseek-v4-pro',
     'Agent Preset: Marketing Preset（marketing-jeep）',
-    'Running task: yes (send /stop to stop it)',
+    '🧭 IM planning: Running',
+    '📥 Queued messages: 0',
+    '▶️ Running task: session-abcd… (0s elapsed)',
+    '❓ Waiting for you: 0 (questions 0 · approvals 0)',
+    '📤 Results pending delivery: 0',
   ]);
 });
 
@@ -242,6 +260,11 @@ test('text channels without workspace or preset APIs (iMessage/Email) still answ
     'iMessage机器人与 DeepSeek Harness 连接正常。',
     '绑定会话：未绑定（发送消息后自动创建）',
     '当前模型：暂无（创建会话后显示）',
+    '🧭 IM 规划状态：空闲',
+    '📥 排队消息：0 条',
+    '▶️ 运行中任务：无',
+    '❓ 等待回答：0 个（提问 0 · 审批 0）',
+    '📤 待推送结果：0 条',
   ], 'missing optional harness APIs degrade to the connection + binding lines');
 });
 

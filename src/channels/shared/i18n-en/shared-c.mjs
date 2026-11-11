@@ -232,4 +232,26 @@ export default {
   '状态': 'Status',
   '重试任务': 'Retry task',
   '菜单': 'Menu',
+  // im-status.mjs — the 「IM 规划状态」 block of /status and the 状态 card.
+  '等回答': 'Waiting for you',
+  '排队中': 'Queued',
+  '当前任务': 'Current task',
+  '🧭 IM 规划状态：{phase}': '🧭 IM planning: {phase}',
+  '📥 排队消息：{count} 条': '📥 Queued messages: {count}',
+  '下一条：{preview}': 'Next up: {preview}',
+  '▶️ 运行中任务：无': '▶️ Running task: none',
+  '▶️ 运行中任务：{task}（已运行 {elapsed}）':
+    '▶️ Running task: {task} ({elapsed} elapsed)',
+  '▶️ 运行中任务：{task}': '▶️ Running task: {task}',
+  '❓ 等待回答：{count} 个（提问 {questions} · 审批 {approvals}）':
+    '❓ Waiting for you: {count} (questions {questions} · approvals {approvals})',
+  '📤 待推送结果：{count} 条': '📤 Results pending delivery: {count}',
+  '🛰️ 其它运行中会话：{count} 个': '🛰️ Other running sessions: {count}',
+  // assistant-options / feishu-cards.mjs — injected 助手中心 options.
+  '**🧩 插件选项**': '**🧩 Plugin options**',
+  '插件功能': 'Plugin action',
+  '这个插件选项已不可用，请回复 /m 重新打开菜单。':
+    'That plugin option is no longer available. Reply /m to reopen the menu.',
+  '插件选项执行失败，请稍后重试。':
+    'The plugin option could not be executed. Try again shortly.',
 };

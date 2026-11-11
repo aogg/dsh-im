@@ -100,8 +100,19 @@ test('Host composes IM channels and the AI Office connector inside one plugin co
     'credentials',
     'typertGateway',
   ]);
-  assert.deepEqual(calls, [
-    ['feishu', ctx, { groupByAgentPreset: true, ...config.feishu, rpcAuthority: 'trusted-host', deliveryService }],
+  // Feishu additionally receives the process-wide assistant-hub option
+  // registry (the additive extension point); every other channel config keeps
+  // the exact shape it had before that capability existed.
+  const [feishuCall, ...otherCalls] = calls;
+  assert.equal(feishuCall[0], 'feishu');
+  assert.equal(feishuCall[1], ctx);
+  const { assistantOptions, ...feishuConfig } = feishuCall[2];
+  assert.equal(typeof assistantOptions?.collect, 'function');
+  assert.equal(typeof assistantOptions?.register, 'function');
+  assert.deepEqual(feishuConfig, {
+    groupByAgentPreset: true, ...config.feishu, rpcAuthority: 'trusted-host', deliveryService,
+  });
+  assert.deepEqual(otherCalls, [
     ['weixin', ctx, { groupByAgentPreset: true, ...config.weixin, rpcAuthority: 'trusted-host', deliveryService }],
     ['dingtalk', ctx, { groupByAgentPreset: true, ...config.dingtalk, rpcAuthority: 'trusted-host', deliveryService }],
     ['wecom', ctx, { groupByAgentPreset: true, ...config.wecom, rpcAuthority: 'trusted-host', deliveryService }],

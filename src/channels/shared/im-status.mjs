@@ -1,0 +1,233 @@
+// im-status.mjs — the "IM 规划状态" block of a status reply.
+//
+// /status used to answer "is the bot connected, which workspace/model is it
+// using". The assistant hub's 「📊 状态」 now additionally answers "what is the
+// IM doing right now": how many messages are waiting in this conversation's
+// queue, which task is actually running (and since when), whether a question
+// or approval is waiting for the user, and how many background results are
+// still queued for delivery. The presentation口径 follows the reference
+// plugin's 「活跃会话」 concept: one overall state plus per-signal counts,
+// rather than one long sentence.
+//
+// This module owns the channel-agnostic part only:
+//   · normalize one raw snapshot into a stable shape (buildImPlanningStatus);
+//   · judge the overall phase (空闲 / 排队中 / 运行中 / 等回答);
+//   · render the plain-text fallback lines every text channel shares.
+// Card-capable channels (Feishu) render the same shape with their own
+// primitives; they never re-derive the judgment.
+//
+// Every input is best-effort: a channel that cannot read one signal passes
+// nothing and the field is simply absent instead of being guessed.
+
+import { t } from './i18n.mjs';
+import { formatQueueElapsed } from './queue-notice.mjs';
+import { queueTextPreview } from './queue-registry.mjs';
+
+/** The overall state of one conversation, in priority order. */
+export const IM_PLANNING_PHASE = Object.freeze({
+  /** Nothing queued, nothing running, nothing waiting for the user. */
+  IDLE: 'idle',
+  /** Messages are waiting behind a running turn. */
+  QUEUED: 'queued',
+  /** A turn is executing in this conversation. */
+  RUNNING: 'running',
+  /** The most actionable state: the turn waits for a question/approval. */
+  WAITING: 'waiting',
+});
+
+/** Task labels/previews stay one short line each on the status card. */
+export const IM_PLANNING_LABEL_MAX_CHARS = 40;
+
+function normalizedCount(value) {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : 0;
+}
+
+function normalizedText(value, maxChars = IM_PLANNING_LABEL_MAX_CHARS) {
+  if (typeof value !== 'string') return null;
+  const normalized = value.replace(/\s+/gu, ' ').trim();
+  return normalized ? queueTextPreview(normalized, maxChars) : null;
+}
+
+function shortenedSessionId(sessionId) {
+  if (typeof sessionId !== 'string' || !sessionId) return null;
+  return sessionId.length > 12 ? `${sessionId.slice(0, 12)}…` : sessionId;
+}
+
+/**
+ * Normalize one snapshot of this conversation's planning state.
+ *
+ * @param {object} input
+ * @param {number} [input.now] Clock used for the elapsed time (tests inject it).
+ * @param {number} [input.queued] Messages of this conversation still waiting.
+ * @param {string|null} [input.queuedPreview] Preview of the earliest waiting message.
+ * @param {boolean} [input.running] Whether a turn of this conversation is executing.
+ * @param {number|null} [input.runningSince] Epoch ms the running turn started.
+ * @param {string|null} [input.runningPreview] Prompt summary of the running message.
+ * @param {string|null} [input.runningTitle] Session title of the running task.
+ * @param {string|null} [input.sessionId] Bound Harness Session of the conversation.
+ * @param {number} [input.questions] Questions waiting for the user.
+ * @param {number} [input.approvals] Approvals waiting for the user.
+ * @param {number} [input.deferred] Background results still to be pushed here.
+ * @param {number} [input.otherRunning] Other bot sessions of this bot that run now.
+ * @param {boolean} [input.unavailable] The snapshot source could not be read.
+ */
+export function buildImPlanningStatus({
+  now = Date.now(),
+  queued = 0,
+  queuedPreview = null,
+  running = false,
+  runningSince = null,
+  runningPreview = null,
+  runningTitle = null,
+  sessionId = null,
+  questions = 0,
+  approvals = 0,
+  deferred = 0,
+  otherRunning = 0,
+  unavailable = false,
+} = {}) {
+  const queuedCount = normalizedCount(queued);
+  const questionCount = normalizedCount(questions);
+  const approvalCount = normalizedCount(approvals);
+  const waitingCount = questionCount + approvalCount;
+  const deferredCount = normalizedCount(deferred);
+  const otherRunningCount = normalizedCount(otherRunning);
+  const since = typeof runningSince === 'number' && Number.isFinite(runningSince) && runningSince > 0
+    ? runningSince
+    : null;
+  const isRunning = running === true;
+  const clock = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+  const elapsedMs = isRunning && since !== null ? Math.max(0, clock - since) : null;
+  const tasks = isRunning
+    ? [Object.freeze({
+      sessionId: shortenedSessionId(sessionId),
+      title: normalizedText(runningTitle),
+      preview: normalizedText(runningPreview),
+      runningSince: since,
+      elapsedMs,
+      elapsedText: since === null ? null : formatQueueElapsed(since, clock),
+    })]
+    : [];
+  const phase = waitingCount > 0
+    ? IM_PLANNING_PHASE.WAITING
+    : isRunning
+      ? IM_PLANNING_PHASE.RUNNING
+      : queuedCount > 0
+        ? IM_PLANNING_PHASE.QUEUED
+        : IM_PLANNING_PHASE.IDLE;
+  return Object.freeze({
+    phase,
+    counts: Object.freeze({
+      queued: queuedCount,
+      running: isRunning ? 1 : 0,
+      questions: questionCount,
+      approvals: approvalCount,
+      waiting: waitingCount,
+      deferred: deferredCount,
+      otherRunning: otherRunningCount,
+    }),
+    queuedPreview: normalizedText(queuedPreview),
+    tasks: Object.freeze(tasks),
+    unavailable: unavailable === true,
+  });
+}
+
+/** The localized name of the overall phase. */
+export function imPlanningPhaseText(phase) {
+  switch (phase) {
+    case IM_PLANNING_PHASE.WAITING: return t('等回答');
+    case IM_PLANNING_PHASE.RUNNING: return t('运行中');
+    case IM_PLANNING_PHASE.QUEUED: return t('排队中');
+    default: return t('空闲');
+  }
+}
+
+/** A one-glyph icon so the phase is scannable without reading the text. */
+export function imPlanningPhaseIcon(phase) {
+  switch (phase) {
+    case IM_PLANNING_PHASE.WAITING: return '❓';
+    case IM_PLANNING_PHASE.RUNNING: return '▶️';
+    case IM_PLANNING_PHASE.QUEUED: return '📥';
+    default: return '💤';
+  }
+}
+
+/**
+ * The best one-line name of a running task: session title first, then the
+ * prompt summary, then the shortened Session id. Never invents text.
+ */
+export function imPlanningTaskLabel(task) {
+  if (!task || typeof task !== 'object') return '';
+  if (task.title) return task.title;
+  if (task.preview) return task.preview;
+  if (task.sessionId) return task.sessionId;
+  return t('当前任务');
+}
+
+/**
+ * The localized rows of the planning block, in display order, as data.
+ *
+ * One source of truth for both presentations: text channels join
+ * {@link imPlanningStatusLines}, the Feishu status card puts each row in its own
+ * card block (so it never collapses into one wall of text). `id` is a stable
+ * semantic key a renderer may style differently; it is never shown.
+ */
+export function imPlanningStatusRows(status) {
+  if (!status || typeof status !== 'object') return [];
+  const counts = status.counts ?? {};
+  const rows = [{
+    id: 'phase',
+    text: t('🧭 IM 规划状态：{phase}', { phase: imPlanningPhaseText(status.phase) }),
+  }, {
+    id: 'queued',
+    text: t('📥 排队消息：{count} 条', { count: normalizedCount(counts.queued) }),
+  }];
+  if (status.queuedPreview) {
+    rows.push({ id: 'queued-preview', text: t('下一条：{preview}', { preview: status.queuedPreview }) });
+  }
+  const tasks = Array.isArray(status.tasks) ? status.tasks : [];
+  if (tasks.length === 0) {
+    rows.push({ id: 'running', text: t('▶️ 运行中任务：无') });
+  } else {
+    for (const task of tasks) {
+      rows.push({
+        id: 'running',
+        text: task.elapsedText
+          ? t('▶️ 运行中任务：{task}（已运行 {elapsed}）', {
+            task: imPlanningTaskLabel(task),
+            elapsed: task.elapsedText,
+          })
+          : t('▶️ 运行中任务：{task}', { task: imPlanningTaskLabel(task) }),
+      });
+    }
+  }
+  rows.push({
+    id: 'waiting',
+    text: t('❓ 等待回答：{count} 个（提问 {questions} · 审批 {approvals}）', {
+      count: normalizedCount(counts.waiting),
+      questions: normalizedCount(counts.questions),
+      approvals: normalizedCount(counts.approvals),
+    }),
+  });
+  rows.push({
+    id: 'deferred',
+    text: t('📤 待推送结果：{count} 条', { count: normalizedCount(counts.deferred) }),
+  });
+  const other = normalizedCount(counts.otherRunning);
+  if (other > 0) {
+    rows.push({ id: 'other-running', text: t('🛰️ 其它运行中会话：{count} 个', { count: other }) });
+  }
+  return rows;
+}
+
+/**
+ * Plain-text rendering shared by every text channel's /status.
+ *
+ * Returns an empty array when there is no status: the caller appends nothing
+ * and its reply stays byte-identical to the pre-planning implementation.
+ */
+export function imPlanningStatusLines(status) {
+  return imPlanningStatusRows(status).map((row) => row.text);
+}

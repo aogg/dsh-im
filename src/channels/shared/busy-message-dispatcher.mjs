@@ -1,6 +1,6 @@
 import { steerMessage } from './control-command.mjs';
 import { isSharedLocalCommand } from './command-permission.mjs';
-import { QueueEntryRegistry } from './queue-registry.mjs';
+import { QueueEntryRegistry, QUEUE_ENTRY_STATUS } from './queue-registry.mjs';
 import { queueNoticeFields, queueTextNotice } from './queue-notice.mjs';
 import { evaluateInboundAccess } from './inbound-access.mjs';
 import { normalizeBusyMessageMode } from './message-mode.mjs';
@@ -156,5 +156,24 @@ export class BusyMessageDispatcher {
 
   async whenIdle() {
     await Promise.allSettled([...this.#tasks]);
+  }
+
+  /**
+   * Read-only snapshot of the queued-message registry for one conversation,
+   * used by /status and the assistant hub's 「📊 状态」. It observes only: no
+   * entry is created, reordered or expired, and a conversation nobody queued
+   * for returns zero counts (an immediately dispatched message never becomes
+   * an entry — see dispatch()).
+   */
+  queueSnapshot(key) {
+    const entries = this.#queue.entriesFor(key);
+    const waiting = entries.filter((entry) => entry.isActive);
+    const running = entries.find((entry) => entry.status === QUEUE_ENTRY_STATUS.RUNNING) ?? null;
+    return {
+      queued: waiting.length,
+      preview: waiting[0]?.preview ?? null,
+      runningPreview: running?.preview ?? null,
+      runningSince: this.#queue.runningSince(key),
+    };
   }
 }

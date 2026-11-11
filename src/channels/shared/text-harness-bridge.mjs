@@ -15,6 +15,7 @@ import {
 } from './context-enhancement.mjs';
 import { runWorkspaceCommand, workspaceSwitchFailureText } from './workspace-command.mjs';
 import { runStatusCommand } from './status-command.mjs';
+import { buildImPlanningStatus } from './im-status.mjs';
 import { runCompactCommand } from './compact-command.mjs';
 import { isClearCommand, runClearCommand } from './clear-command.mjs';
 import { isHistoryCommand, runHistoryCommand } from './history-command.mjs';
@@ -343,6 +344,44 @@ export class TextHarnessBridge {
 
   get status() {
     return structuredClone(this.#status);
+  }
+
+  /**
+   * This conversation's IM planning snapshot for /status.
+   *
+   * Every signal is best-effort and channel-local: the queue observer on the
+   * busy dispatcher, this chat's pending question/approval flags, and the
+   * deferred-delivery coordinator. A channel whose coordinator is disabled
+   * (or whose state has no deferred store) simply reports zero background
+   * results — nothing here throws into the command.
+   */
+  async #imPlanningStatus(key, { sessionId = null, running = false } = {}) {
+    const snapshot = typeof this.#busyMessages.queueSnapshot === 'function'
+      ? this.#busyMessages.queueSnapshot(key)
+      : null;
+    let deferred = 0;
+    if (typeof this.#deferred?.pendingFor === 'function') {
+      try {
+        const pending = await this.#deferred.pendingFor(key);
+        deferred = Array.isArray(pending) ? pending.length : 0;
+      } catch (error) {
+        this.#logger.warn?.(
+          `[dsh-im:${this.#descriptor.key}] could not read pending background results for /status:`,
+          error?.message ?? error,
+        );
+      }
+    }
+    return buildImPlanningStatus({
+      queued: snapshot?.queued ?? 0,
+      queuedPreview: snapshot?.preview ?? null,
+      running: running === true,
+      runningSince: snapshot?.runningSince ?? null,
+      runningPreview: snapshot?.runningPreview ?? null,
+      sessionId,
+      questions: this.#pendingInteractions.has(key) ? 1 : 0,
+      approvals: this.#approvals.hasPending(key) ? 1 : 0,
+      deferred,
+    });
   }
 
   accept(message, { contextSnapshot, accessDecision, busyMessageMode } = {}) {
@@ -1321,6 +1360,7 @@ export class TextHarnessBridge {
           state: this.#state,
           conversationKey,
           signal: this.#signal,
+          planning: (context) => this.#imPlanningStatus(conversationKey, context),
         });
         await this.#bot.sendText(target, status.message);
         return;

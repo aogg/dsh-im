@@ -15,6 +15,12 @@
  */
 
 import { t } from '../shared/i18n.mjs';
+import {
+  ASSISTANT_OPTION_ACTION_PREFIX,
+  ASSISTANT_OPTION_MAX_OPTIONS,
+  ASSISTANT_OPTION_PICK_ACTION,
+} from '../shared/assistant-options.mjs';
+import { imPlanningStatusRows } from '../shared/im-status.mjs';
 import { SESSION_CHANNEL_LABELS } from '../shared/session-channel-labels.mjs';
 import { workspaceLabels } from '../shared/workspace-labels.mjs';
 import { chunkMarkdownParts } from '../shared/markdown-chunks.mjs';
@@ -287,6 +293,43 @@ function runningSessionsSection(overview) {
   return elements;
 }
 
+/**
+ * 其它插件注入的助手中心选项（`ctx.dshIm.registerAssistantOptionProvider`）。
+ *
+ * 两种形态：`kind: 'button'` 直接渲染成一行按钮（动作
+ * `assistant_opt:<providerId>:<optionKey>`）；`kind: 'select'` 合并成一个下拉
+ * （动作 `assistant_pick`，值同为 `<providerId>:<optionKey>`），因为卡片元素总量
+ * 随选项数线性增长，超过上限的选项一律丢弃（provider 侧已按同一上限截断）。
+ * 没有选项时返回空数组，调用方整块不渲染 —— 卡片与扩展前逐字节一致。
+ */
+function assistantOptionElements(options) {
+  const items = Array.isArray(options) ? options.slice(0, ASSISTANT_OPTION_MAX_OPTIONS) : [];
+  if (items.length === 0) return [];
+  const elements = [];
+  for (const item of items) {
+    if (item?.kind !== 'button') continue;
+    elements.push(button(item.label, `${ASSISTANT_OPTION_ACTION_PREFIX}:${item.providerId}:${item.key}`));
+  }
+  const selectable = items.filter((item) => item?.kind === 'select');
+  if (selectable.length > 0) {
+    elements.push({
+      tag: 'select_static',
+      name: 'assistant_pick',
+      placeholder: { tag: 'plain_text', content: t('插件功能') },
+      initial_index: 0,
+      options: selectable.map((item) => ({
+        text: {
+          tag: 'plain_text',
+          content: item.description ? `${item.label}（${item.description}）` : item.label,
+        },
+        value: `${item.providerId}:${item.key}`,
+      })),
+      behaviors: [{ type: 'callback', value: { action: ASSISTANT_OPTION_PICK_ACTION } }],
+    });
+  }
+  return elements;
+}
+
 // ── Main menu card ────────────────────────────────────────────────────────
 
 /**
@@ -310,6 +353,9 @@ function runningSessionsSection(overview) {
  *   - runningSessions: {sessions:Array, unavailable?:boolean}|undefined
  *                                   (跨机器人运行中会话；undefined 表示未接数据源，
  *                                    整块不渲染，取数失败用 unavailable 降级)
+ *   - assistantOptions: object[]|undefined
+ *                                   (其它插件注入的助手中心选项；undefined/空数组
+ *                                    时整块不渲染，卡片与此前逐字节一致)
  * Number fallback: 1=续写 2=新会话 3=会话列表 4=状态
  * 5=补全权限 6=帮助.
  */
@@ -326,6 +372,7 @@ export function menuCard(ctx) {
     modelCatalog = null,
     newSessionAction = null,
     runningSessions = undefined,
+    assistantOptions = undefined,
   } = ctx || {};
 
   // currentSession 提供 id/title；为兼容旧调用，也接受 currentSessionTitle
@@ -617,6 +664,14 @@ export function menuCard(ctx) {
   });
   elements.push({ tag: 'hr' });
 
+  // ── 插件注入选项（其它插件经 ctx.dshIm 加法式扩展）─────────────
+  const injected = assistantOptionElements(assistantOptions);
+  if (injected.length > 0) {
+    elements.push({ tag: 'div', text: markdown(t('**🧩 插件选项**')) });
+    elements.push(...injected);
+    elements.push({ tag: 'hr' });
+  }
+
   // ── 底部操作（系统功能）────────────────────────────────────
   elements.push(buttonPair(t('📊 状态'), 'status', t('📖 帮助'), 'help'));
 
@@ -868,6 +923,13 @@ export function modelCard(catalog, { offset } = {}) {
  *   - preset: string | null
  *   - model: string | null
  *   - sessionCount: number
+ *   - planning: object | null   (buildImPlanningStatus() snapshot)
+ *
+ * The planning block answers what the IM is doing right now (queue, running
+ * task with its elapsed time, waiting question/approval, background results
+ * still to push). Each signal keeps its own card block so the state is scanned
+ * rather than read as one blob; the workspace/model the snapshot refers to are
+ * already the two lines above it.
  */
 export function statusCard(info) {
   const elements = [
@@ -879,9 +941,19 @@ export function statusCard(info) {
     { tag: 'div', text: markdown(t('🤖 预设：{preset}', { preset: info.preset || t('未设置') })) },
     { tag: 'div', text: markdown(t('🧠 模型：{model}', { model: info.model || t('未设置') })) },
     { tag: 'div', text: markdown(t('💬 会话：{count} 个', { count: info.sessionCount })) },
-    { tag: 'hr' },
-    backButton(),
   ];
+  const planningRows = info.planning ? imPlanningStatusRows(info.planning) : [];
+  if (planningRows.length > 0) {
+    elements.push({ tag: 'hr' });
+    for (const row of planningRows) {
+      // The phase row is the summary; strong emphasis keeps it scannable
+      // without giving the per-signal rows competing headings.
+      elements.push(row.id === 'phase'
+        ? { tag: 'div', text: markdown(`**${row.text}**`) }
+        : { tag: 'div', text: markdown(row.text) });
+    }
+  }
+  elements.push({ tag: 'hr' }, backButton());
   return cardWith(t('📊 系统状态'), elements);
 }
 

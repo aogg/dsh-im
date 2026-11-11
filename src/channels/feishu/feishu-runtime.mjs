@@ -133,6 +133,8 @@ export class FeishuRuntime {
   #runningSessionsFor = null;
   /** In-process notification action provider lookup (host plugin registry). */
   #resolveNotificationProvider = null;
+  /** In-process assistant-hub option registry (host plugin extension point). */
+  #assistantOptions = null;
   #ownerOpenIds;
   #harness;
   #state;
@@ -190,6 +192,7 @@ export class FeishuRuntime {
     sessionSyncTargetsFor = null,
     runningSessionsFor = null,
     resolveNotificationProvider = null,
+    assistantOptions = null,
     ownerOpenId,
     ownerOpenIds,
     harness,
@@ -247,6 +250,9 @@ export class FeishuRuntime {
       : null;
     this.#resolveNotificationProvider = typeof resolveNotificationProvider === 'function'
       ? resolveNotificationProvider
+      : null;
+    this.#assistantOptions = assistantOptions && typeof assistantOptions.collect === 'function'
+      ? assistantOptions
       : null;
     this.#ownerOpenIds = normalizedOwners;
     this.#harness = harness;
@@ -411,6 +417,7 @@ export class FeishuRuntime {
         sessionSyncTargetsFor: this.#sessionSyncTargetsFor,
         runningSessionsFor: this.#runningSessionsFor,
         resolveNotificationProvider: this.#resolveNotificationProvider,
+        assistantOptions: this.#assistantOptions,
         repair: this.#repair,
         requestTimeoutMs: this.#requestTimeoutMs,
         replyTimeoutMs: this.#replyTimeoutMs,

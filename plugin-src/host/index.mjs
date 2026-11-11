@@ -36,6 +36,7 @@ import { installBotSessionsRpc } from './bot-sessions-rpc.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
 import { createNotificationActionProviders } from './notification-action-providers.mjs';
 import { createNotificationProviders } from './notification-providers.mjs';
+import { createAssistantOptionProviders } from '../../src/channels/shared/assistant-options.mjs';
 
 export const name = 'dsh-im-host';
 export const inject = [
@@ -44,7 +45,7 @@ export const inject = [
   'typertGateway',
 ];
 
-function channelConfig(config, name, deliveryService) {
+function channelConfig(config, name, deliveryService, assistantOptions = null) {
   const channel = {
     ...(config.dshHome ? { dshHome: config.dshHome } : {}),
     ...(config.groupByAgentPreset === undefined ? {} : { groupByAgentPreset: config.groupByAgentPreset }),
@@ -53,7 +54,9 @@ function channelConfig(config, name, deliveryService) {
   const withAuthority = config.rpcAuthority === undefined
     ? channel
     : { ...channel, rpcAuthority: config.rpcAuthority };
-  return name === 'office' ? withAuthority : { ...withAuthority, deliveryService };
+  const resolved = name === 'office' ? withAuthority : { ...withAuthority, deliveryService };
+  // 助手中心注入选项只有渲染它的渠道需要拿到注册表；其它渠道的 config 形状不变。
+  return name === 'feishu' && assistantOptions ? { ...resolved, assistantOptions } : resolved;
 }
 
 export function createImHostPlugin(internals = {}) {
@@ -148,6 +151,13 @@ export function createImHostPlugin(internals = {}) {
       // events through the lifecycle/startup paths), so provider ids are unique
       // across all of them.
       const notificationProviders = createNotificationProviders();
+      // 助手中心扩展点：进程内单例注册表。没有任何提供者时 collect() 返回空列表，
+      // 菜单卡与扩展前逐字节一致（有单测守护）。
+      const assistantOptionProviders = createAssistantOptionProviders({
+        logger,
+        resolveTimeoutMs: config.assistantOptions?.resolveTimeoutMs,
+        handleTimeoutMs: config.assistantOptions?.handleTimeoutMs,
+      });
       /** Sessions already reported, so the log stays one line per session. */
       const describedSessions = new Set();
       const describeConversationLogged = async (sessionId) => {
@@ -176,6 +186,10 @@ export function createImHostPlugin(internals = {}) {
           // (新增/改写/取消一条自动通知): consumers check
           // `notificationVersion === 1` before using the two members below.
           notificationVersion: 1,
+          // Additive capability marker for the assistant-hub option providers
+          // (其它插件向助手中心注入额外选项并接收点击): consumers check
+          // `assistantOptionsVersion === 1` before using the two members below.
+          assistantOptionsVersion: 1,
           consumeInbound: (botId, options) => deliveryService.consumeInbound(botId, options),
           historyChecked: (botId, route, query, options) => deliveryService.historyChecked(botId, route, query, options),
           replyChecked: (botId, route, text, options) => deliveryService.replyChecked(botId, route, text, options),
@@ -197,6 +211,10 @@ export function createImHostPlugin(internals = {}) {
           // 返回 resolve 函数，注册表只活在进程内存里（重启需重新注册）。
           registerNotificationProvider: (provider) => notificationProviders.register(provider),
           listNotificationProviders: () => notificationProviders.list(),
+          // 助手中心扩展选项：注册（返回幂等 disposer）与只读元数据列表；
+          // list() 绝不返回 resolve/handle，注册表只活在进程内存里。
+          registerAssistantOptionProvider: (provider) => assistantOptionProviders.register(provider),
+          listAssistantOptionProviders: () => assistantOptionProviders.list(),
         }));
       }
       // The notification infrastructure must never wait behind the channel
@@ -273,7 +291,9 @@ export function createImHostPlugin(internals = {}) {
         }
       }
       const activate = async (readyCtx) => {
-        await activateChannels(readyCtx, config, deliveryService, botSessionArchive);
+        await activateChannels(
+          readyCtx, config, deliveryService, botSessionArchive, assistantOptionProviders,
+        );
       };
       if (typeof ctx?.inject === 'function') {
         await ctx.inject(
@@ -292,7 +312,9 @@ export function createImHostPlugin(internals = {}) {
     },
   });
 
-  async function activateChannels(ctx, config, deliveryService, botSessionRegistry = null) {
+  async function activateChannels(
+    ctx, config, deliveryService, botSessionRegistry = null, assistantOptions = null,
+  ) {
     // Bind the bot message language before any channel connects, so the first
     // command menu a platform stores is already in the interface language.
     const hostLanguage = startHostLanguage(ctx, config);
@@ -407,7 +429,7 @@ export function createImHostPlugin(internals = {}) {
     // Start them together so a slow channel cannot leave later routes absent.
     await Promise.all(channels.map(async ([channel, start]) => {
       try {
-        await start(ctx, channelConfig(config, channel, deliveryService));
+        await start(ctx, channelConfig(config, channel, deliveryService, assistantOptions));
       } catch (error) {
         failures.push(error);
         logger.error?.(`[dsh-im] failed to activate ${channel}; continuing with the remaining channels`, error);

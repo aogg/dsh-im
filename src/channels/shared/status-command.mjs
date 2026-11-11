@@ -1,4 +1,5 @@
 import { t } from './i18n.mjs';
+import { imPlanningStatusLines } from './im-status.mjs';
 
 /** Long enough to tell sessions apart in a chat, short enough to read. */
 const SESSION_ID_DISPLAY_LENGTH = 12;
@@ -107,6 +108,12 @@ function settledWithin(operation, timeoutMs) {
  * is actually running, so the common idle case stays short. Optional reads use
  * a bounded signal ({@link STATUS_FIELD_TIMEOUT_MS}) so a frozen Host cannot
  * make the command hang.
+ *
+ * `planning` is the caller's normalized IM planning snapshot
+ * (`buildImPlanningStatus`). When present it replaces the single
+ * 「运行中任务」 line with the fuller 规划状态 block — queue, running task with
+ * its elapsed time, waiting question/approval, background results still to be
+ * pushed. Omitting it keeps the previous output byte-identical.
  */
 export async function runStatusCommand({
   descriptor,
@@ -115,6 +122,7 @@ export async function runStatusCommand({
   conversationKey,
   signal,
   fieldTimeoutMs = STATUS_FIELD_TIMEOUT_MS,
+  planning = null,
 } = {}) {
   if (!harness || typeof harness.ensureRunning !== 'function') {
     throw new TypeError('A Harness client with ensureRunning is required');
@@ -153,7 +161,16 @@ export async function runStatusCommand({
   if (model) lines.push(t('当前模型：{model}', { model }));
   else if (!session) lines.push(t('当前模型：暂无（创建会话后显示）'));
   if (preset) lines.push(t('Agent Preset（预设）：{preset}', { preset }));
-  if (running === true) lines.push(t('运行中任务：有（发送 /stop 可停止）'));
+  // The planning block owns the running task line whenever the caller could
+  // build one: it says which task and for how long, so the older bare
+  // 「运行中任务：有」 line would be a duplicate. Without a snapshot the reply
+  // stays exactly as it has always been.
+  const planningStatus = typeof planning === 'function'
+    ? await settled(() => planning({ sessionId: boundSessionId, running: running === true }))
+    : planning;
+  const planningLines = imPlanningStatusLines(planningStatus);
+  if (planningLines.length > 0) lines.push(...planningLines);
+  else if (running === true) lines.push(t('运行中任务：有（发送 /stop 可停止）'));
 
   return { message: lines.join('\n') };
 }

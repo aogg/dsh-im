@@ -170,6 +170,11 @@ import {
   validNotice,
 } from './feishu-cards.mjs';
 import { t } from '../shared/i18n.mjs';
+import {
+  ASSISTANT_OPTION_ACTION_PREFIX,
+  ASSISTANT_OPTION_PICK_ACTION,
+} from '../shared/assistant-options.mjs';
+import { buildImPlanningStatus, imPlanningStatusLines } from '../shared/im-status.mjs';
 import { MAX_WATCHES_PER_KEY } from './state-store.mjs';
 import {
   FEISHU_GROUP_RESPONSE_MODES,
@@ -895,6 +900,13 @@ export class FeishuHarnessBridge {
    * ({ messageId, interval, lastActivityAt, failures, inFlight, signature }).
    */
   #runningRefresh = new Map();
+  /**
+   * Host-owned assistant-hub option registry
+   * (`ctx.dshIm.registerAssistantOptionProvider`). Injected by the channel
+   * production layer; null means the extension point is unavailable and the
+   * menu card renders exactly as before it existed.
+   */
+  #assistantOptions = null;
   #cardDataTimeoutMs;
   #requestTimeoutMs;
   /** When true, approval/question interactions render as Feishu cards (buttons). */
@@ -931,6 +943,7 @@ export class FeishuHarnessBridge {
     sessionSyncTargetsFor = null,
     runningSessionsFor = null,
     resolveNotificationProvider = null,
+    assistantOptions = null,
     logger = console,
     voice = null,
     signal,
@@ -1003,6 +1016,9 @@ export class FeishuHarnessBridge {
       : null;
     this.#resolveNotificationProvider = typeof resolveNotificationProvider === 'function'
       ? resolveNotificationProvider
+      : null;
+    this.#assistantOptions = assistantOptions && typeof assistantOptions.collect === 'function'
+      ? assistantOptions
       : null;
     this.#logger = logger;
     this.#approvals = new HarnessApprovalQueue({ label: 'Feishu', logger });
@@ -3562,7 +3578,11 @@ export class FeishuHarnessBridge {
               ? `archive:${option}`
               : action === 'steer_pick' && typeof option === 'string'
                 ? `steer:${option}`
-                : action);
+                // 插件注入的下拉：值就是 `<providerId>:<optionKey>`，展开成
+                // 与按钮相同的 `assistant_opt:` 动作再统一分派。
+                : action === ASSISTANT_OPTION_PICK_ACTION && typeof option === 'string'
+                  ? `assistant_opt:${option}`
+                  : action);
     const messageId = nonEmptyString(event?.context?.open_message_id)
       ?? nonEmptyString(event?.open_message_id)
       ?? nonEmptyString(event?.message_id);
@@ -4213,6 +4233,14 @@ export class FeishuHarnessBridge {
       await this.#showStatusCard(key, chatId, { updateMessageId: messageId });
       return;
     }
+    // 其它插件注入的助手中心选项：按钮 `assistant_opt:<providerId>:<key>`。
+    // 提供者在注册表里找不到 / 抛错 / 超时都只影响这一次点击，绝不影响卡片。
+    if (action.startsWith(`${ASSISTANT_OPTION_ACTION_PREFIX}:`)) {
+      await this.#handleAssistantOptionPress(action, {
+        chatId, key, messageId, actor,
+      });
+      return;
+    }
     if (action === 'help') {
       await this.#showHelpCard(key, chatId, { updateMessageId: messageId });
       return;
@@ -4292,6 +4320,50 @@ export class FeishuHarnessBridge {
         );
       }
     }
+  }
+
+  /**
+   * One injected assistant-hub option press.
+   *
+   * The provider gets a frozen context (where the press happened + who pressed)
+   * plus `providerId`/`optionKey`, and may answer with one line of text for the
+   * chat. Every failure mode — unknown provider (plugin unloaded), malformed
+   * action, provider throw, timeout — answers one explicit line instead of
+   * silently swallowing the press. The menu card is then refreshed so a
+   * provider whose option list changed is shown as it now is.
+   */
+  async #handleAssistantOptionPress(action, { chatId, key, messageId = null, actor = null } = {}) {
+    const rest = action.slice(ASSISTANT_OPTION_ACTION_PREFIX.length + 1);
+    const separator = rest.indexOf(':');
+    const providerId = separator > 0 ? rest.slice(0, separator) : '';
+    const optionKey = separator > 0 ? rest.slice(separator + 1) : '';
+    const reply = (text) => this.#send(chatId, text, { replyTo: messageId });
+    const unavailable = t('这个插件选项已不可用，请回复 /m 重新打开菜单。');
+    if (!this.#assistantOptions || !providerId || !optionKey) {
+      await reply(unavailable);
+      return;
+    }
+    const outcome = await this.#assistantOptions.dispatch(providerId, optionKey, {
+      channel: 'feishu',
+      botId: this.#botId,
+      botName: this.#botName,
+      conversationKey: key,
+      workspace: this.#conversationWorkspace(key) ?? null,
+      sessionId: typeof this.#state?.sessionFor === 'function' ? this.#state.sessionFor(key) : null,
+      actor: typeof actor === 'string' && actor ? actor : null,
+    });
+    if (!outcome?.ok) {
+      await reply(outcome?.reason === 'unknown-provider' || outcome?.reason === 'unknown-option'
+        ? unavailable
+        : t('插件选项执行失败，请稍后重试。'));
+      return;
+    }
+    if (outcome.text) await reply(outcome.text);
+    await this.#sendMenuCard(key, chatId, { updateMessageId: messageId, replyTo: messageId })
+      .catch((error) => this.#logger.warn?.(
+        '[dsh-feishu] could not refresh the menu after a plugin option press:',
+        error?.message ?? error,
+      ));
   }
 
   async #handleNewSessionMenu({ key, chatId, messageId, menuContext, newSessionActionId }) {
@@ -4852,6 +4924,38 @@ export class FeishuHarnessBridge {
     return messageId;
   }
 
+  /**
+   * Injected assistant-hub options for this conversation's menu card.
+   *
+   * Returns the normalized option list, or null when the extension point is
+   * not wired (old build / tests) — an empty list also becomes null so the card
+   * stays byte-identical when nobody registered a provider. `collect()` already
+   * applies the per-provider fail-open budget; the outer catch only covers a
+   * registry that is not a registry.
+   */
+  async #collectAssistantOptions(key, { signal = null } = {}) {
+    if (!this.#assistantOptions) return null;
+    try {
+      const collected = await this.#assistantOptions.collect({
+        channel: 'feishu',
+        botId: this.#botId,
+        botName: this.#botName,
+        conversationKey: key,
+        workspace: this.#conversationWorkspace(key) ?? null,
+        sessionId: typeof this.#state?.sessionFor === 'function' ? this.#state.sessionFor(key) : null,
+        signal: signal ?? null,
+      });
+      const options = Array.isArray(collected?.options) ? collected.options : [];
+      return options.length > 0 ? options : null;
+    } catch (error) {
+      this.#logger.warn?.(
+        '[dsh-feishu] could not collect plugin menu options:',
+        error?.message ?? error,
+      );
+      return null;
+    }
+  }
+
   async #sendMenuCard(key, chatId, { updateMessageId = null, replyTo = null } = {}) {
     const conversationWorkspace = this.#conversationWorkspace(key);
     let currentSessionId = null;
@@ -4913,13 +5017,19 @@ export class FeishuHarnessBridge {
     })();
     // 运行中区块独立取数：失败只降级成一行提示，不拖垮整张菜单卡。
     const runningTask = this.#fetchRunningSessions(dataSignal);
+    // 插件注入的助手中心选项独立取数：注册表未接 / 没有提供者 / 失败都返回
+    // null，卡片整块不渲染（与扩展前逐字节一致）。
+    const assistantTask = this.#collectAssistantOptions(key, { signal: dataSignal });
 
-    const [snapshot, listedSessions, presetCatalog, modelCatalog, runningSessions] = await Promise.all([
+    const [
+      snapshot, listedSessions, presetCatalog, modelCatalog, runningSessions, assistantOptions,
+    ] = await Promise.all([
       workspaceTask,
       sessionTask,
       presetTask,
       modelTask,
       runningTask,
+      assistantTask,
     ]);
     if (conversationWorkspace !== undefined && conversationWorkspace !== this.#conversationWorkspace(key)) {
       await this.#send(chatId, t('这个菜单已过期，请回复 /m 重新打开。'), { replyTo });
@@ -4964,6 +5074,8 @@ export class FeishuHarnessBridge {
       newSessionAction: { id: randomUUID(), status: 'idle' },
       // provider 未注入时为 undefined：卡片整块不渲染（渲染期即知道有没有数据源）。
       ...(runningSessions === null ? {} : { runningSessions }),
+      // 没有提供者时同样为 undefined：注入区块不出现，卡片与扩展前一致。
+      ...(assistantOptions ? { assistantOptions } : {}),
     };
     const messageId = await this.#sendCard(
       chatId,
@@ -5066,6 +5178,67 @@ export class FeishuHarnessBridge {
   }
 
   /**
+   * This conversation's IM planning snapshot for 「📊 状态」.
+   *
+   * Four independent signals, each best-effort: the queued-message observer on
+   * the busy dispatcher (count + preview of the earliest waiting message), this
+   * chat's pending question/approval flags, the deferred-delivery coordinator
+   * (results still to push back), and the cross-bot running-session provider
+   * (session title + other running sessions). `running` comes from the
+   * conversation's own queue chain, which is what /status reports: a command
+   * bypasses the queue, so it never sees itself as busy.
+   *
+   * Never throws: a signal that cannot be read is omitted (the phase simply
+   * falls back to what the remaining signals say).
+   */
+  async #imPlanningStatus(key, { signal = null } = {}) {
+    const queue = typeof this.#busyMessages.queueSnapshot === 'function'
+      ? this.#busyMessages.queueSnapshot(key)
+      : null;
+    const sessionId = typeof this.#state?.sessionFor === 'function'
+      ? this.#state.sessionFor(key)
+      : null;
+    const running = this.#queues.has(key);
+    let deferred = 0;
+    try {
+      const pending = await this.#deferred.pendingFor(key);
+      deferred = Array.isArray(pending) ? pending.length : 0;
+    } catch (error) {
+      this.#logger.warn?.(
+        '[dsh-feishu] could not read pending background results for status:',
+        error?.message ?? error,
+      );
+    }
+    let runningTitle = null;
+    let otherRunning = 0;
+    if (typeof this.#runningSessionsFor === 'function') {
+      const overview = await this.#fetchRunningSessions(signal ?? this.#cardDataSignal());
+      const sessions = Array.isArray(overview?.sessions) ? overview.sessions : [];
+      const mine = sessions.filter((session) => session.mine === true);
+      if (typeof sessionId === 'string' && sessionId) {
+        const bound = mine.find((session) => session.sessionId === sessionId) ?? null;
+        runningTitle = nonEmptyString(bound?.title);
+        otherRunning = mine.filter((session) => session.sessionId !== sessionId).length;
+      } else {
+        otherRunning = mine.length;
+      }
+    }
+    return buildImPlanningStatus({
+      queued: queue?.queued ?? 0,
+      queuedPreview: queue?.preview ?? null,
+      running,
+      runningSince: queue?.runningSince ?? null,
+      runningPreview: queue?.runningPreview ?? null,
+      runningTitle,
+      sessionId,
+      questions: this.#pendingInteractions.has(key) ? 1 : 0,
+      approvals: this.#approvals.hasPending(key) ? 1 : 0,
+      deferred,
+      otherRunning,
+    });
+  }
+
+  /**
    * Gather system status and show the status card.
    */
   async #showStatusText(key, chatId, replyTo = null) {
@@ -5087,6 +5260,8 @@ export class FeishuHarnessBridge {
             : (settings.agentPreset || t('跟随默认')),
         }));
       }
+      // 文本降级同样给出规划状态：卡片不可用时用户仍能看到队列/等待/运行中。
+      lines.push(...imPlanningStatusLines(await this.#imPlanningStatus(key)));
       await this.#send(chatId, lines.join('\n'), { replyTo });
     } catch (error) {
       await this.#sendFailure(chatId, error, { logLabel: 'status text', replyTo });
@@ -5138,6 +5313,10 @@ export class FeishuHarnessBridge {
           if (Array.isArray(listed?.sessions)) info.sessionCount = listed.sessions.length;
         }
       } catch { /* ignore */ }
+
+      // 当前 IM 规划状态：队列/运行中任务/等待回答/待推送结果。取数失败由
+      // 各信号自行降级，绝不因此让整张状态卡变成失败回执。
+      info.planning = await this.#imPlanningStatus(key, { signal });
 
       await this.#sendCard(chatId, statusCard(info), { key, updateMessageId });
     } catch (error) {

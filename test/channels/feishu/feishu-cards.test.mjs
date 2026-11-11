@@ -31,6 +31,7 @@ import {
   workspaceListCard,
 } from '../../../src/channels/feishu/feishu-cards.mjs';
 import { setImHostLanguage } from '../../../src/channels/shared/i18n.mjs';
+import { buildImPlanningStatus } from '../../../src/channels/shared/im-status.mjs';
 
 test('streaming card expansion keeps legacy defaults and respects all four panel combinations', () => {
   const blocks = [{ kind: 'notes', lines: ['过程说明'] }, { kind: 'tools', lines: ['工具摘要'] }, { kind: 'message', text: '最终答案' }];
@@ -1427,4 +1428,51 @@ test('已答回执卡：noticeFields 字段块仍在且置顶；无上下文时�
   }));
   assert.equal(JSON.stringify(without).includes('工作区：'), false);
   assert.equal(JSON.stringify(without).includes('首条提示词：'), false);
+});
+
+test('the status card keeps its historical shape when no planning snapshot is passed', () => {
+  const card = JSON.parse(statusCard({
+    connected: true,
+    workspace: '/work',
+    preset: 'Preset Two',
+    model: 'provider/model-two',
+    sessionCount: 1,
+  }));
+  const contents = card.body.elements
+    .map((element) => element.text?.content)
+    .filter((value) => typeof value === 'string');
+  assert.equal(contents.some((value) => value.includes('IM 规划状态')), false);
+  assert.equal(card.body.elements.length, 7, 'five detail rows + separator + back button');
+});
+
+test('the status card renders the planning state as separate blocks, not one blob', () => {
+  const card = JSON.parse(statusCard({
+    connected: true,
+    workspace: '/work',
+    preset: 'Preset Two',
+    model: 'provider/model-two',
+    sessionCount: 1,
+    planning: buildImPlanningStatus({
+      now: 1_000_000,
+      queued: 2,
+      queuedPreview: '把首页也改成深色',
+      running: true,
+      runningSince: 940_000,
+      runningTitle: '修复飞书卡片',
+      questions: 1,
+      deferred: 3,
+    }),
+  }));
+  const contents = card.body.elements
+    .map((element) => element.text?.content)
+    .filter((value) => typeof value === 'string');
+  assert.ok(contents.includes('**🧭 IM 规划状态：等回答**'), 'the phase row is emphasized');
+  assert.ok(contents.includes('📥 排队消息：2 条'));
+  assert.ok(contents.includes('下一条：把首页也改成深色'));
+  assert.ok(contents.includes('▶️ 运行中任务：修复飞书卡片（已运行 1 分 0 秒）'));
+  assert.ok(contents.includes('❓ 等待回答：1 个（提问 1 · 审批 0）'));
+  assert.ok(contents.includes('📤 待推送结果：3 条'));
+  // Every signal is its own element: a reader can scan them instead of parsing
+  // one paragraph.
+  assert.equal(contents.filter((value) => value.includes('IM 规划状态')).length, 1);
 });
