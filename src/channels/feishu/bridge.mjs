@@ -71,6 +71,17 @@ import {
   updateQueueCard,
 } from '../shared/queue-notice.mjs';
 import { queueContextFor } from '../shared/queue-registry.mjs';
+import {
+  FAILURE_CARD_ACTIONS,
+  encodeFailureCardAction,
+  failureCardActionText,
+  failureCardButtonSpecs,
+  failureCardClaimNotice,
+  failureCardText,
+  failureProgressText,
+  isActionableFailure,
+  parseFailureCardPress,
+} from '../shared/failure-card.mjs';
 import { rememberConnectionTestTarget } from '../shared/connection-test.mjs';
 import {
   isModelCommand,
@@ -206,6 +217,11 @@ const COMPLETION_OBSERVATION_TTL_MS = 10 * 60_000;
 const MAX_OBSERVED_COMPLETION_SESSIONS = 100;
 const MAX_OBSERVED_COMPLETIONS_PER_SESSION = 50;
 const MAX_OBSERVED_COMPLETIONS = 500;
+/** A failure receipt stays actionable for as long as its commands make sense. */
+const FAILURE_CARD_ROUTE_TTL_MS = 12 * 60 * 60_000;
+const MAX_FAILURE_CARD_ROUTES = 200;
+/** A reaction handle for a replayed message: the original already finished. */
+const NOOP_REACTION = Object.freeze({ clear() {}, error() {}, success() {} });
 /** Collapse callback-flood notices instead of amplifying overload into more API calls. */
 const CARD_OVERLOAD_NOTICE_COOLDOWN_MS = 5_000;
 /** Cards should degrade promptly when one optional Host data source is slow. */
@@ -834,6 +850,13 @@ export class FeishuHarnessBridge {
   #queueCards = new ActionCardRegistry({ ttlMs: 12 * 60 * 60 * 1000 });
   /** nonce → { nonce, key, chatId, messageId, entry } */
   #queueCardRoutes = new Map();
+  /**
+   * Failure receipts (回复超时/未确认提交…): their own nonce registry and route
+   * table, so 重发/停止 stay attributable to exactly one failed message.
+   */
+  #failureCards = new ActionCardRegistry({ ttlMs: 12 * 60 * 60 * 1000 });
+  /** nonce → { nonce, key, chatId, messageId, failure, resendable, event, … } */
+  #failureCardRoutes = new Map();
   /** The bot's configured display name, when the runtime knows it. */
   #botName = null;
   /** notificationId → Set<nonce>, for the sibling-keyboard retirement (§4.6). */
@@ -1498,6 +1521,7 @@ export class FeishuHarnessBridge {
           messageId,
           processingReaction,
           error,
+          key,
         ))
         .finally(() => this.#acceptedMessageIds.delete(messageId));
       return processing;
@@ -1527,6 +1551,7 @@ export class FeishuHarnessBridge {
           messageId,
           processingReaction,
           error,
+          key,
         ))
         .finally(() => {
           this.#acceptedMessageIds.delete(messageId);
@@ -1544,6 +1569,7 @@ export class FeishuHarnessBridge {
           messageId,
           processingReaction,
           error,
+          key,
         ))
         .finally(() => this.#acceptedMessageIds.delete(messageId));
       return current;
@@ -1577,6 +1603,7 @@ export class FeishuHarnessBridge {
           messageId,
           processingReaction,
           error,
+          key,
         ))
         .finally(() => {
           this.#acceptedMessageIds.delete(messageId);
@@ -1651,6 +1678,7 @@ export class FeishuHarnessBridge {
               messageId,
               processingReaction,
               error,
+              key,
             );
           },
         )
@@ -1687,7 +1715,7 @@ export class FeishuHarnessBridge {
         entry, fields, chatId: event.message.chat_id, replyTo: messageId,
       }),
       onSteered: () => this.#finishReaction(messageId, processingReaction, 'DONE'),
-      onError: (error) => this.#handleMessageFailure(event, messageId, processingReaction, error),
+      onError: (error) => this.#handleMessageFailure(event, messageId, processingReaction, error, key),
     });
   }
 
@@ -1708,6 +1736,7 @@ export class FeishuHarnessBridge {
         messageId,
         processingReaction,
         error,
+        key,
       ))
       .finally(() => {
         this.#acceptedMessageIds.delete(messageId);
@@ -1788,6 +1817,7 @@ export class FeishuHarnessBridge {
           messageId,
           processingReaction,
           error,
+          key,
         ))
       : work;
     let current;
@@ -1823,7 +1853,7 @@ export class FeishuHarnessBridge {
     return failure;
   }
 
-  async #handleMessageFailure(event, messageId, processingReaction, error) {
+  async #handleMessageFailure(event, messageId, processingReaction, error, key = null) {
     if (error?.code === 'turn-stopped') {
       await this.#removeProcessingReaction(messageId, processingReaction);
       if (error?.batchInputMessage) {
@@ -1847,11 +1877,235 @@ export class FeishuHarnessBridge {
     const failureText = error?.batchInputMessage
       ? `${messageFailureText(failure)}\n\n${error.batchInputMessage}`
       : messageFailureText(failure);
+    // 可操作类失败（回复超时/未确认提交/瞬时故障）改成带按钮的卡片，用户不必
+    // 自己记命令；卡片发不出去时逐字回落到原来的纯文本回执，语义不变。
+    const presented = await this.#presentFailureCard({
+      event,
+      messageId,
+      key,
+      failure,
+      text: failureText,
+    });
+    if (presented) return;
     await this.#send(
       event.message.chat_id,
       failureText,
       { replyTo: event.message.message_id },
     ).catch(() => undefined);
+  }
+
+  /**
+   * Present one actionable failure as a card carrying 重发/任务过程/查看状态/停止.
+   *
+   * Returns false — never throws — whenever the card cannot be presented
+   * (ineligible failure code, no chat, no original message, a send failure), so
+   * the caller keeps sending the plain text receipt it always sent. The original
+   * inbound event is kept on the route: 重发 replays exactly that message through
+   * the normal pipeline, which is what makes a resend queue behind a running
+   * turn instead of starting a duplicate one.
+   */
+  async #presentFailureCard({ event, messageId, key, failure, text }) {
+    if (!isActionableFailure(failure)) return false;
+    const chatId = nonEmptyString(event?.message?.chat_id);
+    const inboundMessageId = nonEmptyString(event?.message?.message_id);
+    const conversationKey = nonEmptyString(key);
+    if (!chatId || !inboundMessageId || !conversationKey) return false;
+    // 原消息带图片/文件时不给「重发」：附件有自己的 TTL，重放会静默丢附件。
+    const resendable = !hasInboundImages(extractInboundMessage(event, this.#client, {
+      botNames: botNamesFor(event, this.#botOpenId),
+    })) && !hasInboundFiles(extractInboundMessage(event, this.#client, {
+      botNames: botNamesFor(event, this.#botOpenId),
+    }));
+    // 「可能仍在运行」= 这个会话还有后台延迟交付任务在等结果（MODEL_REPLY_TIMEOUT
+    // 在失败上抛前就已登记）。据此预告「重发会先排队」，而不是让人以为会并发
+    // 跑两份；查不到就不猜，按「立即重发」写。
+    let running = false;
+    try {
+      const pending = typeof this.#deferred.pendingFor === 'function'
+        ? await this.#deferred.pendingFor(conversationKey)
+        : [];
+      running = Array.isArray(pending) && pending.length > 0;
+    } catch (error) {
+      this.#logger.warn?.('[dsh-feishu] could not read pending background tasks for a failure receipt:',
+        error?.message ?? String(error));
+    }
+    let nonce;
+    try {
+      nonce = this.#failureCards.issue({
+        conversationKey: `failure:${conversationKey}:${inboundMessageId}`,
+        kind: 'failure',
+        supersede: false,
+        payload: {},
+      }).nonce;
+    } catch (error) {
+      this.#logger.warn?.('[dsh-feishu] could not issue a failure receipt card:',
+        error?.message ?? String(error));
+      return false;
+    }
+    const buttons = failureCardButtonSpecs(failure, { resendable }).map((button) => ({
+      label: button.label,
+      style: button.style,
+      kind: 'callback',
+      data: encodeFailureCardAction(nonce, button.action),
+    }));
+    let cardMessageId;
+    try {
+      cardMessageId = await this.#sendCard(chatId, notificationCard({
+        text: failureCardText(failure, { resendable, running }),
+        buttons,
+      }), { replyTo: inboundMessageId });
+    } catch (error) {
+      this.#failureCards.settle(nonce, ACTION_CARD_STATUS.REVOKED);
+      this.#logger.warn?.('[dsh-feishu] could not send a failure receipt card; sending text instead:',
+        error?.message ?? String(error));
+      return false;
+    }
+    const cardId = nonEmptyString(cardMessageId);
+    if (!cardId) {
+      this.#failureCards.settle(nonce, ACTION_CARD_STATUS.REVOKED);
+      return false;
+    }
+    this.#failureCardRoutes.set(nonce, {
+      nonce,
+      chatId,
+      messageId: cardId,
+      key: conversationKey,
+      failure,
+      resendable,
+      text,
+      event,
+      inboundMessageId,
+      // 重发用的是「这条消息还是原来那条」：记下原始入站 id，重复点按由
+      // registry 的首按领取挡住，不会重复提交。
+      createdAt: Date.now(),
+    });
+    this.#pruneFailureCards();
+    return true;
+  }
+
+  #pruneFailureCards() {
+    for (const [nonce, route] of this.#failureCardRoutes) {
+      if (route.createdAt + FAILURE_CARD_ROUTE_TTL_MS > Date.now()) continue;
+      this.#failureCards.settle(nonce, ACTION_CARD_STATUS.EXPIRED);
+      this.#failureCardRoutes.delete(nonce);
+    }
+    while (this.#failureCardRoutes.size > MAX_FAILURE_CARD_ROUTES) {
+      const oldest = this.#failureCardRoutes.keys().next().value;
+      if (oldest === undefined) break;
+      this.#failureCardRoutes.delete(oldest);
+    }
+  }
+
+  /**
+   * One failure-receipt press. The shared registry claims the first tap before
+   * the first `await`; every branch then re-checks live state and answers with
+   * an explicit text instead of failing silently.
+   */
+  async #handleFailureCardPress(event, { parsed, messageId, operatorOpenId }) {
+    const route = this.#failureCardRoutes.get(parsed.nonce) ?? null;
+    const chatId = route?.chatId
+      ?? nonEmptyString(event?.context?.open_chat_id)
+      ?? nonEmptyString(event?.open_chat_id)
+      ?? nonEmptyString(event?.chat_id);
+    const conversationType = route?.key?.startsWith('p2p:') ? 'direct'
+      : route?.key?.startsWith('group:') ? 'group' : null;
+    // 与排队回执同一口径：重发等价于「再发一条消息」，状态/停止等价于命令。
+    const isCommand = parsed.action === FAILURE_CARD_ACTIONS.STATUS
+      || parsed.action === FAILURE_CARD_ACTIONS.STOP;
+    const access = this.#accessPolicy
+      ? evaluateInboundAccess(this.#accessPolicy, {
+        conversationType,
+        senderIds: [operatorOpenId],
+        text: parsed.action === FAILURE_CARD_ACTIONS.STOP ? '/stop' : '/status',
+        isCommand,
+      })
+      : { allowed: true };
+    const notify = async (text) => {
+      if (!chatId || !text) return;
+      try {
+        await this.#send(chatId, text, { replyTo: messageId ?? route?.messageId ?? null });
+      } catch (error) {
+        this.#logger.error?.('[dsh-feishu] could not deliver a failure receipt notice:',
+          error?.message ?? String(error));
+      }
+    };
+    const claim = this.#failureCards.claim(parsed.nonce);
+    if (claim.status !== ACTION_CARD_STATUS.ACTIVE) {
+      await notify(failureCardClaimNotice(claim.status));
+      return {};
+    }
+    if (access.allowed === false) {
+      this.#failureCards.releaseClaim(parsed.nonce);
+      await notify(failureCardActionText(parsed.action, 'denied'));
+      return {};
+    }
+    if (!route) {
+      this.#failureCards.settle(parsed.nonce, ACTION_CARD_STATUS.STALE);
+      await notify(failureCardActionText(parsed.action, 'missing'));
+      return {};
+    }
+    try {
+      const action = parsed.action;
+      if (action === FAILURE_CARD_ACTIONS.RESEND) {
+        this.#failureCards.settle(parsed.nonce, ACTION_CARD_STATUS.RESOLVED);
+        if (!route.resendable) {
+          await notify(failureCardActionText(action, 'not-resendable', { resendable: false }));
+          return {};
+        }
+        const queued = this.#queues.has(route.key);
+        // 与普通入站完全同一条管线：忙就排队（并出排队回执），空闲就直接开始。
+        void this.#enqueueMessage(route.event, route.inboundMessageId, route.key, NOOP_REACTION, {
+          alreadyRecorded: true,
+        }).catch((error) => {
+          this.#logger.error?.('[dsh-feishu] failure receipt resend failed:',
+            error?.message ?? String(error));
+        });
+        await notify(failureCardActionText(action, queued ? 'queued' : 'started'));
+        return {};
+      }
+      if (action === FAILURE_CARD_ACTIONS.PROGRESS) {
+        this.#failureCards.settle(parsed.nonce, ACTION_CARD_STATUS.RESOLVED);
+        const pending = typeof this.#deferred.pendingFor === 'function'
+          ? (await this.#deferred.pendingFor(route.key)) ?? []
+          : [];
+        const attempts = pending.reduce((total, entry) => total
+          + (Number.isFinite(entry?.attempts) ? entry.attempts : 0), 0);
+        await notify(failureProgressText({
+          pending: pending.length,
+          since: Number.isFinite(pending[0]?.createdAt) ? pending[0].createdAt : null,
+          attempts,
+        }));
+        return {};
+      }
+      if (action === FAILURE_CARD_ACTIONS.STATUS) {
+        this.#failureCards.settle(parsed.nonce, ACTION_CARD_STATUS.RESOLVED);
+        await this.#showStatusText(route.key, chatId, messageId ?? route.messageId);
+        return {};
+      }
+      if (action === FAILURE_CARD_ACTIONS.STOP) {
+        this.#failureCards.settle(parsed.nonce, ACTION_CARD_STATUS.RESOLVED);
+        // 复用 /stop：先停前台回合，再回落到后台延迟交付任务，文案与命令一致。
+        const result = await runControlCommand('/stop', this.#harness, this.#state, route.key, {
+          signal: this.#signal,
+          control: { owner: this, key: route.key },
+          deferredDelivery: this.#deferred,
+        });
+        for (const reply of result?.messages ?? [result?.message]) {
+          if (reply) await notify(reply);
+        }
+        return {};
+      }
+      this.#failureCards.releaseClaim(parsed.nonce);
+      await notify(failureCardActionText(action, 'unknown-action'));
+      return {};
+    } catch (error) {
+      this.#failureCards.releaseClaim(parsed.nonce);
+      this.#logger.error?.('[dsh-feishu] failure receipt action failed:',
+        `action=${parsed.action}`, `key=${route.key}`,
+        `error=${error?.code ?? error?.message ?? String(error)}`);
+      await notify(failureCardActionText(parsed.action, 'error'));
+      return {};
+    }
   }
 
   async waitForIdle() {
@@ -3327,6 +3581,16 @@ export class FeishuHarnessBridge {
     if (queuePress) {
       return this.#handleQueueCardPress(event, {
         parsed: queuePress,
+        messageId,
+        operatorOpenId,
+      });
+    }
+    // 失败回执卡（fc1|<nonce>|<action>）：自带 nonce 注册表，与排队/通知卡同一
+    // 套「先领取再分派」的按压管线，不占用菜单卡路由容量。
+    const failurePress = parseFailureCardPress(event?.action?.value);
+    if (failurePress) {
+      return this.#handleFailureCardPress(event, {
+        parsed: failurePress,
         messageId,
         operatorOpenId,
       });

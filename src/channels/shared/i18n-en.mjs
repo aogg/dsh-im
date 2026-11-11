@@ -23,6 +23,7 @@ import matrix from './i18n-en/matrix.mjs';
 import office from './i18n-en/office.mjs';
 import email from './i18n-en/email.mjs';
 import queueNotice from './i18n-en/queue-notice.mjs';
+import failureCard from './i18n-en/failure-card.mjs';
 
 export const EN = Object.freeze(Object.assign(
   {},
@@ -46,4 +47,5 @@ export const EN = Object.freeze(Object.assign(
   office,
   email,
   queueNotice,
+  failureCard,
 ));

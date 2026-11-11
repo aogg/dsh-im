@@ -226,6 +226,21 @@ export function createDeferredDeliveryCoordinator({
         .map((entry) => enqueue(sessionId, () => process(entry.id, { urgent: true }))));
     },
     resume,
+    /**
+     * Read-only view of the pending background tasks of one conversation, used by
+     * the failure receipt's 「任务过程」 button: how many results are waiting and
+     * since when. Never throws and never starts work.
+     */
+    async pendingFor(key) {
+      if (!enabled || activeSignal.aborted) return [];
+      if (typeof key !== 'string' || !key) return [];
+      try {
+        return await registry.pendingForKey(key);
+      } catch (error) {
+        warn(error);
+        return [];
+      }
+    },
     async stop(key) {
       if (!enabled || activeSignal.aborted) return 'none';
       const entries = await registry.pendingForKey(key);

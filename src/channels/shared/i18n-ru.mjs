@@ -24,6 +24,7 @@ import matrix from './i18n-ru/matrix.mjs';
 import office from './i18n-ru/office.mjs';
 import email from './i18n-ru/email.mjs';
 import queueNotice from './i18n-ru/queue-notice.mjs';
+import failureCard from './i18n-ru/failure-card.mjs';
 
 export const RU = Object.freeze(Object.assign(
   {},
@@ -47,4 +48,5 @@ export const RU = Object.freeze(Object.assign(
   office,
   email,
   queueNotice,
+  failureCard,
 ));

@@ -97,13 +97,23 @@ function bridgeStatus() {
   };
 }
 
+/**
+ * A text-only Feishu client. Interactive content is recorded by its first card
+ * body element, so a receipt that now arrives as a card still shows up as the
+ * text it carries (and a text-only client never has to model button payloads).
+ */
 function textClient(sendText) {
   let sequence = 0;
+  const contentText = (content) => {
+    if (typeof content.text === 'string') return content.text;
+    const first = content?.body?.elements?.[0];
+    return typeof first?.content === 'string' ? first.content : '';
+  };
   return {
     im: { v1: { message: { create: async (request) => {
       const outgoing = {
         chatId: request.data.receive_id,
-        text: JSON.parse(request.data.content).text,
+        text: contentText(JSON.parse(request.data.content)),
       };
       await sendText(outgoing);
       sequence += 1;
