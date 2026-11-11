@@ -177,6 +177,9 @@ function useNotificationConfig({ account, rpcCall }) {
   });
   const [workspaces, setWorkspaces] = React.useState([]);
   const [directories, setDirectories] = React.useState([]);
+  // 「全部工作区」开关：纯增量布尔字段 all。每个保存都带上当前值，防止
+  // 另一个设置页的保存把它重置回 false（与 timeoutNotice 的防重置同一思路）。
+  const [allWorkspaces, setAllWorkspaces] = React.useState(false);
   const [selectedTargets, setSelectedTargets] = React.useState([]);
   const [targets, setTargets] = React.useState([]);
   const [catalog, setCatalog] = React.useState([]);
@@ -201,6 +204,7 @@ function useNotificationConfig({ account, rpcCall }) {
       setTimeoutNotice(timeoutNoticeOf(config));
       setWorkspaces(Array.isArray(config.workspaces) ? config.workspaces : []);
       setDirectories(Array.isArray(config.directories) ? config.directories : []);
+      setAllWorkspaces(config.all === true);
       setSelectedTargets(Array.isArray(config.targets) ? config.targets : []);
       setTargets(Array.isArray(settings?.targets) ? settings.targets : []);
       setCatalog(Array.isArray(listed) ? listed : []);
@@ -228,6 +232,9 @@ function useNotificationConfig({ account, rpcCall }) {
           events: next.events ?? events,
           workspaces: next.workspaces ?? workspaces,
           directories: next.directories ?? directories,
+          // all 随每一份 notification.set 文档提交：两个设置页共用这一条保存
+          // 链路，缺了它一次改事件/绑定就会把「全部工作区」重置回 false。
+          all: next.all ?? allWorkspaces,
           targets: next.targets ?? selectedTargets,
           // 超时阈值随每一份 notification.set 文档提交：两个设置页共用这一条
           // 保存链路，缺了它一次改绑定/勾选就会把自定义阈值重置回默认。
@@ -237,6 +244,7 @@ function useNotificationConfig({ account, rpcCall }) {
       if (next.events) setEvents(next.events);
       if (next.workspaces) setWorkspaces(next.workspaces);
       if (next.directories) setDirectories(next.directories);
+      if (next.all !== undefined) setAllWorkspaces(next.all);
       if (next.targets) setSelectedTargets(next.targets);
       if (next.timeoutNotice) setTimeoutNotice(next.timeoutNotice);
       setFeedback('已保存');
@@ -247,7 +255,7 @@ function useNotificationConfig({ account, rpcCall }) {
     }
   };
 
-  const states = { phase, error, load, events, timeoutNotice, workspaces, directories, selectedTargets, targets, catalog, saving, feedback, save };
+  const states = { phase, error, load, events, timeoutNotice, workspaces, directories, allWorkspaces, selectedTargets, targets, catalog, saving, feedback, save };
   // Each page re-renders on every state slot it reads.
   return states;
 }
@@ -413,9 +421,13 @@ export function NotificationSettingsPage({ account, rpcCall }) {
 }
 
 export function WorkspaceBindingSettingsPage({ account, rpcCall }) {
-  const { phase, error, load, workspaces, directories, catalog, saving, feedback, save } = useNotificationConfig({ account, rpcCall });
+  const { phase, error, load, workspaces, directories, allWorkspaces, catalog, saving, feedback, save } = useNotificationConfig({ account, rpcCall });
   const [directoryDraft, setDirectoryDraft] = React.useState('');
   const [workspaceDraft, setWorkspaceDraft] = React.useState('');
+
+  const toggleAllWorkspaces = (checked) => {
+    void save({ all: checked });
+  };
 
   const addWorkspace = () => {
     const path = workspaceDraft.trim();
@@ -460,6 +472,19 @@ export function WorkspaceBindingSettingsPage({ account, rpcCall }) {
       h('div', { className: 'dim-targetSummary' },
         h('div', { className: 'dim-targetTitle' }, h('strong', null, '绑定工作区')),
         h('p', null, '绑定后，这些工作区里新开的会话也会自动通知，不必再次配置。')),
+      // 「全部工作区」开关：勾上后无需逐条绑定——所有工作区（含 ssh:// 远端
+      // 与以后新建的）都发通知，IM 里也能切换到任意工作区。精确/文件夹列表
+      // 仍然可用，便于之后关掉开关时直接接管。
+      h('label', { className: 'dim-targetSessionSync' },
+        h('span', { className: 'dim-targetSessionSyncCopy' },
+          h('strong', null, '全部工作区'),
+          h('small', null, '绑定全部工作区：所有工作区（含以后新建的与 ssh:// 远端）都发通知，IM 里也可切换到任意工作区。')),
+        h(RowCheckbox, {
+          checked: allWorkspaces,
+          disabled: saving,
+          label: '全部工作区',
+          onChange: (event) => toggleAllWorkspaces(event.target.checked),
+        })),
       available.length > 0
         ? h('div', { className: 'dim-targetFormGrid' },
             h('label', { className: 'dim-targetField' },
@@ -510,7 +535,9 @@ export function WorkspaceBindingSettingsPage({ account, rpcCall }) {
           h('div', { className: 'dim-targetActions' },
             h(Button, { kind: 'danger', onClick: () => removeDirectory(path), disabled: saving }, '移除')))))
         : null,
-      workspaces.length === 0 && directories.length === 0
+      // 「全部工作区」关闭且两个列表都为空时才提示空态：勾上 all 已经是
+      // 一种有效绑定，不算「尚未绑定」。
+      !allWorkspaces && workspaces.length === 0 && directories.length === 0
         ? h('p', { className: 'dim-deliveryState' }, '尚未绑定任何工作区；未绑定时不会发送通知。')
         : null),
     feedback ? h('p', {

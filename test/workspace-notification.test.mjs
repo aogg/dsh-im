@@ -112,6 +112,59 @@ test('ssh:// directories cover remote workspaces without touching the local file
   assert.equal(workspaceMatchesBinding('sftp://win/D:/code/www/proj', { directories: ['ssh://win/D:/code/www'] }), false);
 });
 
+test('all:true matches every workspace, local and ssh:// alike; default stays exact', () => {
+  // all:true：两个列表为空也命中任意可归一化的非空 workspace（含以后新建的）。
+  assert.equal(workspaceMatchesBinding('/code/www/a', { all: true }), true);
+  assert.equal(workspaceMatchesBinding('/code/www/brand-new/nested', {
+    all: true, workspaces: [], directories: [],
+  }), true);
+  assert.equal(workspaceMatchesBinding('ssh://win/D:/code/www/proj', { all: true }), true);
+  assert.equal(workspaceMatchesBinding('ssh://linux/code/www/another', { all: true }), true);
+  // Windows 反斜杠与末尾分隔符归一化后同样命中。
+  assert.equal(workspaceMatchesBinding('ssh://win/D:\\code\\www\\proj', { all: true }), true);
+  assert.equal(workspaceMatchesBinding('/code/www/proj/', { all: true }), true);
+
+  // 缺省与显式 false：行为不变——空列表不命中任何路径。
+  assert.equal(workspaceMatchesBinding('/code/www/a', {}), false);
+  assert.equal(workspaceMatchesBinding('/code/www/a', { all: false }), false);
+  assert.equal(workspaceMatchesBinding('ssh://win/D:/code/www/proj', { all: false }), false);
+  // false 时不吞掉精确/目录匹配：原有口径原样保留。
+  assert.equal(workspaceMatchesBinding('/code/www/a', { all: false, workspaces: ['/code/www/a'] }), true);
+  assert.equal(workspaceMatchesBinding('/code/www/a/new', { all: false, directories: ['/code/www/a'] }), true);
+
+  // 不可归一化（空白）workspace 在 all:true 下也不命中。
+  assert.equal(workspaceMatchesBinding('   ', { all: true }), false);
+});
+
+test('notification config accepts the additive all switch, defaults false, rejects non-boolean', async () => {
+  const { path, workspace, store } = await storeWithBot();
+  // 缺省读回 false：存量文档不含该键不受影响。
+  const defaulted = await store.setNotification('bot-a', { events: {}, workspaces: [workspace] });
+  assert.equal(defaulted.all, false);
+
+  // 显式 true 持久化并跨实例重载读回 true。
+  const saved = await store.setNotification('bot-a', {
+    events: {}, all: true, workspaces: [], directories: [],
+  });
+  assert.equal(saved.all, true);
+  const document = JSON.parse(await readFile(path, 'utf8'));
+  assert.equal(document.version, CURRENT_DOCUMENT_VERSION, '纯增量键 all 不 bump 文档版本');
+  assert.equal(document.notifications['bot-a'].all, true);
+  const reloaded = new BotWorkspaceStore(path, { defaultWorkspace: workspace });
+  await reloaded.load();
+  assert.equal(reloaded.notificationFor('bot-a').all, true);
+
+  // 显式 false 合法。
+  const off = await store.setNotification('bot-a', { events: {}, all: false });
+  assert.equal(off.all, false);
+
+  // 非布尔整单拒绝：字符串、数字、null。
+  for (const bad of ['true', 1, null]) {
+    await assert.rejects(store.setNotification('bot-a', { events: {}, all: bad }),
+      undefined, `all=${JSON.stringify(bad)} 应被拒绝`);
+  }
+});
+
 function harness({
   workspace, delivered, workspaceEntries, targets = null, originTarget = null,
   actionProviders = null, notificationActions = null, logger = null,

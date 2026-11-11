@@ -56,10 +56,14 @@ function withinDirectory(path, directory) {
  * created under that folder later, without a second round of configuration.
  * Local directories match by filesystem path; `ssh://` directories match by
  * scheme-prefixed remote path prefix.
+ * `all` is the all-workspaces switch: when true, every well-formed workspace
+ * path matches — local and `ssh://` remote keys alike — including ones created
+ * later; an unnormalizable (empty) path still matches nothing.
  */
-export function workspaceMatchesBinding(workspace, { workspaces = [], directories = [] } = {}) {
+export function workspaceMatchesBinding(workspace, { all = false, workspaces = [], directories = [] } = {}) {
   const path = normalizeBindingPath(workspace);
   if (!path) return false;
+  if (all === true) return true;
   const exact = workspaces.map(normalizeBindingPath).filter(Boolean);
   if (exact.includes(path)) return true;
   return directories.map(normalizeBindingPath).filter(Boolean).some((directory) => (

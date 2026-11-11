@@ -268,6 +268,42 @@ test('notification bindings accept ssh:// remote entries exactly like the store'
   }
 });
 
+test('notification.set accepts the additive all switch and rejects non-boolean values', async () => {
+  const { service, calls } = serviceFixture();
+  service.setNotification = async (botId, config) => {
+    calls.push(config);
+    return { saved: true };
+  };
+  const handle = createDeliveryRpcHandler(service);
+  const events = { completed: true };
+  // all:true（两个列表为空）放行，并原样转发给 service。
+  const config = { events, all: true, workspaces: [], directories: [], targets: [] };
+  const accepted = await handle('notification.set', { botId: 'bot_one', config });
+  assert.equal(accepted.ok, true, 'all:true 应放行');
+  assert.deepEqual(calls.at(-1), config, '放行的配置原样转发给 service');
+
+  // 缺省键放行（存储层补 false）；显式 false 同样放行——RPC 与存储层同一口径。
+  assert.equal((await handle('notification.set', {
+    botId: 'bot_one',
+    config: { events },
+  })).ok, true);
+  assert.equal((await handle('notification.set', {
+    botId: 'bot_one',
+    config: { events, all: false },
+  })).ok, true);
+
+  // 非布尔整单拒绝：字符串、数字、null。
+  for (const bad of ['true', 1, null]) {
+    const rejected = await handle('notification.set', {
+      botId: 'bot_one',
+      config: { events, all: bad },
+    });
+    assert.equal(rejected.ok, false, `all=${JSON.stringify(bad)} 应整单拒绝`);
+    assert.equal(rejected.error.code, 'bad-request');
+  }
+  assert.equal(calls.length, 3, '被拒绝的请求不会触达 service');
+});
+
 test('notification.get accepts the bot ids the channels actually generate', async () => {
   const { service } = serviceFixture();
   service.getNotification = async (botId) => ({ botId, config: null, targets: [] });

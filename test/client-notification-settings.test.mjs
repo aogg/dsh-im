@@ -108,6 +108,8 @@ test('event notification tab renders the DSH startup checkbox and saves it addit
         },
         workspaces: [],
         directories: [],
+        // 事件保存携带当前 all（这里缺省 false），防重置。
+        all: false,
         targets: [],
         timeoutNotice: { main: [40], sub: [40] },
       },
@@ -199,6 +201,137 @@ test('the workspace binding tab accepts ssh:// folder entries', async (t) => {
   });
   assert.equal(calls.filter((call) => call.endpoint === 'notification.set').length, before,
     '相对路径不触发保存');
+});
+
+// ── 「全部工作区」开关（纯增量布尔字段 all）──────────────────────────────────
+
+function allWorkspacesCheckbox(root) {
+  return root.findAllByType('input')
+    .find((entry) => entry.props.type === 'checkbox' && entry.props['aria-label'] === '全部工作区');
+}
+
+test('the all-workspaces checkbox saves all:true once, unchecking saves all:false', async (t) => {
+  const calls = [];
+  const rpcCall = async (endpoint, payload) => {
+    calls.push({ endpoint, payload });
+    if (endpoint === 'notification.get') {
+      return {
+        ok: true,
+        value: { config: { events: {}, workspaces: [], directories: [], targets: [] }, targets: [] },
+      };
+    }
+    if (endpoint === 'workspace.list') return { ok: true, value: [] };
+    return { ok: true, value: {} };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(WorkspaceBindingSettingsPage, {
+      account: { botId: 'bot_all_workspaces_ui' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+
+  // 勾选行在「绑定工作区」区块内：标签 + 说明文案 + 未勾选。
+  assert.ok(renderer.root.findAllByType('strong').some((entry) => textOf(entry) === '全部工作区'),
+    '渲染「全部工作区」标签');
+  assert.ok(renderer.root.findAllByType('small').map(textOf).some((hint) => hint.includes('ssh:// 远端')),
+    '说明文案覆盖 ssh:// 远端与以后新建的工作区');
+  let checkbox = allWorkspacesCheckbox(renderer.root);
+  assert.ok(checkbox, '渲染「全部工作区」勾选');
+  assert.equal(checkbox.props.checked, false);
+  assert.equal(checkbox.props.disabled, false);
+
+  // 勾选 → 一次 notification.set，payload 带 all:true。
+  await act(async () => {
+    checkbox.props.onChange({ target: { checked: true } });
+    await flush();
+  });
+  const savedOn = calls.filter((call) => call.endpoint === 'notification.set');
+  assert.equal(savedOn.length, 1, '勾选只发一次保存请求');
+  assert.equal(savedOn[0].payload.config.all, true);
+  checkbox = allWorkspacesCheckbox(renderer.root);
+  assert.equal(checkbox.props.checked, true, '保存成功后勾选状态回写');
+  assert.equal(checkbox.props.disabled, false);
+
+  // all:true 时两个列表为空也不算「尚未绑定」：空态提示不再渲染。
+  assert.deepEqual(
+    renderer.root.findAllByType('p').map(textOf).filter((text) => text.includes('尚未绑定任何工作区')),
+    [],
+  );
+
+  // all:true 时精确/文件夹列表仍可管理：加一个文件夹，保存继续携带 all:true。
+  const input = renderer.root.findByProps({ spellCheck: false });
+  await act(async () => {
+    input.props.onChange({ target: { value: '/code/www/my' } });
+    await flush();
+  });
+  await act(async () => {
+    renderer.root.findByProps({ children: '添加文件夹' }).props.onClick();
+    await flush();
+  });
+  const folderSave = calls.filter((call) => call.endpoint === 'notification.set').at(-1);
+  assert.deepEqual(folderSave.payload.config.directories, ['/code/www/my']);
+  assert.equal(folderSave.payload.config.all, true, '加文件夹的保存不重置 all');
+
+  // 取消勾选 → 一次 notification.set，payload 带 all:false。
+  await act(async () => {
+    allWorkspacesCheckbox(renderer.root).props.onChange({ target: { checked: false } });
+    await flush();
+  });
+  const savedOff = calls.filter((call) => call.endpoint === 'notification.set').at(-1);
+  assert.equal(savedOff.payload.config.all, false);
+  assert.equal(allWorkspacesCheckbox(renderer.root).props.checked, false);
+  // all 关闭且列表还有一条文件夹：空态依旧不出现。
+  assert.deepEqual(
+    renderer.root.findAllByType('p').map(textOf).filter((text) => text.includes('尚未绑定任何工作区')),
+    [],
+  );
+
+  // 移除文件夹后列表全空且 all 关闭：空态提示恢复。
+  await act(async () => {
+    renderer.root.findByProps({ children: '移除' }).props.onClick();
+    await flush();
+  });
+  assert.deepEqual(
+    renderer.root.findAllByType('p').map(textOf).filter((text) => text.includes('尚未绑定任何工作区')),
+    ['尚未绑定任何工作区；未绑定时不会发送通知。'],
+  );
+});
+
+test('an event save keeps the configured all switch instead of resetting it', async (t) => {
+  const calls = [];
+  const rpcCall = async (endpoint, payload) => {
+    calls.push({ endpoint, payload });
+    if (endpoint === 'notification.get') {
+      return { ok: true, value: { config: { events: {}, all: true, targets: [] }, targets: [] } };
+    }
+    return { ok: true, value: {} };
+  };
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(NotificationSettingsPage, {
+      account: { botId: 'bot_keep_all_ui' },
+      rpcCall,
+    }));
+    await flush();
+  });
+  t.after(async () => {
+    await act(async () => { renderer.unmount(); await flush(); });
+  });
+
+  // 勾事件触发的保存：all 随文档提交且保持 true，不被重置。
+  await act(async () => {
+    eventCheckboxes(renderer.root).find((entry) => entry.props['aria-label'] === '任务完成')
+      .props.onChange({ target: { checked: true } });
+    await flush();
+  });
+  const saved = calls.find((call) => call.endpoint === 'notification.set');
+  assert.equal(saved.payload.config.events.completed, true);
+  assert.equal(saved.payload.config.all, true, '勾事件的保存携带当前 all');
 });
 
 test('startup option strings exist in both the English and Russian dictionaries', () => {
@@ -883,4 +1016,15 @@ test('the select-all and bot-self strings exist in the English and Russian dicti
   );
   // 全选按钮本身的文字复用既有词条。
   assert.equal(en['全选'], 'Select all');
+  // 「全部工作区」开关的两个新增词条。
+  assert.equal(en['全部工作区'], 'All workspaces');
+  assert.equal(RU['全部工作区'], 'Все рабочие области');
+  assert.equal(
+    en['绑定全部工作区：所有工作区（含以后新建的与 ssh:// 远端）都发通知，IM 里也可切换到任意工作区。'],
+    'Bind every workspace: notifications cover all workspaces (including ssh:// remotes and ones created later), and the bot can switch to any workspace in IM.',
+  );
+  assert.equal(
+    RU['绑定全部工作区：所有工作区（含以后新建的与 ssh:// 远端）都发通知，IM 里也可切换到任意工作区。'],
+    'Привязать все рабочие области: уведомления охватывают все области (включая ssh://-удалённые и созданные позже), и в IM бот может переключаться на любую из них.',
+  );
 });

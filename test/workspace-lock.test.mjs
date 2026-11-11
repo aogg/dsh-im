@@ -48,6 +48,22 @@ test('setWorkspace locks a bot without a notification binding to the default wor
   });
 });
 
+test('all:true alone unlocks the workspace switch without any list entry', async (t) => {
+  const { store, defaultWorkspace, driftedWorkspace } = await fixture(t);
+  await store.ensure('bot_all');
+  // 只配 all:true（两个列表为空）也算有效绑定：IM 工作区切换解锁。
+  await store.setNotification('bot_all', { events: {}, all: true, workspaces: [], directories: [] });
+  assert.equal(await store.setWorkspace('bot_all', driftedWorkspace), driftedWorkspace);
+
+  // 关掉开关后重新上锁；指回默认目录仍允许（等价一次归位）。
+  await store.setNotification('bot_all', { events: {}, all: false });
+  await assert.rejects(store.setWorkspace('bot_all', driftedWorkspace), {
+    code: 'workspace-locked-ungrouped',
+    message: LOCKED_MESSAGE,
+  });
+  assert.equal(await store.setWorkspace('bot_all', defaultWorkspace), defaultWorkspace);
+});
+
 test('conversation workspace overrides honour the same lock', async (t) => {
   const { store, defaultWorkspace, driftedWorkspace } = await fixture(t);
   await store.ensure('bot_conv');

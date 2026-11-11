@@ -381,9 +381,15 @@ function normalizeNotificationConfig(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     throw invalidWorkspaceConfig('notification', 'invalid-notification');
   }
-  const allowed = new Set(['events', 'workspaces', 'directories', 'targets', 'timeoutNotice']);
+  // `all` 是纯增量布尔键（与 shutdown/crash 先例一致，不 bump 文档版本）：
+  // 勾上后该机器人通知覆盖所有工作区（含 ssh:// 远端与以后新建的），
+  // 且 IM 工作区切换解锁——见 hasNotificationBinding。
+  const allowed = new Set(['events', 'workspaces', 'directories', 'targets', 'timeoutNotice', 'all']);
   if (Object.keys(value).some((key) => !allowed.has(key))) {
     throw invalidWorkspaceConfig('notification', 'invalid-notification');
+  }
+  if (value.all !== undefined && typeof value.all !== 'boolean') {
+    throw invalidWorkspaceConfig('notification.all', 'invalid-notification');
   }
   const events = value.events ?? {};
   if (!events || typeof events !== 'object' || Array.isArray(events)) {
@@ -409,6 +415,8 @@ function normalizeNotificationConfig(value) {
     directories: normalizeNotificationPaths(value.directories, 'notification.directories'),
     targets,
     timeoutNotice: normalizeTimeoutNotice(value.timeoutNotice),
+    // 只接受布尔，缺省读回 false：存量文档不含该键也不受影响。
+    all: value.all === true,
   };
 }
 
@@ -1228,14 +1236,15 @@ export class BotWorkspaceStore {
   }
 
   /**
-   * Whether `botId` binds at least one workspace (exact or folder). Only a bot
-   * with a binding may offer the workspace switcher in its IM assistant center.
+   * Whether `botId` binds at least one workspace (exact or folder), or flipped
+   * the all-workspaces switch. Only a bot with a binding may offer the
+   * workspace switcher in its IM assistant center.
    */
   hasNotificationBinding(botId) {
     const id = botIdOf(botId);
     const config = this.#notifications[id];
     return Boolean(config)
-      && (config.workspaces.length > 0 || config.directories.length > 0);
+      && (config.all === true || config.workspaces.length > 0 || config.directories.length > 0);
   }
 
   async setNotification(botId, config) {

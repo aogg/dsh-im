@@ -117,9 +117,11 @@ function validNotificationBinding(value) {
 function validNotificationConfig(value) {
   if (!isRecord(value)) return false;
   const keys = Object.keys(value);
-  // 事件键与 timeoutNotice 与存储层 normalizeNotificationConfig 的 allowed set
-  // 保持同一份口径（shutdown/crash/timeout 为纯增量事件键）。
-  if (keys.some((key) => !['events', 'workspaces', 'directories', 'targets', 'timeoutNotice'].includes(key))) return false;
+  // 事件键、all 与 timeoutNotice 与存储层 normalizeNotificationConfig 的
+  // allowed set 保持同一份口径（shutdown/crash/timeout/all 为纯增量键）。
+  if (keys.some((key) => !['events', 'workspaces', 'directories', 'targets', 'timeoutNotice', 'all'].includes(key))) return false;
+  // 全部工作区开关只接受布尔；缺省键由存储层补 false。
+  if (value.all !== undefined && typeof value.all !== 'boolean') return false;
   const events = value.events;
   if (!isRecord(events) || Object.keys(events).some((key) => ![
     'completed', 'failed', 'question', 'startup', 'shutdown', 'crash', 'timeout',

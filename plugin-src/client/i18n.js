@@ -213,6 +213,8 @@ const EN = Object.freeze({
   '添加文件夹': 'Add folder',
   '精确绑定': 'Exact binding',
   '文件夹绑定：其下所有工作区': 'Folder binding: every workspace under it',
+  '全部工作区': 'All workspaces',
+  '绑定全部工作区：所有工作区（含以后新建的与 ssh:// 远端）都发通知，IM 里也可切换到任意工作区。': 'Bind every workspace: notifications cover all workspaces (including ssh:// remotes and ones created later), and the bot can switch to any workspace in IM.',
   '尚未绑定任何工作区；未绑定时不会发送通知。': 'No workspace bound yet; notifications stay off until one is bound.',
   '接收目标': 'Recipients',
   '全选接收目标': 'Select all recipients',
