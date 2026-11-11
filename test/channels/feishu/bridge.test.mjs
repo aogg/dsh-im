@@ -7163,14 +7163,17 @@ test('clicking the models sentinel opens the model card centered on the remember
     logger: { warn() {}, error() {} },
   });
 
-  // 菜单卡：记忆模型被置顶，收起态显示 ✓ + 第 1 项，末尾挂「更多」哨兵。
+  // 菜单卡：窗口平移到记忆模型所在位置、保持 /models 顺序，序号是该模型在全量
+  // 列表里的绝对序号（46），末尾挂「更多」哨兵。
   await bridge.accept(event('chain-menu-1', '/m', { senderOpenId: 'ou_owner' }));
   await bridge.waitForIdle();
   const menu = cards(sent)[0].content;
   const menuPick = selectsFromCard(menu).find((select) => select.name === 'model_pick');
-  assert.equal(menuPick.options[0].value, 'cli-proxy-api-goods/gs/glm-5.3-flash');
-  assert.equal(menuPick.options[0].text.content, '✓ Goods - GLM 5.3 Flash');
-  assert.equal(menuPick.initial_index, 1);
+  assert.equal(menuPick.options[0].value, 'cli-proxy-api-all/all-22');
+  assert.equal(menuPick.options[0].text.content, '23. All Models - All 22');
+  assert.equal(menuPick.options[23].value, 'cli-proxy-api-goods/gs/glm-5.3-flash');
+  assert.equal(menuPick.options[23].text.content, '46. ✓ Goods - GLM 5.3 Flash');
+  assert.equal(menuPick.initial_index, 24);
   assert.equal(menuPick.options.at(-1).value, MENU_MORE_SENTINELS.models);
 
   // 点击哨兵 → 转成 models 动作 → 模型卡仍按记忆模型开窗居中 + ✓。
@@ -14783,7 +14786,7 @@ test('the assistant center locates the menu dropdown and the model card at the r
   await bridge.waitForIdle();
   const menuPick = selectsFromCard(sent.at(-1).content).find((select) => select.name === 'model_pick');
   assert.equal(menuPick.initial_index, 2, 'the dropdown preselects the remembered model');
-  assert.equal(menuPick.options[menuPick.initial_index - 1].text.content, '✓ Provider - Model B');
+  assert.equal(menuPick.options[menuPick.initial_index - 1].text.content, '2. ✓ Provider - Model B');
 
   // 模型卡：卡片动作把模型卡原地 patch 到菜单卡上（chat_id 路由），
   // 当前模型行与下拉 ✓ 都按记忆 B 走（而非会话当前 A）。
@@ -14802,7 +14805,7 @@ test('the assistant center locates the menu dropdown and the model card at the r
   await bridge.waitForIdle();
   const fallbackMenu = selectsFromCard(sent.at(-1).content).find((select) => select.name === 'model_pick');
   assert.equal(fallbackMenu.initial_index, 1);
-  assert.equal(fallbackMenu.options[0].text.content, '✓ Provider - Model A');
+  assert.equal(fallbackMenu.options[0].text.content, '1. ✓ Provider - Model A');
 
   // 记忆读取失败：静默回退目录现状，卡片照常渲染、绝不抛出。
   rememberError = new Error('private-memory-store-offline');

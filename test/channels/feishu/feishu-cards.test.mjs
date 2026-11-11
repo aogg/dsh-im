@@ -977,22 +977,27 @@ function productionLikeModelCatalog(current) {
 const modelPick = (ctx) => selects(JSON.parse(menuCard({ modelCatalog: ctx })))
   .find((select) => select.name === 'model_pick');
 
-test('model picker pins the remembered model on top while the window cut it off', () => {
-  // 线上形状：记忆模型 gs/glm-5.3-flash 排在 goods 组首位，全量第 46 位
-  // （0-based 45），永远进不了前 29 项的窗口 → 必须置顶，收起态才能显示选中项。
+test('model picker keeps the /models order and numbering while the window follows the current model', () => {
+  // 线上形状：记忆模型 gs/glm-5.3-flash 是全量第 46 个（0-based 45）。窗口不再把
+  // 它置顶（置顶会让「下拉第 N 项」和「/models 第 N 个」不是同一个模型），
+  // 改为以它为中心平移窗口，顺序与绝对序号都保持 /models 的口径。
   const pick = modelPick(productionLikeModelCatalog({
     provider: 'cli-proxy-api-goods', model: 'gs/glm-5.3-flash',
   }));
   assert.equal(pick.options.length, FEISHU_SELECT_MAX_OPTIONS, '29 models + 1 sentinel');
-  // 置顶后当前模型在第 1 项，带 ✓ 前缀，initial_index 命中。
-  assert.equal(pick.options[0].value, 'cli-proxy-api-goods/gs/glm-5.3-flash');
-  assert.equal(pick.options[0].text.content, '✓ Goods - GLM 5.3 Flash');
-  assert.equal(pick.initial_index, 1, 'initial_index must hit the pinned current model');
-  // 其余 28 个保持原序（全量第 1–28 个），置顶重排不增减条目。
-  assert.deepEqual(pick.options.slice(1, 29).map((option) => option.value),
-    Array.from({ length: 28 }, (_, index) => `cli-proxy-api-all/all-${index}`));
+  // 窗口居中后 clamp 到末窗：起点 = 51 − 29 = 22（0-based），即全量第 23 个起。
+  assert.equal(pick.options[0].value, 'cli-proxy-api-all/all-22');
+  assert.equal(pick.options[0].text.content, '23. All Models - All 22');
+  // 当前模型落在窗口内它自己的位置（第 24 项），序号与 /models 一致，带 ✓。
+  const currentSlot = pick.options.findIndex((option) => option.value === 'cli-proxy-api-goods/gs/glm-5.3-flash');
+  assert.equal(currentSlot, 23, '当前模型停在自己的序号位置，顺序未被改写');
+  assert.equal(pick.options[currentSlot].text.content, '46. ✓ Goods - GLM 5.3 Flash');
+  assert.equal(pick.initial_index, currentSlot + 1, 'initial_index must hit the current model');
+  // 序号严格递增且与全量位置对应：不会出现「下拉第 1 项却是第 31 个模型」的错觉。
+  const numbers = pick.options.slice(0, -1).map((option) => Number.parseInt(option.text.content, 10));
+  assert.deepEqual(numbers, Array.from({ length: 29 }, (_, index) => index + 23));
+  // 尾部哨兵只负责把剩下的 22 个模型交给完整列表卡。
   assert.equal(pick.options.at(-1).value, MENU_MORE_SENTINELS.models);
-  // 哨兵文案的隐藏数随置顶照算：51 − 29 = 22。
   assert.match(pick.options.at(-1).text.content, /共 22 项/u);
   // 推理等级下拉仍按全量 flat 解析当前模型，不受置顶影响。
   const reasoning = selects(JSON.parse(menuCard({
@@ -1005,14 +1010,14 @@ test('model picker pins the remembered model on top while the window cut it off'
 });
 
 test('model picker keeps the original order while the current model is inside the window', () => {
-  // 窗口内第 2 位：不重排，✓ 与 initial_index 都落在第 2 项。
+  // 窗口内第 2 位：窗口起点仍是第 1 个，✓ 与 initial_index 都落在第 2 项。
   const second = modelPick(productionLikeModelCatalog({
     provider: 'cli-proxy-api-all', model: 'all-1',
   }));
   assert.equal(second.options.length, FEISHU_SELECT_MAX_OPTIONS);
-  assert.equal(second.options[0].text.content.startsWith('✓'), false);
+  assert.equal(second.options[0].text.content, '1. All Models - All 0');
   assert.equal(second.options[1].value, 'cli-proxy-api-all/all-1');
-  assert.equal(second.options[1].text.content, '✓ All Models - All 1');
+  assert.equal(second.options[1].text.content, '2. ✓ All Models - All 1');
   assert.equal(second.initial_index, 2);
   assert.deepEqual(second.options.slice(0, 29).map((option) => option.value),
     Array.from({ length: 29 }, (_, index) => `cli-proxy-api-all/all-${index}`),
@@ -1024,7 +1029,7 @@ test('model picker keeps the original order while the current model is inside th
   }));
   assert.equal(lastSlot.options.length, FEISHU_SELECT_MAX_OPTIONS);
   assert.equal(lastSlot.options[28].value, 'cli-proxy-api-all/all-28');
-  assert.equal(lastSlot.options[28].text.content, '✓ All Models - All 28');
+  assert.equal(lastSlot.options[28].text.content, '29. ✓ All Models - All 28');
   assert.equal(lastSlot.initial_index, 29, 'the boundary item is the last window slot');
   assert.deepEqual(lastSlot.options.slice(0, 29).map((option) => option.value),
     Array.from({ length: 29 }, (_, index) => `cli-proxy-api-all/all-${index}`),

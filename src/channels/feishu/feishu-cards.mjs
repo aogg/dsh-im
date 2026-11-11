@@ -135,6 +135,30 @@ function selectWindow(items, reservedBefore = 0) {
   };
 }
 
+/**
+ * 模型下拉的窗口：把「当前（记忆）模型」所在位置放进窗口，但保持目录原序与
+ * 绝对序号不变。`selectWindow` 的默认窗口始终从第 1 项开始，当前模型在窗口外
+ * 时收起态只能显示占位文案；这里改成以当前模型为中心平移窗口（与模型列表卡
+ * 的居中口径一致），序号仍是 /models 里的序号。
+ */
+function selectModelWindow(items, currentId) {
+  const capacity = FEISHU_SELECT_MAX_OPTIONS;
+  const total = items.length;
+  const hasMore = total > capacity;
+  const windowSize = hasMore ? capacity - 1 : capacity;
+  if (windowSize <= 0 || total <= windowSize) {
+    return { options: items, hidden: 0 };
+  }
+  const anchor = typeof currentId === 'string'
+    ? items.findIndex((item) => item.id === currentId)
+    : -1;
+  let start = 0;
+  if (anchor >= windowSize) {
+    start = Math.min(Math.max(0, anchor - Math.floor(windowSize / 2)), total - windowSize);
+  }
+  return { options: items.slice(start, start + windowSize), hidden: total - windowSize };
+}
+
 /** 「更多」哨兵选项：点击后由 bridge 转成对应列表卡动作，value 见 MENU_MORE_SENTINELS。 */
 function moreOption(sentinel, hidden) {
   return {
@@ -425,38 +449,27 @@ export function menuCard(ctx) {
   const groups = Array.isArray(modelCatalog?.groups) ? modelCatalog.groups : [];
   const curModel = modelCatalog?.current;
   const curModelId = curModel ? `${curModel.provider}/${curModel.model}` : null;
-  const flat = [];
-  for (const group of groups) {
-    for (const model of (group.models || [])) {
-      flat.push({
-        id: `${group.id}/${model.id}`,
-        name: `${group.name} - ${model.name}`,
-        reasoning: model.reasoning,
-      });
-    }
-  }
+  // 顺序与序号完全来自 modelCatalogEntries（= /models 的打印顺序）：下拉里
+  // 第 N 项就是 /models 里的第 N 个模型，`/model N` 也切到同一个。
+  const flat = modelCatalogEntries({ groups }).map((entry, index) => ({
+    id: entry.id,
+    number: index + 1,
+    name: `${entry.group.name} - ${entry.model.name}`,
+    reasoning: entry.model.reasoning,
+  }));
   let modelDropdown = null;
   let reasoningDropdown = null;
   if (flat.length > 1) {
-    // Keep the compact menu within Feishu select limits; hidden models stay
-    // reachable via the trailing "more" sentinel that opens the dedicated
-    // model card with the complete catalog.
-    let { options: windowModels, hidden: hiddenModels } = selectWindow(flat);
-    // 当前（记忆）模型落在窗口外时把它置顶，收起态才能显示默认选中项（与会话/
-    // 工作区下拉同一保位思路）：线上目录第一个 provider 就可能挂几十个模型，
-    // select 只保留前 FEISHU_SELECT_MAX_OPTIONS-1+哨兵项，不置顶则
-    // initial_index 落空、下拉只剩「切换模型」占位文本。目录 id 组成是
-    // `${group.id}/${model.id}`，而目录的 group.id 就是 provider id，所以
-    // 命中失败只有「窗口裁剪」一种原因。已在窗口内时保持原序不动。
-    if (curModelId && flat.some((opt) => opt.id === curModelId)
-      && !windowModels.some((opt) => opt.id === curModelId)) {
-      ({ options: windowModels, hidden: hiddenModels } = selectWindow([
-        flat.find((opt) => opt.id === curModelId),
-        ...flat.filter((opt) => opt.id !== curModelId),
-      ]));
-    }
+    // 飞书 select 有选项上限：窗口按当前（记忆）模型所在位置平移，绝不打乱
+    // 顺序——一旦把当前模型置顶，下拉的第 N 项就与 /models 的第 N 个不再是同一
+    // 个模型，用户按 /models 的序号切换就会切错。隐藏项仍由尾部「更多」哨兵
+    // 打开完整模型列表卡。
+    const { options: windowModels, hidden: hiddenModels } = selectModelWindow(flat, curModelId);
     const setModelOptions = windowModels.map((opt) => ({
-      text: { tag: 'plain_text', content: `${opt.id === curModelId ? '✓ ' : ''}${opt.name}` },
+      text: {
+        tag: 'plain_text',
+        content: `${opt.number}. ${opt.id === curModelId ? '✓ ' : ''}${opt.name}`,
+      },
       value: opt.id,
     }));
     if (hiddenModels > 0) {
@@ -775,11 +788,14 @@ export function modelCard(catalog, { offset } = {}) {
       elements.push({ tag: 'div', text: markdown(t('当前模型不在本页：{model}', { model: currentId })) });
     }
     // Bound the Markdown and the picker together, so a large catalog does not
-    // produce an oversized card or silently hide selectable entries.
+    // produce an oversized card or silently hide selectable entries. 每行带
+    // /models 的绝对序号：菜单下拉、模型卡与 /models 三处序号一致，用户按
+    // 看到的序号发 /model <序号> 就能切到同一个模型。
     for (const group of groups) {
-      const modelLines = visibleModels.filter((entry) => entry.group === group).map(({ id }) => (
-        `${id}${id === currentId ? ' ✓' : ''}`
-      ));
+      const modelLines = visibleModels.filter((entry) => entry.group === group).map(({ id }) => {
+        const number = allModels.findIndex((candidate) => candidate.id === id) + 1;
+        return `${number}. ${id}${id === currentId ? ' ✓' : ''}`;
+      });
       if (modelLines.length) elements.push(
         { tag: 'div', text: markdown(`**${group.name}**\n${modelLines.join('\n')}`) },
       );

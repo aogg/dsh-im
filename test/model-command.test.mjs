@@ -1149,3 +1149,100 @@ test('runModelCommand awaits persistBotModel and leaves fault tolerance to the c
   assert.deepEqual(observed, { provider: 'deepseek-official', model: 'deepseek-v4-pro' });
   assert.doesNotMatch(result.message, /模型已切换为/);
 });
+
+// ── 序号口径：/models 打印的第 N 个 = /model N 切到的那个 ──────────────────
+//
+// 现场：助手中心下拉与 /models 看到的列表不一样，且 `/model 1` 切不成功。
+// 这里把「打印」与「回查」钉死在同一份扁平列表上，并让序号输入容忍用户实际会
+// 打出来的形态（手机输入法的全角数字、带 # 或句点的复制样式）。
+
+test('/models 的每个序号都能被 /model <序号> 切到同一个模型', async () => {
+  const listing = fixture({ globalCatalog: CATALOG });
+  const listed = await runModelCommand('/models', listing.harness, listing.state, 'direct:one');
+  const numbered = listed.message
+    .split('\n')
+    .map((line) => /^(\d+)\. (\S+)/u.exec(line))
+    .filter(Boolean)
+    .map(([, number, id]) => ({ number: Number(number), id }));
+  // 打印口径：组顺序 + 组内顺序，从 1 连续编号（不含「以下模型提供方暂时不可用」）。
+  assert.deepEqual(numbered, [
+    { number: 1, id: 'deepseek-official/deepseek-v4-flash' },
+    { number: 2, id: 'deepseek-official/deepseek-v4-pro' },
+    { number: 3, id: 'openrouter/anthropic/claude-sonnet-4' },
+  ]);
+
+  for (const { number, id } of numbered) {
+    const { calls, harness, state } = fixture({ globalCatalog: CATALOG });
+    const switched = await runModelCommand(`/model ${number}`, harness, state, 'direct:one');
+    assert.match(switched.message, /模型已切换为/u, `序号 ${number} 必须切换成功`);
+    assert.match(switched.message, new RegExp(id.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')));
+    const [provider, ...rest] = id.split('/');
+    assert.deepEqual(calls.find(([name]) => name === 'selectModel')?.[2], {
+      provider,
+      model: rest.join('/'),
+    });
+  }
+});
+
+test('/model 序号接受全角数字、前导 # 和复制粘贴里的尾随标点', async () => {
+  const cases = [
+    ['１', 'deepseek-official/deepseek-v4-flash'],
+    ['＃2', 'deepseek-official/deepseek-v4-pro'],
+    ['#3', 'openrouter/anthropic/claude-sonnet-4'],
+    ['2.', 'deepseek-official/deepseek-v4-pro'],
+    ['3、', 'openrouter/anthropic/claude-sonnet-4'],
+    ['1：', 'deepseek-official/deepseek-v4-flash'],
+  ];
+  for (const [requested, expected] of cases) {
+    const { harness, state } = fixture({ globalCatalog: CATALOG });
+    const result = await runModelCommand(`/model ${requested}`, harness, state, 'direct:one');
+    assert.match(result.message, /模型已切换为/u, `输入 ${requested} 应被当作序号`);
+    assert.match(result.message, new RegExp(expected.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')));
+  }
+  // 非数字仍然按模型 id / 用法处理：不会因为归一化把任意输入当成序号。
+  const pasted = fixture({ globalCatalog: CATALOG });
+  const copied = await runModelCommand(
+    '/model deepseek-official', pasted.harness, pasted.state, 'direct:one',
+  );
+  assert.match(copied.message, /用法：/u);
+});
+
+test('/model 序号越界时告诉用户当前一共有几个模型', async () => {
+  const { calls, harness, state } = fixture({ globalCatalog: CATALOG });
+  const result = await runModelCommand('/model 9', harness, state, 'direct:one');
+  assert.match(result.message, /模型序号无效：9/u);
+  assert.match(result.message, /当前可用模型共 3 个/u);
+  assert.equal(calls.some(([name]) => name === 'selectModel'), false);
+});
+
+test('一次成功的切换不会被 selectModel 省略的 reasoningEffort 误判为失败', async () => {
+  // selectModel 只回 { provider, model }（思考等级由模型/Provider 决定），
+  // 而 models.current 读回会补全 reasoningEffort。旧口径逐字段比较两次 RPC
+  // 的答复，于是把这次成功切换报成「模型切换失败」，用户看到的就是「切不成功」。
+  const { harness, state } = fixture({
+    initialSessionId: 'session-one',
+    sessionCatalog: reasoningSessionCatalog(),
+    selectionResult: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+    selectionReadback: {
+      provider: 'deepseek-official',
+      model: 'deepseek-v4-pro',
+      reasoningEffort: 'medium',
+    },
+  });
+  const result = await runModelCommand('/model 2', harness, state, 'direct:one');
+  assert.match(result.message, /模型已切换为/u);
+  assert.match(result.message, /deepseek-official\/deepseek-v4-pro/u);
+  assert.doesNotMatch(result.message, /模型切换失败/u);
+});
+
+test('切换后如果生效的是另一个模型，仍然报失败（不放松确认）', async () => {
+  const { harness, state } = fixture({
+    initialSessionId: 'session-one',
+    sessionCatalog: reasoningSessionCatalog(),
+    selectionResult: { provider: 'deepseek-official', model: 'deepseek-v4-pro' },
+    selectionReadback: { provider: 'deepseek-official', model: 'deepseek-v4-flash' },
+  });
+  const result = await runModelCommand('/model 2', harness, state, 'direct:one');
+  assert.match(result.message, /模型切换失败/u);
+  assert.match(result.message, /当前模型： deepseek-official\/deepseek-v4-flash/u);
+});

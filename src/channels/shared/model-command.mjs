@@ -193,23 +193,57 @@ function matchingModel(catalog, requested) {
   return null;
 }
 
-function modelAt(catalog, requestedIndex) {
-  let index = 0;
-  for (const group of catalog.groups) {
-    for (const model of group.models) {
-      index += 1;
-      if (index === requestedIndex) {
-        return { provider: group.id, model: model.id };
-      }
+/**
+ * The one canonical ordering of a catalog's models, in the order `/models`
+ * prints them: group order, then each group's model order.
+ *
+ * `/models` prints the position of every entry and `/model <序号>` maps a
+ * position back to a model, so both read this single list — a second inline
+ * enumeration is exactly how a printed number and a selected model drift apart
+ * after either side changes.
+ */
+export function flattenCatalogModels(catalog) {
+  const groups = Array.isArray(catalog?.groups) ? catalog.groups : [];
+  const entries = [];
+  for (const group of groups) {
+    const models = Array.isArray(group?.models) ? group.models : [];
+    for (const model of models) {
+      entries.push({
+        number: entries.length + 1,
+        provider: group.id,
+        model: model.id,
+        name: model.name,
+        id: modelId(group.id, model.id),
+      });
     }
   }
-  return null;
+  return entries;
 }
 
+function modelAt(catalog, requestedIndex) {
+  const entry = flattenCatalogModels(catalog)[requestedIndex - 1];
+  return entry ? { provider: entry.provider, model: entry.model } : null;
+}
+
+/** Fold the full-width forms a mobile IME produces back to ASCII digits. */
+function asciiDigits(value) {
+  return value
+    .replace(/[\uFF10-\uFF19]/gu, (digit) => String(digit.charCodeAt(0) - 0xFF10))
+    .replace(/[\uFF0E]/gu, '.')
+    .trim();
+}
+
+/**
+ * Read one typed position. `/models` prints numbers, so a user may copy the
+ * whole line (`3. provider/model`) or type a decorated number (`#3`, `3、`);
+ * accepting those never changes what a plain `3` means.
+ */
 function positiveNumberRequest(requested) {
-  if (!/^\d+$/u.test(requested)) return null;
-  const index = Number(requested);
-  return { index: Number.isSafeInteger(index) && index > 0 ? index : null };
+  if (typeof requested !== 'string') return null;
+  const bare = asciiDigits(requested).replace(/^[#＃]/u, '').replace(/[.。、,:：]+$/u, '');
+  if (!/^\d+$/u.test(bare)) return null;
+  const index = Number(bare);
+  return Number.isSafeInteger(index) && index > 0 ? { index } : { index: null };
 }
 
 function modelForSelection(catalog, selection) {
@@ -254,12 +288,16 @@ function reasoningMarker(effortId, currentId, defaultId) {
   return '';
 }
 
-function invalidModelNumberMessage(requested) {
-  return [
+function invalidModelNumberMessage(requested, total = null) {
+  const lines = [
     t('模型序号无效：{input}', { input: safeDisplayText(requested) }),
-    '',
-    t('请发送 /models 查看并输入有效的正整数序号。'),
-  ].join('\n');
+  ];
+  if (Number.isInteger(total) && total > 0) {
+    lines.push('', t('当前可用模型共 {count} 个，请按 /models 里的序号重新输入。', { count: total }));
+  } else {
+    lines.push('', t('请发送 /models 查看并输入有效的正整数序号。'));
+  }
+  return lines.join('\n');
 }
 
 function invalidReasoningNumberMessage(requested) {
@@ -290,16 +328,17 @@ function formatCatalog(catalog) {
     ? modelId(catalog.current.provider, catalog.current.model)
     : null;
   const lines = [t('可用模型：')];
-  let index = 0;
+  const entries = flattenCatalogModels(catalog);
   if (catalog.groups.length === 0) lines.push('', t('当前没有可用模型。'));
+  // 序号取自已扁平化的同一条列表（见 flattenCatalogModels），/model <序号>
+  // 用同一个序号回查，因此「看到的第 N 个」就是「切到的第 N 个」。
   for (const group of catalog.groups) {
     lines.push('', safeDisplayText(group.name) || safeDisplayText(group.id));
-    for (const model of group.models) {
-      index += 1;
-      const id = modelId(group.id, model.id);
-      lines.push(`${index}. ${safeDisplayText(id)}${id === currentId ? t('（当前）') : ''}`);
+    for (const entry of entries.filter((candidate) => candidate.provider === group.id)) {
+      lines.push(`${entry.number}. ${safeDisplayText(entry.id)}${entry.id === currentId ? t('（当前）') : ''}`);
     }
   }
+  const index = entries.length;
   if (currentId !== null && catalog.modelOptionsRestricted === true
     && !catalog.groups.some((group) => group.models.some((model) => modelId(group.id, model.id) === currentId))) {
     // 当前模型被「可选模型列表」排除：只标注状态，不把它标成不可用，
@@ -507,8 +546,11 @@ async function selectAndVerifyModel(session, selection, options) {
   if (!confirmsSelection(selected, selection)) {
     throw selectionMismatch(selection, selected, 'selectModel.selected');
   }
+  // 确认口径是「我要的那个选择确实生效了」，而不是「两次 RPC 的答复逐字段相同」：
+  // selectModel 的 selected 可能省略 reasoningEffort（由模型/Provider 决定），
+  // 而 models.current 会把它补全，逐字段比较会把一次成功的切换误报成失败。
   const current = (await sessionCatalog(session, options)).current;
-  if (!sameSelection(current, selected)) {
+  if (!confirmsSelection(current, selection)) {
     throw selectionMismatch(selected, current, 'models.current');
   }
   return current;
@@ -702,7 +744,12 @@ export async function runModelCommand(text, harness, state, key, options = {}) {
         ? modelAt(catalog, numberRequest.index)
         : matchingModel(catalog, requested);
       if (!selection) {
-        if (numberRequest) return commandResult(invalidModelNumberMessage(requested));
+        if (numberRequest) {
+          return commandResult(invalidModelNumberMessage(
+            requested,
+            flattenCatalogModels(catalog).length,
+          ));
+        }
         return commandResult([
           t('没有找到模型：{model}', { model: safeDisplayText(requested) }),
           '',

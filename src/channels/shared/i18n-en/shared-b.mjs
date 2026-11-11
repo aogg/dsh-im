@@ -165,6 +165,7 @@ export default {
   '用法：/reasoninglist 或 /reasonings（不带参数）':
     'Usage: /reasoninglist or /reasonings (no arguments)',
   '模型序号无效：{input}': 'Invalid model index: {input}',
+  '当前可用模型共 {count} 个，请按 /models 里的序号重新输入。': 'This catalog has {count} models; enter a number from the /models list.',
   '请发送 /models 查看并输入有效的正整数序号。':
     'Please send /models to view the list and enter a valid positive integer index.',
   '推理等级序号无效：{input}': 'Invalid reasoning effort index: {input}',
