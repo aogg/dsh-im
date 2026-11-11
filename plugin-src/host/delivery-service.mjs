@@ -699,13 +699,17 @@ export class DeliveryService {
         const selected = Array.isArray(config.targets) && config.targets.length > 0
           ? targets.filter((target) => config.targets.includes(target?.targetId))
           : targets;
-        for (const target of selected) {
+        const { list: resolved, implicit } = selected.length > 0
+          ? { list: selected, implicit: false }
+          : { list: await this.#fallbackNotificationTargets(adapter, botId), implicit: true };
+        for (const target of resolved) {
           if (typeof target?.targetId !== 'string' || typeof target?.kind !== 'string') continue;
           matches.push({
             channel: adapter.channel,
             botId,
             targetId: target.targetId,
             target: { targetId: target.targetId, kind: target.kind, route: target.route },
+            ...(implicit ? { implicit: true } : {}),
           });
         }
       }
@@ -788,7 +792,10 @@ export class DeliveryService {
         const selected = Array.isArray(config.targets) && config.targets.length > 0
           ? targets.filter((target) => config.targets.includes(target?.targetId))
           : targets;
-        for (const target of selected) {
+        const { list: resolved, implicit } = selected.length > 0
+          ? { list: selected, implicit: false }
+          : { list: await this.#fallbackNotificationTargets(adapter, botId), implicit: true };
+        for (const target of resolved) {
           if (typeof target?.targetId !== 'string' || typeof target?.kind !== 'string') continue;
           const key = `${botId}\u0000${target.targetId}`;
           if (seen.has(key)) continue;
@@ -798,6 +805,7 @@ export class DeliveryService {
             botId,
             targetId: target.targetId,
             target: { targetId: target.targetId, kind: target.kind, route: target.route },
+            ...(implicit ? { implicit: true } : {}),
           });
         }
       }
@@ -1357,6 +1365,27 @@ export class DeliveryService {
       }
     }
     throw deliveryError('unknown-bot', 'Unknown bot');
+  }
+
+  /**
+   * Implicit recipients for one bot whose 接收目标 selection resolved to none:
+   * the adapter's 机器人本体 target (the bot's own first private chat). Without
+   * this, `targets: []` (or a set of stale target ids) meant "all delivery
+   * targets", which for a bot that never created one is the empty set — every
+   * event notification was then dropped with nothing but a debug line.
+   * Failures degrade to "no recipient" instead of failing the fan-out.
+   */
+  async #fallbackNotificationTargets(adapter, botId) {
+    if (typeof adapter.notificationFallbackTargets !== 'function') return [];
+    try {
+      const fallback = await adapter.notificationFallbackTargets(botId);
+      return Array.isArray(fallback) ? fallback : [];
+    } catch (error) {
+      console.warn('[dsh-im] [事件通知] [机器人本体兜底] target derivation failed:',
+        `channel=${adapter.channel}`, `bot=${botId}`,
+        `error=${error?.code ?? error?.name ?? error?.message ?? String(error)}`);
+      return [];
+    }
   }
 
   async #adapterFor(botId) {

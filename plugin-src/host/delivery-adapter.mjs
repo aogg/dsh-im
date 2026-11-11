@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import {
   BOT_SELF_ORIGIN,
+  botSelfDeliverySuggestion,
   deliverySuggestionsWithBotSelf,
   deliverySuggestionFromConversationKey,
   privateConversationKeyMatchesTarget,
@@ -27,6 +28,16 @@ const CHANNELS = new Set([
   'email',
   'matrix',
 ]);
+
+/**
+ * Synthetic id of the fallback notification recipient: the bot's own first
+ * private chat（设置页里的「机器人本体」）. It is deliberately NOT a stored
+ * delivery target — it is derived from the bot's persisted conversation state
+ * at notification time, so a 事件通知 configuration that never got an explicit
+ * 接收目标 still has one real recipient instead of silently delivering
+ * nowhere.
+ */
+export const BOT_SELF_NOTIFICATION_TARGET_ID = '__bot_self__';
 
 export function supportsDeliveryChannel(channel) {
   return CHANNELS.has(channel);
@@ -544,6 +555,30 @@ export function createDeliveryAdapter({
         ...target,
         sessionSync: sessionSyncView(channel, target, sessions, configured.get(target.targetId)),
       }));
+    },
+    /**
+     * Implicit notification recipients for a bot that resolved to none of its
+     * stored delivery targets: its own first private chat (机器人本体). Reads
+     * only the channel's already-persisted conversation state — no network, no
+     * writes — and answers `[]` (never throws) when the bot has no private chat
+     * to point at, so a notification is never invented into a stranger's chat.
+     */
+    async notificationFallbackTargets(botId) {
+      let sessions = null;
+      try {
+        sessions = stateSessions(await stateFor(botId));
+      } catch (error) {
+        console.warn('[dsh-im] [通知兜底] [机器人本体] conversation state unreadable:',
+          error?.code ?? error?.name ?? error?.message ?? String(error));
+        return [];
+      }
+      const suggestion = botSelfDeliverySuggestion(channel, sessions);
+      if (!suggestion) return [];
+      return [{
+        targetId: BOT_SELF_NOTIFICATION_TARGET_ID,
+        kind: suggestion.kind,
+        route: structuredClone(suggestion.route),
+      }];
     },
     async listDsBotConversations(botId) {
       const sessions = stateSessions(await stateFor(botId)) ?? {};

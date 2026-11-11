@@ -1059,9 +1059,16 @@ export function createWorkspaceNotifier({
       }
     }
     if (targets.length === 0) {
-      // No recipient: previously a silent return, now one debug line so the
-      // "why did nothing arrive" question has an answer in the host log.
-      logger.debug?.(`[dsh-im] workspace notification (${event}) has no recipient for ${workspace}`);
+      // No recipient: the fan-out silently returning used to leave the "why did
+      // nothing arrive" question unanswered. Warn with the facts needed to act
+      // (event, workspace, session) — a bot that checked an event but has no
+      // 接收目标 now falls back to 机器人本体 inside the delivery service, so
+      // reaching this line means even that derivation had nothing to send to.
+      logger.warn?.(
+        '[dsh-im][事件通知][无接收者] notification dropped'
+          + ` event=${event} workspace="${workspace}" session=${state.sessionId}`
+          + ' recipient=0 fallback=bot-self-unavailable',
+      );
       return;
     }
     const entries = workspaceEntriesNow();

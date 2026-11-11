@@ -943,7 +943,7 @@ test('the recipients select-all is absent when the bot has no delivery target', 
   assert.equal(selectAll(renderer.root, '全选接收目标'), undefined);
   assert.deepEqual(
     renderer.root.findAllByType('p').map(textOf).filter((text) => text.includes('还没有投递目标')),
-    ['还没有投递目标；先在「投递设置」里新建一个。'],
+    ['还没有投递目标；通知会自动发给「机器人本体」（该机器人的第一个私聊会话），也可以在「投递设置」里新建目标。'],
   );
 });
 

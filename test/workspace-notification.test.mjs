@@ -10,7 +10,10 @@ import {
   DEFAULT_TIMEOUT_NOTICE_MINUTES,
 } from '../src/channels/shared/bot-workspace-store.mjs';
 import { workspaceMatchesBinding } from '../src/channels/shared/workspace-binding.mjs';
-import { createDeliveryAdapter } from '../plugin-src/host/delivery-adapter.mjs';
+import {
+  BOT_SELF_NOTIFICATION_TARGET_ID,
+  createDeliveryAdapter,
+} from '../plugin-src/host/delivery-adapter.mjs';
 import { createDeliveryService } from '../plugin-src/host/delivery-service.mjs';
 import {
   createWorkspaceNotifier,
@@ -689,8 +692,10 @@ test('interrupted notices keep the failure skeleton but downgrade to info', asyn
   assert.match(text, /原因：interrupted/);
 });
 
-test('an empty recipient list logs a debug line instead of staying silent', async () => {
-  const debugs = [];
+test('an empty recipient list logs a diagnosable warn instead of staying silent', async () => {
+  // 「没有接收者」是配置问题，不是正常路径：日志要能直接回答「为什么没收到」，
+  // 因此从 debug 提升为 warn，并带上事件/工作区/会话三个定位字段。
+  const warnings = [];
   const service = {
     listWorkspaceNotificationTargets: async () => [],
     listSessionSyncTargets: async () => [],
@@ -698,12 +703,14 @@ test('an empty recipient list logs a debug line instead of staying silent', asyn
   };
   const notifier = createWorkspaceNotifier({
     deliveryService: service,
-    logger: { warn() {}, debug: (message) => debugs.push(message) },
+    logger: { debug() {}, warn: (message) => warnings.push(message) },
   });
   await runTurn(notifier, SESSION);
-  assert.equal(debugs.length, 1);
-  assert.match(debugs[0], /no recipient/u);
-  assert.match(debugs[0], /completed/u);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /\[事件通知\]\[无接收者\]/u);
+  assert.match(warnings[0], /event=completed/u);
+  assert.match(warnings[0], /workspace="\/code\/www\/demo"/u);
+  assert.match(warnings[0], /session=session-1/u);
 });
 
 test('the notifier routes sends through the guard bucket and merge window', async () => {
@@ -1765,4 +1772,189 @@ test('origin lookup failure keeps the historical workspace fan-out', async () =>
   await runTurn(notifier, SESSION);
   assert.equal(delivered.length, 1);
   assert.equal(delivered[0].targetId, 'tgt_one');
+});
+
+// ── 未配置接收目标时的「机器人本体」兜底 ────────────────────────────────────
+//
+// 现场：events.completed=true、工作区选了「全部工作区」，但 targets/workspaces/
+// directories 全为空，且该机器人从未在「投递设置」里新建过投递目标。旧口径下
+// 「targets 为空 = 全部投递目标」，全部投递目标又是空集，于是每次完成通知都在
+// 解析阶段静默丢弃——用户在自己的私聊里什么也收不到。
+
+/** 一个只实现了通知路径所需方法的投递服务适配器。 */
+function notificationAdapter({
+  channel = 'feishu', botId = 'bot-a', targets = [], fallbackTargets = [], notification = null,
+  sends = [],
+} = {}) {
+  return {
+    channel,
+    ownsBot: (id) => id === botId,
+    listBots: () => [botId],
+    listNotificationBots: () => [botId],
+    notificationConfig: () => notification ?? {
+      events: { completed: true, failed: true, startup: true },
+      workspaces: [], directories: [], targets: [], all: true,
+    },
+    listTargets: () => targets,
+    listSuggestions: () => [],
+    listSessionSyncTargets: () => [],
+    listDeliveryTargets: () => targets,
+    createTarget: async () => null,
+    updateTarget: async () => null,
+    deleteTarget: async () => null,
+    ...(fallbackTargets.length > 0 || fallbackTargets === null
+      ? { notificationFallbackTargets: async () => fallbackTargets ?? [] }
+      : {}),
+    async sendText(...args) { sends.push(args); return { sent: true }; },
+    async sendProactiveCard() { return null; },
+  };
+}
+
+test('a bot with no explicit delivery target falls back to 机器人本体', async () => {
+  const service = createDeliveryService();
+  service.registerAdapter(notificationAdapter({
+    fallbackTargets: [{
+      targetId: BOT_SELF_NOTIFICATION_TARGET_ID,
+      kind: 'user',
+      route: { openId: 'ou_first' },
+    }],
+  }));
+
+  // 私聊里没有投递目标、只勾了「全部工作区」+ completed：
+  // 接收者必须落到该机器人第一个私聊（机器人本体），并标记 implicit。
+  const matches = await service.listWorkspaceNotificationTargets('/code/www/demo', 'completed');
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].targetId, BOT_SELF_NOTIFICATION_TARGET_ID);
+  assert.equal(matches[0].implicit, true);
+  assert.deepEqual(matches[0].target.route, { openId: 'ou_first' });
+
+  // 宿主生命周期事件（startup/shutdown/crash）同一兜底。
+  const startup = await service.listStartupNotificationTargets('startup');
+  assert.deepEqual(startup.map((match) => match.targetId), [BOT_SELF_NOTIFICATION_TARGET_ID]);
+});
+
+test('explicit targets win over the bot-self fallback, and a stale selection still falls back', async () => {
+  const explicit = notificationAdapter({
+    targets: [{ targetId: 'tgt_one', kind: 'chat', route: { chatId: '100' } }],
+    fallbackTargets: [{
+      targetId: BOT_SELF_NOTIFICATION_TARGET_ID, kind: 'user', route: { openId: 'ou_first' },
+    }],
+  });
+  const service = createDeliveryService();
+  service.registerAdapter(explicit);
+  assert.deepEqual(
+    (await service.listWorkspaceNotificationTargets('/code/www/demo', 'completed')).map((m) => m.targetId),
+    ['tgt_one'],
+  );
+
+  // 勾了接收目标但那个目标已被删除：不静默丢通知，仍回落到机器人本体。
+  const stale = createDeliveryService();
+  stale.registerAdapter(notificationAdapter({
+    notification: {
+      events: { completed: true }, workspaces: [], directories: [], targets: ['tgt_gone'], all: true,
+    },
+    fallbackTargets: [{
+      targetId: BOT_SELF_NOTIFICATION_TARGET_ID, kind: 'user', route: { openId: 'ou_first' },
+    }],
+  }));
+  const staleMatches = await stale.listWorkspaceNotificationTargets('/code/www/demo', 'completed');
+  assert.deepEqual(staleMatches.map((match) => match.targetId), [BOT_SELF_NOTIFICATION_TARGET_ID]);
+  assert.equal(staleMatches[0].implicit, true);
+});
+
+test('a bot without any private chat still delivers nowhere instead of inventing a recipient', async () => {
+  const service = createDeliveryService();
+  // 适配器能回答兜底，但没有私聊会话 → 空数组。
+  service.registerAdapter(notificationAdapter({ fallbackTargets: [] }));
+  assert.deepEqual(await service.listWorkspaceNotificationTargets('/code/www/demo', 'completed'), []);
+
+  // 适配器根本不支持兜底（例如邮箱）→ 维持历史口径：空。
+  const legacy = createDeliveryService();
+  legacy.registerAdapter(notificationAdapter());
+  assert.deepEqual(await legacy.listWorkspaceNotificationTargets('/code/www/demo', 'completed'), []);
+  assert.deepEqual(await legacy.listStartupNotificationTargets('startup'), []);
+});
+
+test('机器人本体 derives from the first bound private chat of the channel state', async () => {
+  const calls = [];
+  const adapter = createDeliveryAdapter({
+    channel: 'feishu',
+    workspaces: {
+      has: (botId) => botId === 'bot-self',
+      listDeliveryTargets: () => [],
+    },
+    coreController: { async sendProactiveText(...args) { calls.push(args); } },
+    stateFor: async () => ({
+      // 群键在前也不影响：机器人本体只认第一条已绑定的私聊会话。
+      snapshot: () => ({
+        sessions: {
+          'group:oc_group': 'session-group',
+          'p2p:ou_first': 'session-first',
+          'p2p:ou_second': 'session-second',
+        },
+      }),
+    }),
+  });
+  assert.deepEqual(await adapter.notificationFallbackTargets('bot-self'), [{
+    targetId: BOT_SELF_NOTIFICATION_TARGET_ID,
+    kind: 'user',
+    route: { openId: 'ou_first' },
+  }]);
+
+  // 只有群会话 / 未绑定（sessionId 为空）的私聊键 → 不伪造收件人。
+  const noPrivate = createDeliveryAdapter({
+    channel: 'feishu',
+    workspaces: { has: () => true, listDeliveryTargets: () => [] },
+    coreController: {},
+    stateFor: async () => ({
+      snapshot: () => ({ sessions: { 'group:oc_group': 'session-group', 'p2p:ou_first': '' } }),
+    }),
+  });
+  assert.deepEqual(await noPrivate.notificationFallbackTargets('bot-self'), []);
+
+  // 状态不可读时不抛出：只回落成「没有兜底收件人」。
+  const unreadable = createDeliveryAdapter({
+    channel: 'feishu',
+    workspaces: { has: () => true, listDeliveryTargets: () => [] },
+    coreController: {},
+    stateFor: async () => { throw Object.assign(new Error('state unreadable'), { code: 'state-unreadable' }); },
+  });
+  assert.deepEqual(await unreadable.notificationFallbackTargets('bot-self'), []);
+});
+
+test('完成通知实际投递到机器人本体，且无兜底时留下可诊断的 warn 日志', async () => {
+  const sends = [];
+  const service = createDeliveryService();
+  service.registerAdapter(notificationAdapter({
+    targets: [],
+    sends,
+    fallbackTargets: [{
+      targetId: BOT_SELF_NOTIFICATION_TARGET_ID,
+      kind: 'user',
+      route: { openId: 'ou_first' },
+    }],
+  }));
+  const notifier = createWorkspaceNotifier({
+    deliveryService: service,
+    logger: { debug() {}, warn() {} },
+  });
+  await runTurn(notifier, SESSION);
+  assert.equal(sends.length, 1, 'completed 通知必须发到机器人本体而不是被丢弃');
+  assert.equal(sends[0][0], 'bot-a');
+  assert.deepEqual(sends[0][1].route, { openId: 'ou_first' });
+  assert.match(sends[0][2], /任务完成/);
+  notifier.close?.();
+
+  // 连机器人本体都解析不出来：不再静默，warn 里带事件/工作区/会话字段。
+  const warnings = [];
+  const deadService = createDeliveryService();
+  deadService.registerAdapter(notificationAdapter({ targets: [], fallbackTargets: [] }));
+  const deadNotifier = createWorkspaceNotifier({
+    deliveryService: deadService,
+    logger: { debug() {}, warn: (...args) => warnings.push(args.join(' ')) },
+  });
+  await runTurn(deadNotifier, SESSION);
+  assert.equal(warnings.some((line) => line.includes('[事件通知][无接收者]')
+    && line.includes('event=completed') && line.includes('session=session-1')), true);
+  deadNotifier.close?.();
 });

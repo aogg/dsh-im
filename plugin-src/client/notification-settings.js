@@ -387,7 +387,7 @@ export function NotificationSettingsPage({ account, rpcCall }) {
     h('section', { className: 'dim-targetRow' },
       h('div', { className: 'dim-targetSummary' },
         h('div', { className: 'dim-targetTitle' }, h('strong', null, '接收目标')),
-        h('p', null, '不勾选时发送给该机器人的全部投递目标。')),
+        h('p', null, '不勾选时发送给该机器人的全部投递目标；一个都没有时自动发给「机器人本体」（该机器人的第一个私聊会话）。')),
       // 没有投递目标时整排都是空的，全选开关没有意义，不渲染。
       targets.length > 0
         ? h(SelectAllCheckbox, {
@@ -399,7 +399,7 @@ export function NotificationSettingsPage({ account, rpcCall }) {
           })
         : null),
     targets.length === 0
-      ? h('p', { className: 'dim-deliveryState' }, '还没有投递目标；先在「投递设置」里新建一个。')
+      ? h('p', { className: 'dim-deliveryState' }, '还没有投递目标；通知会自动发给「机器人本体」（该机器人的第一个私聊会话），也可以在「投递设置」里新建目标。')
       : h('div', { className: 'dim-targetList' }, targets.map((target) => h('label', {
           key: target.targetId,
           className: 'dim-targetSessionSync',
