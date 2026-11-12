@@ -833,6 +833,8 @@ export class FeishuHarnessBridge {
   #menus = new Map();
   /** Interactive-card message id → route context for button callbacks. */
   #cardKeys = new Map();
+  // 卡片路由 fire-and-forget 持久化的在途 promise：waitForIdle 等它们落盘。
+  #routePersists = new Set();
   /**
    * 事件通知分页卡进程内状态：storeKey（noticeId:chatId）→ { title, header,
    * pages, totalChars, severity, chatId, key, createdAt }。容量与 TTL 见
@@ -2149,6 +2151,7 @@ export class FeishuHarnessBridge {
         ...this.#cardActionTasks,
         ...this.#eventTails.values(),
         ...[...this.#pendingCompensations.values()].map((pending) => pending.promise),
+        ...this.#routePersists,
       ];
       if (tasks.length === 0) return;
       await Promise.allSettled(tasks);
@@ -2159,6 +2162,7 @@ export class FeishuHarnessBridge {
         && this.#cardActionTasks.size === 0
         && this.#eventTails.size === 0
         && this.#pendingCompensations.size === 0
+        && this.#routePersists.size === 0
         && ![...this.#pendingInteractions.values()].some((pending) => pending.queue)) return;
     }
   }
@@ -4694,21 +4698,39 @@ export class FeishuHarnessBridge {
     // state 可能是测试传入的 stub（没有该方法），持久化失败只降级回
     // 「重启后旧卡失忆」的旧行为，记 warn 继续，不影响本次发卡。
     if (typeof this.#state?.rememberCardRoute === 'function') {
-      this.#state.rememberCardRoute(messageId, this.#cardKeys.get(messageId))
+      this.#trackRoutePersist(this.#state.rememberCardRoute(messageId, this.#cardKeys.get(messageId))
         .catch((error) => this.#logger.warn?.(
           '[dsh-feishu] card route persist failed:',
           error?.message ?? String(error),
-        ));
+        )));
     }
     if (this.#cardKeys.size > 200) {
       const oldest = this.#cardKeys.keys().next().value;
       if (oldest !== undefined) {
         this.#cardKeys.delete(oldest);
         // 容量淘汰同步删持久化路由，避免重启后水合已淘汰的旧卡（best-effort）。
-        void this.#state?.dropCardRoute?.(oldest)?.catch?.((error) =>
-          this.#logger.warn?.('[dsh-feishu] card route drop failed:', error?.message ?? String(error)));
+        if (typeof this.#state?.dropCardRoute === 'function') {
+          this.#trackRoutePersist(this.#state.dropCardRoute(oldest)
+            .catch((error) => this.#logger.warn?.(
+              '[dsh-feishu] card route drop failed:',
+              error?.message ?? String(error),
+            )));
+        }
       }
     }
+  }
+
+  /**
+   * 卡片路由的持久化刻意不阻塞发卡路径，但 promise 要登记进 #routePersists：
+   * waitForIdle 会等它们落盘，否则测试清理（rm 状态目录）/关停可能与
+   * state.json 的尾部写入竞态。
+   */
+  #trackRoutePersist(promise) {
+    this.#routePersists.add(promise);
+    promise.then(
+      () => this.#routePersists.delete(promise),
+      () => this.#routePersists.delete(promise),
+    );
   }
 
   /**

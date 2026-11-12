@@ -2,8 +2,8 @@ import { loadDeferredImages } from '../../helpers/deferred-images.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdirSync, realpathSync } from 'node:fs';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { FeishuHarnessBridge } from '../../../src/channels/feishu/bridge.mjs';
@@ -8392,11 +8392,12 @@ test('a menu card route survives a restart: the old card switches again, a stran
   await bridgeA.waitForIdle();
   assert.equal(sentA.length, 1, 'the menu card is the only reply');
   assert.equal(switchedA.length, 0);
-  // Route persistence is fire-and-forget (it must never block the card send),
-  // so poll the state file for the flushed write instead of assuming it landed.
-  await eventually(
-    () => JSON.parse(readFileSync(statePath, 'utf8')).cardRoutes?.om_card_1?.key === 'p2p:ou_owner',
-    'the route must be persisted under the card message id',
+  // Route persistence is fire-and-forget on the send path, but waitForIdle
+  // drains it: after idle the route must be on disk under the card message id.
+  assert.equal(
+    JSON.parse(await readFile(statePath, 'utf8')).cardRoutes.om_card_1?.key,
+    'p2p:ou_owner',
+    'the route is persisted under the card message id',
   );
 
   // Bridge B (after the DSH restart): a fresh Bridge + freshly loaded
