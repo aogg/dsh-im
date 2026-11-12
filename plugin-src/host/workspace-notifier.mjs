@@ -30,6 +30,10 @@ const MAX_NOTICE_BODY_CHARS = 100_000;
 const NOTICE_BODY_CEILING_MARKER = `……（正文超过 ${MAX_NOTICE_BODY_CHARS} 字上限，其余部分未收录）`;
 /** Session id → first prompt, process-local; a restart simply shows 「—」. */
 const MAX_FIRST_PROMPTS = 500;
+/** Session id → direct parent Session id, bounded the same way as firstPrompts. */
+const MAX_SESSION_PARENTS = 1_000;
+/** Upper bound for one parent-chain walk when resolving a session family key. */
+const MAX_FAMILY_DEPTH = 64;
 /** A host boot counts only while the process is younger than this. */
 const STARTUP_UPTIME_LIMIT_SECONDS = 120;
 /** Grace delay so the IM channels are connected before the notice goes out. */
@@ -875,6 +879,16 @@ export function createWorkspaceNotifier({
   const turns = new Map();
   const sent = new Set();
   const firstPrompts = new Map();
+  // 会话血缘（父/子/孙）：Session id → 直接父 Session id（null = 已知根）。
+  // 只活在本进程里，上限 MAX_SESSION_PARENTS，先入先出淘汰（同 firstPrompts）。
+  const sessionParents = new Map();
+  // 族内去重记账：familyKey → 已投递成功的阈值集合；窗口结束（族内不再有
+  // 任何回合在跑）时删掉，下一次工作重新从零计数。
+  const familyFired = new Map();
+  // 同族同阈值正在投递的窗口：键是 `familyKey\0minutes`，值是会在投递结束时
+  // 落定的 Promise<boolean>（是否真的投递出去了）。它只用来串行化并发的同阈值
+  // 到点事件——失败时不记账，等它的兄弟看到 false 后照常补发。
+  const familyInflight = new Map();
   let closed = false;
   // The registry lives on the delivery service (one per process); the option
   // exists so a caller can inject one explicitly. Without a registry the
@@ -909,11 +923,84 @@ export function createWorkspaceNotifier({
     }
   };
 
+  // ---- 会话血缘（父/子/孙）----
+  // 每处理一次会话事件就把 header.parentSession 记下来（只认字符串）。自我
+  // 引用按「没有父」记 null；父链上的成环由 resolveFamilyKey 的环保护兜住。
+  const rememberParent = (sessionId, session) => {
+    const parent = session?.header?.parentSession;
+    const direct = typeof parent === 'string' && parent && parent !== sessionId ? parent : null;
+    if (direct === null && sessionParents.has(sessionId)) {
+      // 已经知道父（或已知是根）就不再被后来的快照覆盖：父链不随时间变化。
+      return;
+    }
+    sessionParents.set(sessionId, direct);
+    while (sessionParents.size > MAX_SESSION_PARENTS) {
+      const oldest = sessionParents.keys().next().value;
+      if (oldest === undefined) break;
+      sessionParents.delete(oldest);
+    }
+  };
+
+  /**
+   * 一次连续活动窗口的血缘键：从直接父会话开始沿已记录的父链向上走（最长
+   * MAX_FAMILY_DEPTH 层，带环保护），走到尽头的那个会话 id 就是 familyKey。
+   *
+   * - 无父（自己就是根）：familyKey = 自身 sessionId；
+   * - 父从未见过其事件（映射里没有）：familyKey = 直接父 id，这样同父的兄弟
+   *   会话即使父会话本身没记到，也能共享同一个键去重；
+   * - 成环：取这一圈里字典序最小的 id，环上每个成员解析出同一个键。
+   */
+  const resolveFamilyKey = (sessionId) => {
+    const parent = sessionParents.get(sessionId);
+    if (!parent) return sessionId;
+    const seen = new Set([sessionId]);
+    let current = parent;
+    for (let depth = 0; depth < MAX_FAMILY_DEPTH; depth += 1) {
+      if (seen.has(current)) return [...seen].sort()[0];
+      seen.add(current);
+      const up = sessionParents.get(current);
+      if (!up) return current;
+      current = up;
+    }
+    // 层数触顶：停在当前节点，异常深的父链不能拖住 turn/start。
+    logger.debug?.(`[dsh-im] session family walk hit ${MAX_FAMILY_DEPTH} levels (session=${sessionId})`);
+    return current;
+  };
+
+  /** 记录一次真正投递成功的族内阈值；同一族同一阈值只记一次。 */
+  const rememberFamilyFire = (familyKey, minutes) => {
+    let fired = familyFired.get(familyKey);
+    if (!fired) {
+      fired = new Set();
+      familyFired.set(familyKey, fired);
+    }
+    fired.add(minutes);
+  };
+
+  /** 族内窗口结束判定：turns 里再没有同 familyKey 的活动回合才清掉记账。 */
+  const releaseFamily = (familyKey) => {
+    if (typeof familyKey !== 'string' || !familyKey) return;
+    for (const state of turns.values()) {
+      if (state.familyKey === familyKey) return;
+    }
+    familyFired.delete(familyKey);
+  };
+
   // ---- 会话超时通知（timeout 事件）----
   // 每个会话每回合为「勾选 timeout 且绑定命中该会话 cwd 的机器人」该类型阈值
-  // 的并集里每个阈值各安排一个一次性计时器（unref），到点回合仍未结束才发：
-  // 每条阈值各发一条，同一阈值在同一回合至多一条。计时器只活在内存里：宿主
-  // 重启即消失，且重启后不再有旧回合的 state，天然不会补发陈旧通知。
+  // 的并集里每个阈值各安排一个一次性计时器（unref），到点回合仍未结束才发。
+  //
+  // 去重有两层：
+  // 1. 每会话每回合每阈值至多一条（sent 键 sessionId:turn:timeout:minutes）；
+  // 2. **族内去重**（familyFired）：父子/祖孙会话共享 familyKey，在一次连续
+  //    活动窗口内（族内任一会话的回合还在跑）同一阈值只发一条，由先到点者发。
+  //    不同阈值各自独立（主 [40] + 子 [120] 仍各发一条），比对只看阈值数值，
+  //    与通知来自主会话还是子会话无关。族内同阈值的记账只在实际投递成功后
+  //    写入（notify 返回 true），族内工作区不同、其中一个没有接收者的会话因此
+  //    不会把整族的通知吞掉。
+  //
+  // 计时器与记账都只活在内存里：宿主重启即消失，重启后不再有旧回合的 state，
+  // 天然不会补发陈旧通知。
   const timeoutTimers = new Map();
   // 提问挂起顺延：问题挂到聊天上等待用户回答的整段时间不计超时；同回合再
   // 收到 user/message（append，回答或排队消息都算）时重新安排全部阈值。
@@ -941,34 +1028,76 @@ export function createWorkspaceNotifier({
     // 到点时校验登记仍属同一回合：turn/end 已清 state、新回合已换 state、
     // 提问挂起顺延中——都不发。state 是逐回合重建的对象，身份比较足够。
     if (turns.get(sessionId) !== state) return;
-    const label = workspaceLabel(state.workspace, workspaceEntriesNow());
-    const title = sessionTitle(state.session);
-    const isSub = state.session?.header?.origin === 'subagent';
-    // 模型兜底：回合里没收到过 request/header（进程刚重启错过、事件缺口）时，
-    // 有界读一次 session.models() 的 current；仍拿不到就落「—」。
-    const model = state.model ?? await readSessionModel(state.session);
-    const metrics = timeoutMetricsLines({ ...state, model });
-    const hint = timeoutBodyHint(state);
-    const notice = timeoutNotice({
-      label,
-      title,
-      sessionId: state.sessionId,
-      firstPrompt: firstPrompts.get(sessionId) ?? null,
-      prompt: state.prompt,
-      startedAt: state.startedAt,
-      minutes,
-      isSub,
-      metrics,
-      hint,
-    });
-    await notify(state.session, state, 'timeout', notice.text, {
-      severity: 'info',
-      notice: { ...notice.notice, noticeId: randomUUID() },
-      title,
-      label,
-      // 去重键含阈值：同一回合的每条阈值各发一条，重排后同阈值不重复发。
-      dedupeSuffix: minutes,
-    });
+    // 族内去重（父/子/孙共享 familyKey）：同一阈值在一次连续活动窗口内只发
+    // 一条，先到点者发。跳过原因只写 debug 日志（含 sessionId 与分钟数，不带
+    // 用户可见内容）。
+    const familyKey = state.familyKey ?? sessionId;
+    const inflightKey = `${familyKey}\u0000${minutes}`;
+    const skipInFamily = (reason) => {
+      logger.debug?.(
+        `[dsh-im] session-timeout notice skipped (${reason})`
+          + ` session=${sessionId} minutes=${minutes}`,
+      );
+    };
+    // 同族同阈值：已记过就跳过；另一条同阈值的族内通知正在投递时等它的结果
+    // ——成功则本条跳过，失败（没有接收者 / 被 guard 全部拦下 / 查询失败）则
+    // 本条照常补发，不让一次空投递吞掉整族通知。
+    for (;;) {
+      if (familyFired.get(familyKey)?.has(minutes)) {
+        skipInFamily('delivered-in-family');
+        return;
+      }
+      const pending = familyInflight.get(inflightKey);
+      if (!pending) break;
+      if (await pending) {
+        skipInFamily('delivered-in-family');
+        return;
+      }
+    }
+    // 等待期间回合可能已经结束 / notifier 已关闭：等完再确认一次身份，不补发
+    // 已经不属于这次活动的通知。
+    if (closed || pendingQuestions.has(sessionId) || turns.get(sessionId) !== state) return;
+    let settleInflight;
+    const inflight = new Promise((resolveInflight) => { settleInflight = resolveInflight; });
+    familyInflight.set(inflightKey, inflight);
+    let delivered = false;
+    try {
+      const label = workspaceLabel(state.workspace, workspaceEntriesNow());
+      const title = sessionTitle(state.session);
+      const isSub = state.session?.header?.origin === 'subagent';
+      // 模型兜底：回合里没收到过 request/header（进程刚重启错过、事件缺口）时，
+      // 有界读一次 session.models() 的 current；仍拿不到就落「—」。
+      const model = state.model ?? await readSessionModel(state.session);
+      const metrics = timeoutMetricsLines({ ...state, model });
+      const hint = timeoutBodyHint(state);
+      const notice = timeoutNotice({
+        label,
+        title,
+        sessionId: state.sessionId,
+        firstPrompt: firstPrompts.get(sessionId) ?? null,
+        prompt: state.prompt,
+        startedAt: state.startedAt,
+        minutes,
+        isSub,
+        metrics,
+        hint,
+      });
+      delivered = await notify(state.session, state, 'timeout', notice.text, {
+        severity: 'info',
+        notice: { ...notice.notice, noticeId: randomUUID() },
+        title,
+        label,
+        // 去重键含阈值：同一回合的每条阈值各发一条，重排后同阈值不重复发。
+        dedupeSuffix: minutes,
+      });
+      // 只有实际投递成功才在族内记这一条阈值：工作区绑定不同、其中一个会话
+      // 没有接收者的族，仍能让别的会话各自投递。
+      if (delivered) rememberFamilyFire(familyKey, minutes);
+    } finally {
+      if (familyInflight.get(inflightKey) === inflight) familyInflight.delete(inflightKey);
+      // 等待者拿到真实结果（异常照旧抛出，由计时器回调的 catch 记一条 warn）。
+      settleInflight(delivered === true);
+    }
   };
 
   const armTimeoutTimers = async (state) => {
@@ -1020,24 +1149,30 @@ export function createWorkspaceNotifier({
     )));
   };
 
+  /**
+   * 一次通知扇出。返回布尔：真正扇出到 ≥1 个准入目标才是 true——没有工作区、
+   * 本回合已发过同键通知、接收者查询失败、发送前管线取消、无接收者、被限流
+   * guard 全部拦下都是 false。completed/failed 路径不看返回值（与历史行为逐字
+   * 一致），只有超时通知的族内记账用它决定「这条阈值算不算发过了」。
+   */
   const notify = async (session, state, event, text, {
     severity = 'success', error = null, notice = null, title = null, label = null,
     dedupeSuffix = null,
   } = {}) => {
     const workspace = state.workspace;
-    if (!workspace) return;
+    if (!workspace) return false;
     // 去重键默认是「会话:回合:事件」；超时通知按阈值各发一条，用可选的
     // dedupeSuffix 把阈值拼进去（completed/failed/question 的键保持不变）。
     const key = dedupeSuffix === null
       ? `${state.sessionId}:${state.turn}:${event}`
       : `${state.sessionId}:${state.turn}:${event}:${dedupeSuffix}`;
-    if (sent.has(key)) return;
+    if (sent.has(key)) return false;
     let targets;
     try {
       targets = await targetsFor(state.sessionId, workspace, event);
     } catch (error) {
       logger.warn?.(`[dsh-im] ignored workspace notification lookup failure [${error?.code ?? error?.name}]`);
-      return;
+      return false;
     }
     // IM 创建的会话：事件通知回投到创建该会话的 IM 独立聊天/话题（例如 /new
     // 创建的飞书话题），而不是发送 /new 的地方。解析失败/无来源一律保持既有
@@ -1069,7 +1204,7 @@ export function createWorkspaceNotifier({
           + ` event=${event} workspace="${workspace}" session=${state.sessionId}`
           + ' recipient=0 fallback=bot-self-unavailable',
       );
-      return;
+      return false;
     }
     const entries = workspaceEntriesNow();
     const workspaceLabelText = label ?? workspaceLabel(workspace, entries);
@@ -1092,7 +1227,7 @@ export function createWorkspaceNotifier({
       notice,
       channels: fanOutChannels(targets),
     }, { logger, resolveTimeoutMs: injectionTimeoutMs });
-    if (injection.cancelled) return;
+    if (injection.cancelled) return false;
     const noticeText = injection.text;
     remember(key);
     const admitted = guard
@@ -1103,7 +1238,7 @@ export function createWorkspaceNotifier({
         `[dsh-im] workspace notification (${event}) suppressed for ${targets.length} target(s)`
           + ' by rate/merge guards',
       );
-      return;
+      return false;
     }
     const buttons = await collectNoticeButtons({
       event,
@@ -1153,10 +1288,14 @@ export function createWorkspaceNotifier({
     // 追加通知：主通知发出后按同一批已准入目标 best-effort 补发，不带按钮、
     // 不再过一次限流（这次扇出已经付过额度），单条失败只 warn。
     await sendAdditionalNotices(deliveryService, admitted, injection.additions, { event, logger });
+    return true;
   };
 
   const processEvent = async (sessionId, session, event, origin) => {
     if (closed || !event || typeof event !== 'object') return;
+    // 血缘记忆入口：任何一次会话事件都带着 header.parentSession，记下来供
+    // turn/start 解析 familyKey（父链可能在子会话开跑之后才被记到）。
+    rememberParent(sessionId, session);
     if (event.type === 'turn/start') {
       const turn = event.data?.turn;
       if (!Number.isSafeInteger(turn)) return;
@@ -1181,6 +1320,8 @@ export function createWorkspaceNotifier({
         usage: null,
         lastActivityAt: null,
         lastActivity: null,
+        // 血缘键：父子/祖孙同一个键，超时通知按它做族内去重（见 fireTimeoutNotice）。
+        familyKey: resolveFamilyKey(sessionId),
       };
       turns.set(sessionId, state);
       // 会话超时通知：本回合每个生效阈值各一个一次性计时器。无工作区、无
@@ -1247,6 +1388,9 @@ export function createWorkspaceNotifier({
     turns.delete(sessionId);
     clearTimeoutTimers(sessionId);
     pendingQuestions.delete(sessionId);
+    // 族内窗口判定：本回合结束后族里再没有活动回合，才清掉该族已发阈值，
+    // 下一次工作重新从零计数（父会话先结束、子会话还在跑时不清）。
+    releaseFamily(state.familyKey);
     if (!state.workspace) return;
     if (state.session?.header?.origin === 'subagent') return;
     const title = sessionTitle(state.session);
@@ -1351,6 +1495,10 @@ export function createWorkspaceNotifier({
       }
       timeoutTimers.clear();
       pendingQuestions.clear();
+      // 血缘记忆与族内记账都是进程内观察，关闭时一并清空。
+      familyFired.clear();
+      familyInflight.clear();
+      sessionParents.clear();
     },
     inputOrigin,
   });
