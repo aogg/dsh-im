@@ -1048,6 +1048,15 @@ export class FeishuHarnessBridge {
         void this.#sealOrphanMirrors();
       });
     }
+    // 重启/长连接重连后从 StateStore 水合卡片路由（production 在 createRuntime
+    // 里已 await state.load() 才传入，这里可同步读取）：助手中心旧卡的按压不再
+    // 因内存路由清空而落入 accessPolicy 的 fail-closed 静默分支——修复重启后
+    // 点「切换工作区/切换模型」毫无反应、必须先发一条消息出新卡的问题。
+    if (typeof this.#state?.cardRouteEntries === 'function') {
+      for (const [messageId, route] of this.#state.cardRouteEntries()) {
+        if (!this.#cardKeys.has(messageId)) this.#cardKeys.set(messageId, route);
+      }
+    }
   }
 
   /** Recover only a known finished turn, using its last successful card JSON. */
@@ -4681,9 +4690,24 @@ export class FeishuHarnessBridge {
         ? options.sessionLimit
         : null,
     });
+    // 路由同步写入 per-bot StateStore（fire-and-forget，不阻塞发卡路径）：
+    // state 可能是测试传入的 stub（没有该方法），持久化失败只降级回
+    // 「重启后旧卡失忆」的旧行为，记 warn 继续，不影响本次发卡。
+    if (typeof this.#state?.rememberCardRoute === 'function') {
+      this.#state.rememberCardRoute(messageId, this.#cardKeys.get(messageId))
+        .catch((error) => this.#logger.warn?.(
+          '[dsh-feishu] card route persist failed:',
+          error?.message ?? String(error),
+        ));
+    }
     if (this.#cardKeys.size > 200) {
       const oldest = this.#cardKeys.keys().next().value;
-      if (oldest !== undefined) this.#cardKeys.delete(oldest);
+      if (oldest !== undefined) {
+        this.#cardKeys.delete(oldest);
+        // 容量淘汰同步删持久化路由，避免重启后水合已淘汰的旧卡（best-effort）。
+        void this.#state?.dropCardRoute?.(oldest)?.catch?.((error) =>
+          this.#logger.warn?.('[dsh-feishu] card route drop failed:', error?.message ?? String(error)));
+      }
     }
   }
 

@@ -13,10 +13,14 @@ const EMPTY_STATE = Object.freeze({
   topics: {},
   mirrors: {},
   pendingSessionTitles: {},
+  cardRoutes: {},
 });
 
 /** One conversation key may watch at most this many sessions. */
 export const MAX_WATCHES_PER_KEY = 20;
+
+/** Assistant-center card routes kept per bot; matches the Bridge's in-memory LRU. */
+export const MAX_CARD_ROUTES = 200;
 
 /**
  * Titles staged by `/new <标题>`, one per chat: the next new Session this
@@ -41,6 +45,59 @@ function validWatchEntry(value) {
     && typeof value === 'object'
     && typeof value.sessionId === 'string' && value.sessionId.length > 0
     && typeof value.chatId === 'string' && value.chatId.length > 0;
+}
+
+function safeNonNegativeInteger(value, fallback = null) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : fallback;
+}
+
+function safePositiveIntegerOrNull(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+/**
+ * One assistant-center card route, keyed by the card's Feishu message id and
+ * normalized defensively so a hand-edited or older file cannot inject junk:
+ * only the whitelist fields survive, `key`/`chatId` are mandatory (an entry
+ * without either is useless for routing and is dropped entirely), page/offset
+ * numbers fall back to their in-Bridge defaults.
+ */
+function normalizeCardRoute(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  if (typeof value.key !== 'string' || !value.key) return null;
+  if (typeof value.chatId !== 'string' || !value.chatId) return null;
+  return {
+    key: value.key,
+    chatId: value.chatId,
+    conversationWorkspace: typeof value.conversationWorkspace === 'string'
+      ? value.conversationWorkspace
+      : null,
+    // 菜单上下文是 Bridge 内存里的活动对象（含 newSessionAction 等），不可
+    // 序列化复原；重启后的旧卡只恢复切换/翻页所需字段。
+    menuContext: typeof value.menuContext === 'string' ? value.menuContext : null,
+    sessionWorkspace: typeof value.sessionWorkspace === 'string' && value.sessionWorkspace
+      ? value.sessionWorkspace
+      : null,
+    sessionPage: safeNonNegativeInteger(value.sessionPage, 0),
+    modelOffset: safeNonNegativeInteger(value.modelOffset),
+    presetPage: safeNonNegativeInteger(value.presetPage, 0),
+    workspacePage: safeNonNegativeInteger(value.workspacePage, 0),
+    runningPage: safeNonNegativeInteger(value.runningPage),
+    sessionLimit: safePositiveIntegerOrNull(value.sessionLimit),
+  };
+}
+
+function normalizeCardRoutes(value) {
+  const routes = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return routes;
+  const entries = Object.entries(value);
+  // 最多保留插入序最后 MAX_CARD_ROUTES 条：超出丢最旧，与 Bridge 内存路由一致。
+  for (const [messageId, route] of entries.slice(-MAX_CARD_ROUTES)) {
+    if (typeof messageId !== 'string' || !messageId) continue;
+    const normalized = normalizeCardRoute(route);
+    if (normalized) routes[messageId] = normalized;
+  }
+  return routes;
 }
 
 export class StateStore {
@@ -68,6 +125,7 @@ export class StateStore {
         topics: parsed.topics && typeof parsed.topics === 'object' ? parsed.topics : {},
         mirrors: parsed.mirrors && typeof parsed.mirrors === 'object' ? parsed.mirrors : {},
         pendingSessionTitles: normalizePendingSessionTitles(parsed.pendingSessionTitles),
+        cardRoutes: normalizeCardRoutes(parsed.cardRoutes),
       };
     } catch (error) {
       if (error?.code !== 'ENOENT') throw error;
@@ -253,6 +311,50 @@ export class StateStore {
       rootMessageId: root.rootMessageId,
       chatId: root.chatId,
     };
+    await this.#persist();
+  }
+
+  // ── Assistant-center card routes (persisted: survive restarts) ──────────
+
+  /**
+   * Normalized `[messageId, route]` pairs; the Bridge hydrates its in-memory
+   * card LRU from these at construction, so menu cards sent before a restart
+   * stay switchable instead of hitting the fail-closed unknown-card branch.
+   */
+  cardRouteEntries() {
+    const entries = [];
+    for (const [messageId, route] of Object.entries(this.#state.cardRoutes ?? {})) {
+      const normalized = normalizeCardRoute(route);
+      if (normalized) entries.push([messageId, normalized]);
+    }
+    return entries;
+  }
+
+  /**
+   * Remember which conversation a card belongs to, keyed by its message id.
+   * Re-remembering moves the entry to the end, so the capacity cap below
+   * evicts the least recently used route — same semantics as the Bridge LRU.
+   */
+  async rememberCardRoute(messageId, route) {
+    const normalized = normalizeCardRoute(route);
+    if (typeof messageId !== 'string' || !messageId || !normalized) {
+      throw new TypeError('Invalid Feishu card route');
+    }
+    const routes = this.#state.cardRoutes;
+    delete routes[messageId];
+    routes[messageId] = normalized;
+    const keys = Object.keys(routes);
+    if (keys.length > MAX_CARD_ROUTES) {
+      for (const oldest of keys.slice(0, keys.length - MAX_CARD_ROUTES)) delete routes[oldest];
+    }
+    await this.#persist();
+  }
+
+  /** Drop the route of an evicted card; a missing or bogus id is a no-op. */
+  async dropCardRoute(messageId) {
+    const routes = this.#state.cardRoutes;
+    if (!routes || typeof messageId !== 'string' || !Object.hasOwn(routes, messageId)) return;
+    delete routes[messageId];
     await this.#persist();
   }
 

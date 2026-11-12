@@ -2,7 +2,7 @@ import { loadDeferredImages } from '../../helpers/deferred-images.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { mkdirSync, realpathSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8358,6 +8358,94 @@ test('persisted watches resume the event watcher at runtime start', async () => 
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.equal(harness._listeners.length, 1, 'watcher must restart from persisted state');
   assert.ok(bridge);
+});
+
+// ── Card routes: persisted per bot, hydrated back into the Bridge LRU ──────
+
+test('a menu card route survives a restart: the old card switches again, a stranger card stays silent', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-im-card-route-restart-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const statePath = join(root, 'state.json');
+  const workspace = join(root, 'work');
+  mkdirSync(workspace, { recursive: true });
+  const accessPolicy = directAccessPolicy({ users: [{ id: 'ou_owner', canExecuteCommands: true }] });
+
+  // Bridge A (the process before the restart): /m sends the menu card, which
+  // registers its route in memory and — with this fix — in the StateStore.
+  const sentA = [];
+  const switchedA = [];
+  const bridgeA = new FeishuHarnessBridge({
+    client: cardClient(async (outgoing) => sentA.push(outgoing)),
+    channel: {},
+    harness: {
+      ...sessionsHarness(1),
+      currentWorkspace: () => workspace,
+      switchWorkspace: async (path) => { switchedA.push(path); return path; },
+    },
+    state: await new StateStore(statePath).load(),
+    status: bridgeStatus(),
+    accessPolicy,
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn() {}, error() {} },
+  });
+  await bridgeA.accept(event('card-route-restart-menu', '/m', { senderOpenId: 'ou_owner' }));
+  await bridgeA.waitForIdle();
+  assert.equal(sentA.length, 1, 'the menu card is the only reply');
+  assert.equal(switchedA.length, 0);
+  // Route persistence is fire-and-forget (it must never block the card send),
+  // so poll the state file for the flushed write instead of assuming it landed.
+  await eventually(
+    () => JSON.parse(readFileSync(statePath, 'utf8')).cardRoutes?.om_card_1?.key === 'p2p:ou_owner',
+    'the route must be persisted under the card message id',
+  );
+
+  // Bridge B (after the DSH restart): a fresh Bridge + freshly loaded
+  // StateStore over the same state.json must answer the OLD card.
+  const sentB = [];
+  const patchesB = [];
+  const switchedB = [];
+  const bridgeB = new FeishuHarnessBridge({
+    client: cardClient(
+      async (outgoing) => sentB.push(outgoing),
+      async (request) => patchesB.push(request),
+    ),
+    channel: {},
+    harness: {
+      ...sessionsHarness(1),
+      currentWorkspace: () => workspace,
+      switchWorkspace: async (path) => { switchedB.push(path); return path; },
+    },
+    state: await new StateStore(statePath).load(),
+    status: bridgeStatus(),
+    accessPolicy,
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn() {}, error() {} },
+  });
+  await bridgeB.onCardAction({
+    ...cardActionEvent('om_card_1', 'workspace_pick', 'ou_owner'),
+    action: { value: { action: 'workspace_pick' }, option: workspace },
+  });
+  await bridgeB.waitForIdle();
+  assert.deepEqual(switchedB, [workspace], 'the hydrated route must reach the workspace switch');
+  assert.ok(
+    sentB.some((item) => item.msgType === 'text'
+      && JSON.parse(item.content).text === `工作区已切换为：${workspace}`),
+    'the switch receipt must be sent',
+  );
+  assert.equal(patchesB.length, 1, 'the stale menu card is refreshed in place');
+
+  // A card the restarted process never sent still fails closed: no switch,
+  // no receipt, no patch — the unregistered-card branch stays silent.
+  const sendsBefore = sentB.length;
+  const patchesBefore = patchesB.length;
+  await bridgeB.onCardAction({
+    ...cardActionEvent('om_stranger_card', 'workspace_pick', 'ou_owner'),
+    action: { value: { action: 'workspace_pick' }, option: workspace },
+  });
+  await bridgeB.waitForIdle();
+  assert.deepEqual(switchedB, [workspace], 'an unregistered card must not switch');
+  assert.equal(sentB.length, sendsBefore, 'an unregistered card stays silent under the policy');
+  assert.equal(patchesB.length, patchesBefore);
 });
 
 test('reconnect compensation replays missed turn/end and dedups duplicates', async () => {

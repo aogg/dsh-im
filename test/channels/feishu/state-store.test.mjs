@@ -210,3 +210,147 @@ test('StateStore clearPendingSessionTitle clears the chat-level title from any k
   await assert.rejects(() => reloaded.setPendingSessionTitle('group:oc_y', ''), TypeError);
 });
 
+const fullCardRoute = {
+  key: 'p2p:ou_owner',
+  chatId: 'oc_chat',
+  conversationWorkspace: '/work/a',
+  menuContext: null,
+  sessionWorkspace: '/work/a/s1',
+  sessionPage: 2,
+  modelOffset: 7,
+  presetPage: 1,
+  workspacePage: 3,
+  runningPage: 4,
+  sessionLimit: 10,
+};
+
+test('StateStore persists card routes through a restart (round trip)', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-feishu-state-card-routes-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.json');
+  const store = await new StateStore(path).load();
+  await store.rememberCardRoute('om_menu', fullCardRoute);
+
+  const persisted = JSON.parse(await readFile(path, 'utf8'));
+  assert.deepEqual(persisted.cardRoutes.om_menu, fullCardRoute, 'the whitelist shape lands on disk');
+
+  const reloaded = await new StateStore(path).load();
+  assert.deepEqual(reloaded.cardRouteEntries(), [['om_menu', fullCardRoute]]);
+
+  // Overwriting an id replaces its route instead of duplicating it.
+  await reloaded.rememberCardRoute('om_menu', { ...fullCardRoute, sessionPage: 5 });
+  assert.equal(reloaded.cardRouteEntries().length, 1);
+  assert.equal(reloaded.cardRouteEntries()[0][1].sessionPage, 5);
+
+  // The whitelist drops unknown fields instead of persisting them.
+  await reloaded.rememberCardRoute('om_extra', { ...fullCardRoute, hijacked: 'nope' });
+  const stored = JSON.parse(await readFile(path, 'utf8'));
+  assert.deepEqual(Object.keys(stored.cardRoutes.om_extra).sort(), Object.keys(fullCardRoute).sort());
+  assert.equal('hijacked' in stored.cardRoutes.om_extra, false);
+});
+
+test('StateStore rejects malformed rememberCardRoute input', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-feishu-state-card-routes-bad-'));
+  const store = await new StateStore(join(dir, 'state.json')).load();
+  await assert.rejects(() => store.rememberCardRoute('', fullCardRoute), TypeError);
+  await assert.rejects(() => store.rememberCardRoute('om_x', null), TypeError);
+  await assert.rejects(() => store.rememberCardRoute('om_x', { key: 'p2p:ou' }), TypeError);
+  await assert.rejects(() => store.rememberCardRoute('om_x', { chatId: 'oc' }), TypeError);
+  await assert.rejects(() => store.rememberCardRoute('om_x', { ...fullCardRoute, chatId: '' }), TypeError);
+  assert.deepEqual(store.cardRouteEntries(), []);
+});
+
+test('StateStore load normalizes card routes: whitelist fields, defaults, invalid entries dropped', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-feishu-state-card-routes-load-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.json');
+  await writeFile(path, JSON.stringify({
+    version: 1,
+    sessions: {},
+    seenMessageIds: [],
+    watches: {},
+    cardRoutes: {
+      om_bad_key: { ...fullCardRoute, key: 42 },
+      om_missing_key: { chatId: 'oc_chat' },
+      om_empty_chat: { ...fullCardRoute, chatId: '' },
+      om_not_object: 'om_card',
+      om_defaults: { key: 'group:oc_g', chatId: 'oc_g', sessionPage: -3, modelOffset: 'x', sessionLimit: 0 },
+      om_good: fullCardRoute,
+    },
+  }), 'utf8');
+
+  const store = await new StateStore(path).load();
+  const entries = Object.fromEntries(store.cardRouteEntries());
+  assert.deepEqual(Object.keys(entries).sort(), ['om_defaults', 'om_good'], 'invalid entries drop entirely');
+  assert.deepEqual(entries.om_defaults, {
+    key: 'group:oc_g',
+    chatId: 'oc_g',
+    conversationWorkspace: null,
+    menuContext: null,
+    sessionWorkspace: null,
+    sessionPage: 0,
+    modelOffset: null,
+    presetPage: 0,
+    workspacePage: 0,
+    runningPage: null,
+    sessionLimit: null,
+  }, 'page/offset fields fall back to their in-Bridge defaults');
+
+  // A non-object map is equally harmless: loading must not throw or inject it.
+  await writeFile(path, JSON.stringify({ version: 1, cardRoutes: ['om_card'] }), 'utf8');
+  const arrayStore = await new StateStore(path).load();
+  assert.deepEqual(arrayStore.cardRouteEntries(), []);
+});
+
+test('StateStore caps card routes at 200, evicting the least recently used', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-feishu-state-card-routes-cap-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.json');
+
+  // Loading a bloated file keeps only the last 200 (insertion order).
+  const bloated = Object.fromEntries(
+    Array.from({ length: 205 }, (_, index) => [`om_old_${index}`, fullCardRoute]),
+  );
+  await writeFile(path, JSON.stringify({ version: 1, sessions: {}, cardRoutes: bloated }), 'utf8');
+  let store = await new StateStore(path).load();
+  assert.equal(store.cardRouteEntries().length, 200);
+  assert.equal(Object.fromEntries(store.cardRouteEntries()).om_old_0, undefined);
+  assert.ok(Object.fromEntries(store.cardRouteEntries()).om_old_204);
+
+  // Remembering past the cap evicts the oldest; re-remembering refreshes LRU order.
+  store = await new StateStore(path).load();
+  for (let index = 0; index < 199; index += 1) {
+    await store.rememberCardRoute(`om_new_${index}`, fullCardRoute);
+  }
+  assert.equal(store.cardRouteEntries().length, 200, 'the cap holds while old entries drain out');
+  await store.rememberCardRoute('om_old_5', fullCardRoute);
+  await store.rememberCardRoute('om_brand_new', fullCardRoute);
+  const ids = store.cardRouteEntries().map(([messageId]) => messageId);
+  assert.equal(ids.length, 200);
+  assert.ok(ids.includes('om_old_5'), 'the refreshed entry survives the eviction');
+  assert.equal(ids.includes('om_old_204'), false, 're-remembering om_old_5 pushed om_old_204 into the eviction slot');
+  assert.equal(ids.at(-1), 'om_brand_new');
+
+  const reloaded = await new StateStore(path).load();
+  assert.equal(reloaded.cardRouteEntries().length, 200, 'the cap is enforced on disk too');
+});
+
+test('StateStore dropCardRoute removes persisted routes and ignores unknown ids', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'dsh-feishu-state-card-routes-drop-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'state.json');
+  const store = await new StateStore(path).load();
+  await store.rememberCardRoute('om_menu', fullCardRoute);
+
+  await store.dropCardRoute('om_missing');
+  assert.equal(store.cardRouteEntries().length, 1, 'a missing id is a resolved no-op');
+  await store.dropCardRoute(undefined);
+  assert.equal(store.cardRouteEntries().length, 1);
+
+  await store.dropCardRoute('om_menu');
+  assert.deepEqual(store.cardRouteEntries(), []);
+  const reloaded = await new StateStore(path).load();
+  assert.deepEqual(reloaded.cardRouteEntries(), [], 'the drop is persisted');
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).cardRoutes, {}, 'the map persists empty');
+});
+
