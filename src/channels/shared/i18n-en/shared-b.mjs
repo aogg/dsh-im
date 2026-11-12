@@ -233,6 +233,8 @@ export default {
     'Model switched to:\n{model}\n\nSubsequent messages will use this model.',
   '模型已切换为：\n{model}\n推理等级：{effort}\n\n后续消息将使用该模型和推理等级。':
     'Model switched to:\n{model}\nReasoning effort: {effort}\n\nSubsequent messages will use this model and reasoning effort.',
+  '本聊天此前没有会话：已创建新会话并绑定，上下文从空白开始。\n模型已切换为：\n{model}\n推理等级：{effort}\n\n后续消息将使用该模型和推理等级。':
+    'This chat had no Session yet: a new blank Session was created and bound.\nModel switched to:\n{model}\nReasoning effort: {effort}\n\nSubsequent messages will use this model and reasoning effort.',
   '推理等级已切换为：\n{effort}\n\n当前模型：{model}\n后续消息将使用该推理等级。':
     'Reasoning effort switched to:\n{effort}\n\nCurrent model: {model}\nSubsequent messages will use this reasoning effort.',
 

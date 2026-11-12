@@ -759,6 +759,53 @@ test('an authoritative current-model mismatch is reported and leaves a new Sessi
   assert.equal(calls.some(([name]) => name === 'setSession'), false);
 });
 
+test('a host that accepts caller-chosen ids binds the blank Session before creating it', async () => {
+  const { calls, harness, state, boundId } = fixture();
+  harness.canChooseSessionId = true;
+  harness.createSession = async (options) => {
+    calls.push(['createSession', options]);
+    return options.sessionId;
+  };
+  const result = await runModelCommand('/model 2', harness, state, 'direct:one', {
+    control: 'control-one',
+  });
+
+  assert.match(result.message, /已创建新会话并绑定/);
+  assert.match(result.message, /模型已切换为/);
+  const operations = calls.map(([name]) => name);
+  const planned = operations.indexOf('setSession');
+  const created = operations.indexOf('createSession');
+  assert.ok(planned !== -1, 'planned binding must be recorded');
+  assert.ok(planned < created, 'binding must precede creation');
+  assert.equal(boundId(), calls.find(([name]) => name === 'createSession')[1].sessionId);
+  assert.equal(calls.some(([name]) => name === 'clearSession'), false);
+});
+
+test('a failed creation rolls the planned binding back so no orphan Session is bound', async () => {
+  const { calls, harness, state, boundId } = fixture();
+  harness.canChooseSessionId = true;
+  harness.createSession = async (options) => {
+    calls.push(['createSession', options]);
+    throw new Error('host unavailable');
+  };
+
+  const result = await runModelCommand('/model 2', harness, state, 'direct:one');
+
+  assert.match(result.message, /模型切换失败/);
+  assert.equal(boundId(), null);
+  assert.equal(calls.some(([name]) => name === 'clearSession'), true);
+});
+
+test('a rejected planned binding reports stale and never creates a Session', async () => {
+  const { calls, harness, state } = fixture({ setSessionResult: false });
+  harness.canChooseSessionId = true;
+
+  const result = await runModelCommand('/model 2', harness, state, 'direct:one');
+
+  assert.match(result.message, /工作区或机器人状态已发生变化/);
+  assert.equal(calls.some(([name]) => name === 'createSession'), false);
+});
+
 test('a failed first model selection leaves the conversation unbound', async () => {
   const selectionError = new Error('provider unavailable');
   selectionError.code = 'model-unavailable';

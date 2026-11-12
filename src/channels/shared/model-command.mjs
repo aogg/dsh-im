@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { isSessionNotFound } from './session-error.mjs';
 import { splitWorkspaceCommandMessage } from './workspace-command.mjs';
 import { t } from './i18n.mjs';
@@ -770,6 +771,7 @@ export async function runModelCommand(text, harness, state, key, options = {}) {
       }
 
       let applied;
+      let createdSession = false;
       if (bound) {
         applied = await selectAndVerifyModel(bound.session, selection, requestOptions);
         assertSessionBinding(state, key, bound.sessionId);
@@ -780,30 +782,78 @@ export async function runModelCommand(text, harness, state, key, options = {}) {
           || typeof state?.setSession !== 'function') {
           throw new TypeError('Harness cannot create a conversation session');
         }
-        // An explicit choice must remain usable even when the saved bot model expires.
-        const sessionId = await harness.createSession({
-          ...requestOptions, inheritBotModel: false, conversationKey: key,
-        });
-        if (typeof sessionId !== 'string' || !sessionId) {
-          throw new TypeError('Harness returned an invalid session id');
-        }
-        const session = harness.workspaceSession(sessionId, key);
-        applied = await selectAndVerifyModel(session, selection, requestOptions);
-        const currentSessionId = state.sessionFor(key);
-        if (typeof currentSessionId === 'string' && currentSessionId) {
-          throw sessionBindingChanged();
-        }
-        if (await state.setSession(key, sessionId) === false) {
+        // 先绑定后创建（与消息路径 workspace-session 的 plannedSessionId 同一
+        // 模式）：绑定先行占位，创建期间并发的工作区切换只会让创建本身失败，
+        // 不再产生「宿主已建会话、IM 绑定被代际围栏拒绝」的孤儿空会话
+        //（2026-11-12 飞书切换故障中的空会话即此形态）。宿主不支持调用方
+        // 命名会话时保持旧的创建顺序。
+        const plannedSessionId = harness.canChooseSessionId === true
+          ? `session-${randomUUID()}`
+          : null;
+        if (plannedSessionId !== null
+          && await state.setSession(key, plannedSessionId) === false) {
           const stale = new Error('Workspace changed while binding the new session');
           stale.code = WORKSPACE_SESSION_STALE;
           throw stale;
+        }
+        try {
+          // An explicit choice must remain usable even when the saved bot model expires.
+          const sessionId = await harness.createSession({
+            ...requestOptions,
+            inheritBotModel: false,
+            conversationKey: key,
+            ...(plannedSessionId === null ? {} : { sessionId: plannedSessionId }),
+          });
+          if (typeof sessionId !== 'string' || !sessionId) {
+            throw new TypeError('Harness returned an invalid session id');
+          }
+          const session = harness.workspaceSession(sessionId, key);
+          applied = await selectAndVerifyModel(session, selection, requestOptions);
+          if (plannedSessionId === null) {
+            const currentSessionId = state.sessionFor(key);
+            if (typeof currentSessionId === 'string' && currentSessionId) {
+              throw sessionBindingChanged();
+            }
+            if (await state.setSession(key, sessionId) === false) {
+              const stale = new Error('Workspace changed while binding the new session');
+              stale.code = WORKSPACE_SESSION_STALE;
+              throw stale;
+            }
+          } else if (sessionId !== plannedSessionId
+            && await state.setSession(key, sessionId) === false) {
+            // 宿主没有按调用方命名的 id 落地时，改绑真实 id；拒绝即视同
+            // 工作区又变了，交由外层按 stale 提示，回滚逻辑在 catch 里。
+            const stale = new Error('Workspace changed while binding the new session');
+            stale.code = WORKSPACE_SESSION_STALE;
+            throw stale;
+          }
+          createdSession = true;
+        } catch (error) {
+          // 占位绑定不回滚就会指向一个不可用/未按所选模型初始化的会话；
+          // 会话级绑定锁保证这里的清理不会覆盖并发的 /new 或工作区切换。
+          if (plannedSessionId !== null
+            && typeof state.clearSession === 'function'
+            && state.sessionFor(key) === plannedSessionId) {
+            await state.clearSession(key);
+          }
+          throw error;
         }
       }
       // 会话切换已确认（bound 与新建两条路径在此汇合）：把同一选择同步为
       // 持久默认，后续新会话按记忆继承。回调带 conversationKey，实现方据其
       // 定位「当前机器人 + 当前会话所在工作区」的工作区级记忆（5.8.9 起）。
       if (persistBotModel) await persistBotModel(applied, { conversationKey: key });
-      return commandResult(t(`模型已切换为：
+      // 新建路径必须明说「创建了新会话并绑定」：本聊天此前没有会话时，
+      // 一句「模型已切换」会让用户误以为模型落在了原有上下文上
+      //（2026-11-12 飞书切换故障的用户困惑来源之一）。
+      return commandResult(t(createdSession
+        ? `本聊天此前没有会话：已创建新会话并绑定，上下文从空白开始。
+模型已切换为：
+{model}
+推理等级：{effort}
+
+后续消息将使用该模型和推理等级。`
+        : `模型已切换为：
 {model}
 推理等级：{effort}
 
