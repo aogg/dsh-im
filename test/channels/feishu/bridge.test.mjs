@@ -8449,6 +8449,125 @@ test('a menu card route survives a restart: the old card switches again, a stran
   assert.equal(patchesB.length, patchesBefore);
 });
 
+// ── Card routes: pre-deploy menu cards are reconstructed from bindings ──────
+// 现场形态：持久化部署（86185336）之前发出的菜单卡在 state.json 里没有路由
+// 可水合（当时只写 notif 通知卡路由），重启后按压落入 fail-closed 静默分支，
+// 用户侧表现为「切换工作区/模型毫无反应」。修复后：动作先尝试用事件自带的
+// 会话身份反查已登记会话绑定重建路由，重建成功仍走同一套统一访问策略。
+
+test('a pre-deploy menu card with no persisted route switches again via route reconstruction', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-im-card-route-reconstruct-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const statePath = join(root, 'state.json');
+  const workspace = join(root, 'work');
+  mkdirSync(workspace, { recursive: true });
+  const accessPolicy = directAccessPolicy({ users: [{ id: 'ou_owner', canExecuteCommands: true }] });
+  // 现场真实形态：cardRoutes 只有通知卡路由；唯一能证明旧卡属于哪个对话的
+  // 是会话绑定表里的 `p2p:<openId>` 键。
+  await writeFile(statePath, JSON.stringify({
+    version: 1,
+    sessions: { 'p2p:ou_owner': 'session-01' },
+    cardRoutes: {
+      om_notif_1: {
+        key: 'notif:fix-ture:bot_1:__bot_self__', chatId: 'oc_bot_self',
+        conversationWorkspace: null, menuContext: null, sessionWorkspace: null,
+        sessionPage: 0, modelOffset: null, presetPage: 0, workspacePage: 0,
+        runningPage: null, sessionLimit: null,
+      },
+    },
+  }), 'utf8');
+  const sent = [];
+  const switched = [];
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async (outgoing) => sent.push(outgoing)),
+    channel: {},
+    harness: {
+      ...sessionsHarness(1),
+      currentWorkspace: () => workspace,
+      switchWorkspace: async (path) => { switched.push(path); return path; },
+    },
+    state: await new StateStore(statePath).load(),
+    status: bridgeStatus(),
+    accessPolicy,
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn() {}, error() {}, info() {} },
+  });
+  await bridge.onCardAction({
+    ...cardActionEvent('om_old_menu', 'workspace_pick', 'ou_owner'),
+    context: { open_message_id: 'om_old_menu', open_chat_id: 'oc_chat' },
+    action: { value: { action: 'workspace_pick' }, option: workspace },
+  });
+  await bridge.waitForIdle();
+  assert.deepEqual(switched, [workspace], 'the reconstructed route must reach the workspace switch');
+  assert.ok(
+    sent.some((item) => item.msgType === 'text'
+      && JSON.parse(item.content).text === `工作区已切换为：${workspace}`),
+    'the switch receipt must be sent instead of silence',
+  );
+  // 重建的路由进入 LRU：同一张旧卡的第二次按压不再依赖事件里的 open_chat_id。
+  const sendsAfterFirstPress = sent.length;
+  await bridge.onCardAction({
+    ...cardActionEvent('om_old_menu', 'workspace_pick', 'ou_owner'),
+    action: { value: { action: 'workspace_pick' }, option: workspace },
+  });
+  await bridge.waitForIdle();
+  assert.deepEqual(switched, [workspace, workspace], 'the reconstructed route is remembered for the card');
+  assert.ok(sent.length > sendsAfterFirstPress, 'the second press also answers');
+});
+
+test('an unregistered card without provenance stays fail-closed for everyone but logs the drop', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-im-card-route-guidance-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const statePath = join(root, 'state.json');
+  const workspace = join(root, 'work');
+  mkdirSync(workspace, { recursive: true });
+  const accessPolicy = directAccessPolicy({ users: [{ id: 'ou_owner', canExecuteCommands: true }] });
+  // 无任何会话绑定：无法证明这张卡属于本机器人的哪个对话。
+  await writeFile(statePath, JSON.stringify({ version: 1, sessions: {}, cardRoutes: {} }), 'utf8');
+  const sent = [];
+  const switched = [];
+  const warns = [];
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async (outgoing) => sent.push(outgoing)),
+    channel: {},
+    harness: {
+      ...sessionsHarness(1),
+      currentWorkspace: () => workspace,
+      switchWorkspace: async (path) => { switched.push(path); return path; },
+    },
+    state: await new StateStore(statePath).load(),
+    status: bridgeStatus(),
+    accessPolicy,
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn: (...args) => warns.push(args), error() {}, info() {} },
+  });
+  // 被策略允许的操作者：仍无副作用——统一策略的受信会话范围是路由本身，
+  // 无受信路由时不得咨询策略产生任何回复；但丢弃必须留痕（warn 日志），
+  // 不再是无痕静默。
+  await bridge.onCardAction({
+    ...cardActionEvent('om_unknown_card', 'workspace_pick', 'ou_owner'),
+    context: { open_message_id: 'om_unknown_card', open_chat_id: 'oc_chat' },
+    action: { value: { action: 'workspace_pick' }, option: workspace },
+  });
+  await bridge.waitForIdle();
+  assert.deepEqual(switched, [], 'a card without provenance must not switch');
+  assert.deepEqual(sent, [], 'a card without provenance stays fail-closed without a reply');
+  assert.ok(
+    warns.some((args) => args.some((arg) => typeof arg === 'string' && arg.includes('unknown card action dropped'))),
+    'the silent drop must leave a warn log for diagnosis',
+  );
+  // 未授权者同样静默：不向无关人员确认卡片状态。
+  const warnsBeforeStranger = warns.length;
+  await bridge.onCardAction({
+    ...cardActionEvent('om_unknown_card', 'workspace_pick', 'ou_stranger'),
+    context: { open_message_id: 'om_unknown_card', open_chat_id: 'oc_chat' },
+    action: { value: { action: 'workspace_pick' }, option: workspace },
+  });
+  await bridge.waitForIdle();
+  assert.equal(sent.length, 0, 'an unallowed operator stays silent');
+  assert.ok(warns.length > warnsBeforeStranger, 'the stranger drop is logged too');
+});
+
 test('reconnect compensation replays missed turn/end and dedups duplicates', async () => {
   const { state } = await watchStoreFixture();
   await state.setWatch('p2p:ou_owner', { sessionId: 'watched-session', title: 'Watched', chatId: 'oc_chat', lastSeq: 9 });

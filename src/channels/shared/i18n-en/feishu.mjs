@@ -112,6 +112,8 @@ export default {
     'The repair task is waiting for authorization{remaining}. Send /repair qr for the QR code, or /repair cancel to cancel.',
   '，剩余约 {minutes} 分钟': ', about {minutes} minutes left',
   '这个菜单已过期，请回复 /m 重新打开。': 'This menu has expired. Send /m to reopen it.',
+  '这张卡片来自服务重启之前，请回复 /m 重新打开菜单后再新建会话。':
+    'This card predates the service restart. Send /m to reopen the menu before creating a new session.',
   '菜单没有这个编号，回复 /m 重新打开。': 'This menu has no such number. Send /m to reopen it.',
   '本页只有 {count} 个会话，回复 /sessionlist 重新查看。':
     'This page has only {count} sessions. Send /sessionlist to view them again.',

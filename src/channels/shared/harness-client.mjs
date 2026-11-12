@@ -60,6 +60,17 @@ export function clearModelCatalogCache(apiProxy) {
   entry.controller.abort(new DOMException('Harness model catalog disposed', 'AbortError'));
 }
 
+/**
+ * 事件驱动的模型目录缓存失效（不动在途请求）：宿主 llm 适配器拓扑 / 设置文档 /
+ * 凭据变化时由 ModernHarnessApi 调用，与 web 客户端在这四个远端事件上的目录
+ * 刷新语义对齐。只清已缓存值并禁止旧 pending 回填；在途共享请求的等待者照常
+ * 拿到它们已经在等的结果（不中断、不误报失败），下一次普通查询立即直读宿主，
+ * 不再等 30 秒 TTL 自然过期。
+ */
+export function invalidateModelCatalogCache(apiProxy) {
+  invalidateModelCatalog(modelCatalogCaches.get(apiProxy));
+}
+
 function clientTimeZoneFields() {
   try {
     const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;

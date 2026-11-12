@@ -64,6 +64,9 @@ function fakeContext(gateway) {
     emit(event, ...args) {
       for (const listener of [...(listeners.get(event) ?? [])]) listener(...args);
     },
+    listenerCount(event) {
+      return (listeners.get(event) ?? []).length;
+    },
     waterfall(event, request, next = () => Promise.resolve('delegated')) {
       const [listener] = listeners.get(event) ?? [];
       return listener ? listener(request, next) : next();
@@ -78,7 +81,7 @@ function catalogFixture() {
     failures: [],
   };
   let read = () => structuredClone(catalog);
-  const { ctx } = fakeContext({
+  const fake = fakeContext({
     stream() { assert.fail('model lists do not need streams'); },
     invoke(request) {
       assert.equal(`${request.namespace}/${request.method}`, 'session/modelCatalog');
@@ -87,11 +90,12 @@ function catalogFixture() {
       return read();
     },
   });
+  const { ctx } = fake;
   const disposers = [];
   ctx.effect = (setup) => { disposers.push(setup()); };
   const client = () => new HarnessClient({ ...harnessConnection(ctx), workspace: '/workspace' });
   return {
-    ctx, reads, client, api: modernHarnessApi(ctx),
+    ctx, reads, client, api: modernHarnessApi(ctx), emit: fake.emit, listenerCount: fake.listenerCount,
     dispose() { for (const dispose of disposers.splice(0).reverse()) dispose(); },
     get catalog() { return catalog; },
     set catalog(value) { catalog = value; },
@@ -248,6 +252,39 @@ test('catalog RPC timeout releases the pending slot even when the gateway ignore
   f.read = () => f.catalog;
   assert.deepEqual(await f.client().listModels(), f.catalog);
   assert.equal(f.reads.length, 2);
+});
+
+test('host adapter, settings and credential events invalidate the shared catalog immediately', async (t) => {
+  // web 输入框的模型下拉在宿主广播这四个事件时刷新目录；IM 的 30 秒共享缓存
+  // 必须在同一组事件上立即失效，而不是等 TTL 自然过期后「下一次查询」才看见
+  // 新模型。
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const f = catalogFixture();
+  const client = f.client();
+  assert.equal(f.listenerCount('llm/adapters-updated'), 1, 'the api subscribes to the web dropdown invalidation events');
+  await client.listModels();
+  assert.equal(f.reads.length, 1);
+  t.mock.timers.tick(10_000);
+  await client.listModels();
+  assert.equal(f.reads.length, 1, 'TTL still serves the cached catalog without host events');
+  const invalidatingEvents = [
+    'llm/adapters-updated',
+    'settings/document-updated',
+    'credentials/record-updated',
+    'credentials/reference-updated',
+  ];
+  for (const [index, catalogEvent] of invalidatingEvents.entries()) {
+    // 目录变化本身也一并模拟：事件后下一次读取拿到的就是新目录。
+    f.catalog = { groups: [{ id: 'provider', name: 'Provider', models: [{ id: `model-${index}`, name: 'Model' }] }], failures: [] };
+    f.emit(catalogEvent);
+    t.mock.timers.tick(1_000);
+    const next = await client.listModels();
+    assert.equal(next.groups[0].models[0].id, `model-${index}`);
+  }
+  assert.equal(f.reads.length, 5, 'each invalidating event forces exactly one fresh read within the TTL');
+  // dispose 卸载订阅：宿主事件不再触发任何读取。
+  f.dispose();
+  assert.equal(f.listenerCount('llm/adapters-updated'), 0, 'dispose removes the event subscriptions');
 });
 
 test('modern workspace baseline detects an archived binding without loading its Session', async () => {

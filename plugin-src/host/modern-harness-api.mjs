@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 
-import { activeHarnessInteractionOwner, clearModelCatalogCache, hasActiveHarnessInteractionOwner, harnessToolCallFromEvent, HarnessInteractionError } from '../../src/channels/shared/harness-client.mjs';
+import { activeHarnessInteractionOwner, clearModelCatalogCache, hasActiveHarnessInteractionOwner, harnessToolCallFromEvent, HarnessInteractionError, invalidateModelCatalogCache } from '../../src/channels/shared/harness-client.mjs';
 import { extractConnectionEvidence } from '../../src/channels/shared/connection-error.mjs';
 import { harnessPeer } from './harness-peer.mjs';
 import { sameWorkspacePath } from '../../src/channels/shared/default-workspace.mjs';
@@ -220,6 +220,25 @@ class ModernHarnessApi {
     this.#gateway = gateway;
     this.#scope = scope;
     this.#peer = harnessPeer(ctx);
+    // 模型目录缓存的事件驱动失效，与 web 输入框模型下拉的刷新触发对齐：
+    // web 客户端（dsh-client-ui-model-selection）在宿主广播 llm/adapters-updated、
+    // settings/document-updated、credentials/record-updated、credentials/reference-
+    // updated 四个远端事件时刷新目录；IM 的 30 秒共享缓存此前只靠 TTL 自然过期，
+    // 宿主侧新增/启用模型或凭据后 IM 最多 30 秒内仍展示旧表。这里订阅同源进程内
+    // 事件立即失效缓存（「看不到新模型」不再依赖下一次查询恰好落在 TTL 之后），
+    // TTL 保留为兜底；只清缓存不中断在途请求，聊天侧无感。
+    if (typeof ctx?.on === 'function') {
+      for (const catalogInvalidatingEvent of [
+        'llm/adapters-updated',
+        'settings/document-updated',
+        'credentials/record-updated',
+        'credentials/reference-updated',
+      ]) {
+        this.#disposers.push(ctx.on(catalogInvalidatingEvent, () => {
+          invalidateModelCatalogCache(this);
+        }));
+      }
+    }
 
     this.host = Object.freeze({
       describe: (request) => rpcResult(request, () => ({ ready: true, transport: 'typert' })),

@@ -3628,7 +3628,7 @@ export class FeishuHarnessBridge {
         operatorOpenId,
       });
     }
-    const route = messageId ? this.#cardKeys.get(messageId) : null;
+    let route = messageId ? this.#cardKeys.get(messageId) : null;
     // 卡片交互算一次活动：运行中区块的静默刷新按「10 分钟无刷新/交互」停止。
     if (route?.chatId) this.#touchRunningRefresh(route.chatId);
     // 模型卡窗口起点：null 表示「未定位」（打开时让当前模型居中），
@@ -3637,7 +3637,15 @@ export class FeishuHarnessBridge {
     const presetPage = route?.presetPage ?? 0;
     const workspacePage = route?.workspacePage ?? 0;
     // 事件通知分页卡的动作值 notice:<storeKey>:<page>（解析见 #parseNoticeAction）。
+    // 交互响应类动作（审批/提问作答/通知翻页）不走命令权限：先于路由判定求值，
+    // 「已登记卡」与「旧卡路由重建」两条路径共用同一口径。
+    const isInteractionResponse = resolvedAction.startsWith('approve:')
+      || resolvedAction.startsWith('reject:')
+      || resolvedAction.startsWith('answer:')
+      // 通知翻页是只读导航：凡能看到通知的人都可以翻页，不走命令权限。
+      || resolvedAction.startsWith('notice:');
     const noticeAction = action.startsWith('notice:') ? this.#parseNoticeAction(action) : null;
+    let routeWasReconstructed = false;
     if (!route) {
       // 通知分页卡先于路由兜底：#cardKeys 容量淘汰可能先于通知状态发生，
       // 此时分页状态仍在，按通知自带的会话类型评估同一套访问策略后照常翻页；
@@ -3679,28 +3687,80 @@ export class FeishuHarnessBridge {
         }
         return Promise.resolve();
       }
-      // A route is also the trusted direct/group scope for the unified policy.
-      // Without it, fail closed instead of producing an unauthorised side effect.
-      if (this.#accessPolicy) return Promise.resolve();
-      // Legacy callers without a unified policy still receive the current
-      // expired-card guidance introduced by the upstream thread-reply fix.
-      // The card predates this process (the in-memory mapping resets on
-      // restart) or never came from us: nudge instead of staying silent.
+      // 卡片路由持久化（86185336）只覆盖部署后发出的卡；部署前发出的旧菜单卡
+      // 在 state.json 里没有可水合的路由，重启后按压会落到这里。旧处理是
+      // accessPolicy 存在时整体静默——用户手里的旧助手中心卡从此毫无反馈，
+      // 「重启后切换工作区/模型没反应」的现场即由此而来。现在先尝试用事件自带
+      // 的会话身份反查对话键重建路由（能证明卡属于本机器人的哪个对话才合成），
+      // 重建成功且按同一套统一策略放行时，让动作继续走与已登记卡完全相同的
+      // 分发路径；重建失败时给被策略允许的操作者明确回执，未授权者维持静默。
       const chatId = nonEmptyString(event?.context?.open_chat_id)
         ?? nonEmptyString(event?.open_chat_id)
         ?? nonEmptyString(event?.chat_id);
-      if (chatId) {
-        this.#send(chatId, t('这个菜单已过期，请回复 /m 重新打开。'), { replyTo: messageId }).catch(() => undefined);
+      const reconstructed = this.#accessPolicy
+        ? this.#reconstructCardRoute(messageId, operatorOpenId, chatId)
+        : null;
+      if (reconstructed) {
+        const reconstructedType = reconstructed.key.startsWith('p2p:') ? 'direct' : 'group';
+        const reconstructedAccess = evaluateInboundAccess(this.#accessPolicy, {
+          conversationType: reconstructedType,
+          senderIds: operatorOpenId,
+          isCommand: !isInteractionResponse,
+        });
+        if (reconstructedAccess.allowed) {
+          this.#logger.info?.('[dsh-feishu] 旧卡路由重建 [card route reconstructed]', {
+            event: 'card_action_route_reconstructed',
+            messageId,
+            action,
+            operatorOpenId,
+            chatId,
+            conversationKey: reconstructed.key,
+            conversationType: reconstructedType,
+          });
+          route = reconstructed;
+          routeWasReconstructed = true;
+        } else {
+          this.#logAccessDenied(reconstructedType, reconstructedAccess.reason);
+          if (reconstructedAccess.reason === 'command-not-allowed') {
+            return this.#send(reconstructed.chatId, t(COMMAND_PERMISSION_DENIED_MESSAGE))
+              .catch(() => undefined);
+          }
+          // 与已登记卡的拒绝口径一致：交互类动作（审批/作答）明确拒绝，
+          // 其余静默。
+          if (resolvedAction.startsWith('answer:') || resolvedAction.startsWith('answerCustom:')) {
+            return this.#send(reconstructed.chatId, t('你没有权限回答这个问题。'))
+              .catch(() => undefined);
+          }
+          return Promise.resolve();
+        }
+      } else {
+        // 无法证明这张卡属于本机器人的哪个对话：维持既有 fail-closed 边界
+        // （未登记的陌生卡不产生任何回复或副作用，路由本身才是统一策略的
+        // 受信会话范围），但不再无痕——warn 日志带 messageId/action/操作者，
+        // 排查「点了没反应」时先看这里。真正的旧卡场景由上面的重建分支
+        // 兜住：只要会话绑定里还有这个对话，切换就会完整执行并回执。
+        this.#logger.warn?.('[dsh-feishu] 卡片动作丢弃：本进程未登记该卡 [unknown card action dropped]', {
+          event: 'card_action_unknown_card',
+          messageId,
+          action,
+          operatorOpenId,
+          chatId,
+          hasAccessPolicy: this.#accessPolicy != null,
+        });
+        if (!this.#accessPolicy) {
+          // Legacy callers without a unified policy still receive the current
+          // expired-card guidance introduced by the upstream thread-reply fix.
+          // The card predates this process (the in-memory mapping resets on
+          // restart) or never came from us: nudge instead of staying silent.
+          if (chatId) {
+            this.#send(chatId, t('这个菜单已过期，请回复 /m 重新打开。'), { replyTo: messageId }).catch(() => undefined);
+          }
+        }
+        return Promise.resolve();
       }
-      return Promise.resolve();
     }
     const conversationType = route.key.startsWith('p2p:') ? 'direct'
       : route.key.startsWith('group:') ? 'group' : null;
-    const isInteractionResponse = resolvedAction.startsWith('approve:')
-      || resolvedAction.startsWith('reject:')
-      || resolvedAction.startsWith('answer:')
-      // 通知翻页是只读导航：凡能看到通知的人都可以翻页，不走命令权限。
-      || resolvedAction.startsWith('notice:');
     const access = evaluateInboundAccess(this.#accessPolicy, {
       conversationType,
       senderIds: operatorOpenId,
@@ -3726,7 +3786,15 @@ export class FeishuHarnessBridge {
     this.#cardKeys.delete(messageId);
     this.#cardKeys.set(messageId, route);
     const newSessionActionId = nonEmptyString(actionValue.newSessionActionId);
-    if (resolvedAction === 'new' && (!route.menuContext || !newSessionActionId)) return Promise.resolve();
+    if (resolvedAction === 'new' && (!route.menuContext || !newSessionActionId)) {
+      // 路由重建的旧卡没有可校验的 newSessionActionId（内存上下文不持久化）：
+      // 新会话按钮不能直接执行，但必须给明确指引而不是静默。
+      if (routeWasReconstructed && !route.menuContext) {
+        return this.#send(route.chatId, t('这张卡片来自服务重启之前，请回复 /m 重新打开菜单后再新建会话。'), { replyTo: messageId })
+          .catch(() => undefined);
+      }
+      return Promise.resolve();
+    }
     const entry = { ...route, messageId, selections: multiValues, operatorOpenId, newSessionActionId, modelOffset, presetPage, workspacePage };
     const source = nonEmptyString(actionValue.source);
     const formText = nonEmptyString(formValue.steer_text);
@@ -4718,6 +4786,36 @@ export class FeishuHarnessBridge {
         }
       }
     }
+  }
+
+  /**
+   * 旧菜单卡的路由重建兜底：卡片路由持久化只覆盖部署后发出的卡，部署前发出
+   * 的旧卡在 state.json 里没有可水合的路由，重启/重连后按压会查不到路由。
+   * 这里用事件自带的会话身份（operator open_id / open_chat_id）在本机器人
+   * 已登记的会话绑定里反查对话键——私聊键 `p2p:<openId>[:…]`、群键
+   * `group:<chatId>[:…]`——只有能证明「这张卡属于本机器人的哪个对话」才合成
+   * 最小路由（key + chatId）；后续仍要与已登记卡一样经过统一访问策略，不能
+   * 因为路由是合成的就跳过任何校验。会话绑定按 chatId 清理（`/new`、换绑）
+   * 后查不到键，返回 null，让调用方走明确指引分支。
+   * @returns {{key: string, chatId: string} | null}
+   */
+  #reconstructCardRoute(messageId, operatorOpenId, chatId) {
+    if (!messageId || !operatorOpenId || !chatId) return null;
+    const sessions = this.#state?.snapshot?.()?.sessions;
+    const keys = sessions && typeof sessions === 'object' && !Array.isArray(sessions)
+      ? Object.keys(sessions)
+      : [];
+    // 群对话按卡所在聊天反查（事件里的 open_chat_id 可靠）。
+    const groupKey = keys.find((candidate) => (
+      candidate === `group:${chatId}` || candidate.startsWith(`group:${chatId}:`)
+    ));
+    if (groupKey) return { key: groupKey, chatId };
+    // 私聊按操作者反查：按旧卡的人就是私聊对端本人。
+    const directKey = keys.find((candidate) => (
+      candidate === `p2p:${operatorOpenId}` || candidate.startsWith(`p2p:${operatorOpenId}:`)
+    ));
+    if (directKey) return { key: directKey, chatId };
+    return null;
   }
 
   /**
