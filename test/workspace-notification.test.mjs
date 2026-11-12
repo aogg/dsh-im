@@ -1178,12 +1178,16 @@ async function flushAsync() {
   for (let i = 0; i < 4; i += 1) await new Promise((resolve) => setImmediate(resolve));
 }
 
-function timeoutHarness({ delivered, thresholdsFor, logger = null } = {}) {
+function timeoutHarness({ delivered, thresholdsFor, logger = null, listTargets = null } = {}) {
   const service = {
-    listWorkspaceNotificationTargets: async () => [{
-      channel: 'feishu', botId: 'bot-a', targetId: 'tgt_one',
-      target: { targetId: 'tgt_one', kind: 'user', route: { openId: 'ou_one' } },
-    }],
+    // 默认一个工作区通知目标；listTargets(workspace, event) 让用例按工作区/
+    // 事件造「没有接收者」的真实失败路径（血缘去重要求空投递不吞族内通知）。
+    listWorkspaceNotificationTargets: async (workspace, event) => (listTargets
+      ? listTargets(workspace, event)
+      : [{
+        channel: 'feishu', botId: 'bot-a', targetId: 'tgt_one',
+        target: { targetId: 'tgt_one', kind: 'user', route: { openId: 'ou_one' } },
+      }]),
     listSessionSyncTargets: async () => [],
     sendWorkspaceNotice: async (botId, target, text, options) => {
       delivered.push({ botId, targetId: target.targetId, text, options });
@@ -1597,6 +1601,255 @@ test('close() clears every armed timeout timer', async (t) => {
     { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }, 'other');
   await flushAsync();
   assert.equal(delivered.length, 0);
+});
+
+// ── 会话超时通知：血缘（父/子/孙）去重 ──────────────────────────────────────
+// 父子/祖孙会话共享 familyKey：一次连续活动窗口内同一阈值只发一条（先到点者
+// 发），不同阈值各自独立；只有 notify() 真的投递到 ≥1 个准入目标才记账；族内
+// 回合全部结束后才清账（close() 全清）。下面全部用真实事件流 + mock 计时器。
+
+/** delivered 里还混着 turn/end 的完成通知，计数只挑「超时」这一类。 */
+const timeoutNotices = (delivered) => delivered.filter((entry) => entry.text.startsWith('⏰[超时]'));
+
+/** 父会话：没有 parentSession，是血缘链的根。 */
+const parentSessionOf = (id, cwd = '/code/www/demo') => ({ id, title: '父会话', header: { cwd } });
+
+/** 子会话：header.parentSession 指向直接父、origin=subagent。 */
+const childSessionOf = (id, parentId, cwd = '/code/www/demo') => ({
+  id, title: '子会话', header: { cwd, origin: 'subagent', parentSession: parentId },
+});
+
+/** debug/warn 分桶记录：断言跳过原因只写 debug、空投递写 warn 等行为。 */
+function recordingLogger() {
+  const debug = [];
+  const warn = [];
+  return {
+    debug,
+    warn,
+    logger: { debug: (message) => debug.push(message), warn: (message) => warn.push(message) },
+  };
+}
+
+const startTurn = (notifier, session, turn = 1) =>
+  notifier.enqueue(session.id, session, { type: 'turn/start', data: { turn } }, 'other');
+
+const endTurn = (notifier, session, turn = 1, reason = { kind: 'completed' }) =>
+  notifier.enqueue(session.id, session, { type: 'turn/end', data: { turn, reason } }, 'other');
+
+const promptTurn = (notifier, session, text, rpcId) =>
+  notifier.enqueue(session.id, session, userMessage(text, rpcId), 'im');
+
+test('parent and child sharing a threshold emit exactly one family timeout notice', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  const { debug, logger } = recordingLogger();
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [40], logger });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  // 真实场景里两个会话不会同毫秒开工：父先跑 1 分钟再开子会话，让父子计时器
+  // 各自独立到点（不是同一次 tick 里靠族内并发串行化兜住去重）。
+  await startTurn(notifier, parent);
+  await promptTurn(notifier, parent, '先跑父任务', 'rpc-parent');
+  t.mock.timers.tick(TIMEOUT_TICK(1));
+  await flushAsync();
+  await startTurn(notifier, child);
+  await promptTurn(notifier, child, '再跑子任务', 'rpc-child');
+  assert.equal(timeoutNotices(delivered).length, 0);
+
+  // 39 分钟之后父会话到点（t=40）：先到点者发一条。
+  t.mock.timers.tick(TIMEOUT_TICK(39));
+  await flushAsync();
+  let notices = timeoutNotices(delivered);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /Session ID：session-parent/u, '先到点的父会话发');
+  assert.match(notices[0].text, /已超过设定阈值（40 分钟）仍未结束/u);
+
+  // 1 分钟后子会话到点（t=41）：同一阈值已在族内记过，不再发；只留一条 debug
+  //（带 sessionId 与分钟数，不带用户可见内容）。
+  t.mock.timers.tick(TIMEOUT_TICK(1));
+  await flushAsync();
+  notices = timeoutNotices(delivered);
+  assert.equal(notices.length, 1, '父子同阈值一族只发一条');
+  const skipped = debug.filter((line) => line.includes('session-timeout notice skipped'));
+  assert.equal(skipped.length, 1, '子会话记一条跳过 debug');
+  assert.match(skipped[0], /minutes=40/u);
+  assert.match(skipped[0], /session=session-child/u);
+  assert.equal(notices[0].text.includes('skipped'), false, '跳过原因不进正文');
+
+  // 再走一小时也不会补出第二条。
+  t.mock.timers.tick(TIMEOUT_TICK(60));
+  await flushAsync();
+  assert.equal(timeoutNotices(delivered).length, 1);
+});
+
+test('different thresholds in one family each notify once with their own minutes', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  // 主会话阈值 [40]、子会话阈值 [120]：族内比对只看阈值数值，不同阈值不互相吞。
+  const notifier = timeoutHarness({
+    delivered,
+    thresholdsFor: async (workspace, isSub) => (isSub ? [120] : [40]),
+  });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  await startTurn(notifier, parent);
+  await startTurn(notifier, child);
+
+  t.mock.timers.tick(TIMEOUT_TICK(40));
+  await flushAsync();
+  let notices = timeoutNotices(delivered);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /Session ID：session-parent/u);
+  assert.match(notices[0].text, /已超过设定阈值（40 分钟）仍未结束/u);
+
+  // 子会话的 120 分钟到点：另一条阈值照常发，正文写它自己的分钟数。
+  t.mock.timers.tick(TIMEOUT_TICK(80));
+  await flushAsync();
+  notices = timeoutNotices(delivered);
+  assert.equal(notices.length, 2, '不同阈值各自独立');
+  assert.match(notices[1].text, /类型：子会话\n/u);
+  assert.match(notices[1].text, /Session ID：session-child/u);
+  assert.match(notices[1].text, /已超过设定阈值（120 分钟）仍未结束/u);
+});
+
+test('the family ledger resets only after every turn in the family has ended', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [40] });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  await startTurn(notifier, parent);
+  await startTurn(notifier, child);
+  t.mock.timers.tick(TIMEOUT_TICK(40));
+  await flushAsync();
+  assert.equal(timeoutNotices(delivered).length, 1);
+
+  // 反例：只父会话 turn/end（子会话还在跑），族内窗口不结束、记账不清；父子
+  // 重开新回合后同一阈值仍然不再发。
+  await endTurn(notifier, parent, 1);
+  await startTurn(notifier, parent, 2);
+  await endTurn(notifier, child, 1);
+  await startTurn(notifier, child, 2);
+  t.mock.timers.tick(TIMEOUT_TICK(40));
+  await flushAsync();
+  assert.equal(timeoutNotices(delivered).length, 1,
+    '族内仍有活动回合时窗口不重置，新回合不再发同一阈值');
+
+  // 正向：族内回合全部结束后才清账，下一次工作重新从零计数。
+  await endTurn(notifier, parent, 2);
+  await endTurn(notifier, child, 2);
+  await flushAsync();
+  await startTurn(notifier, parent, 3);
+  t.mock.timers.tick(TIMEOUT_TICK(40));
+  await flushAsync();
+  const notices = timeoutNotices(delivered);
+  assert.equal(notices.length, 2, '族内全部回合结束后重新计数');
+  assert.match(notices[1].text, /Session ID：session-parent/u);
+  assert.match(notices[1].text, /已超过设定阈值（40 分钟）仍未结束/u);
+});
+
+test('a failed family delivery does not swallow a later sibling timeout notice', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  const { debug, warn, logger } = recordingLogger();
+  // 父会话所在工作区一个接收目标都没有（连机器人本体兜底也拿不到目标）：notify()
+  // 记「无接收者」warn、返回 false，不写族内记账；子会话工作区有目标，后到点仍发。
+  const notifier = timeoutHarness({
+    delivered,
+    thresholdsFor: async () => [40],
+    logger,
+    listTargets: (workspace) => (workspace === '/code/www/parent-empty'
+      ? []
+      : [{
+        channel: 'feishu', botId: 'bot-a', targetId: 'tgt_one',
+        target: { targetId: 'tgt_one', kind: 'user', route: { openId: 'ou_one' } },
+      }]),
+  });
+  const parent = parentSessionOf('session-parent', '/code/www/parent-empty');
+  const child = childSessionOf('session-child', 'session-parent', '/code/www/demo');
+  await startTurn(notifier, parent);
+  // 父会话先到点：先走 5 分钟，再开子会话回合（它的 40 分钟在 t=45 到点）。
+  t.mock.timers.tick(TIMEOUT_TICK(5));
+  await flushAsync();
+  await startTurn(notifier, child);
+
+  t.mock.timers.tick(TIMEOUT_TICK(35));
+  await flushAsync();
+  assert.equal(timeoutNotices(delivered).length, 0, '父会话空投递，没有发出超时通知');
+  assert.ok(warn.some((line) => line.includes('[事件通知][无接收者]')
+    && line.includes('event=timeout')
+    && line.includes('workspace="/code/www/parent-empty"')
+    && line.includes('session=session-parent')
+    && line.includes('fallback=bot-self-unavailable')),
+  '空投递留下可定位的无接收者 warn');
+
+  t.mock.timers.tick(TIMEOUT_TICK(5));
+  await flushAsync();
+  const notices = timeoutNotices(delivered);
+  assert.equal(notices.length, 1, '父会话空投递不记账，子会话照常补发');
+  assert.match(notices[0].text, /类型：子会话\n/u);
+  assert.match(notices[0].text, /Session ID：session-child/u);
+  assert.equal(debug.some((line) => line.includes('session-timeout notice skipped')), false,
+    '子会话不是被族内去重跳过');
+});
+
+test('sibling sessions under one parent share a single timeout notice', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  const { debug, logger } = recordingLogger();
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [40], logger });
+  const parent = parentSessionOf('session-parent');
+  const first = childSessionOf('session-child-a', 'session-parent');
+  const second = childSessionOf('session-child-b', 'session-parent');
+  // 三个会话相隔 1 分钟开工：计时器各自到点，只靠族内记账去重。
+  await startTurn(notifier, parent);
+  t.mock.timers.tick(TIMEOUT_TICK(1));
+  await flushAsync();
+  await startTurn(notifier, first);
+  t.mock.timers.tick(TIMEOUT_TICK(1));
+  await flushAsync();
+  await startTurn(notifier, second);
+
+  // t=40 父会话到点发一条。
+  t.mock.timers.tick(TIMEOUT_TICK(38));
+  await flushAsync();
+  let notices = timeoutNotices(delivered);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /Session ID：session-parent/u);
+
+  // t=41 / t=42 两个子会话先后到点：同一父下共一个 familyKey，都被记过挡下。
+  t.mock.timers.tick(TIMEOUT_TICK(1));
+  await flushAsync();
+  t.mock.timers.tick(TIMEOUT_TICK(1));
+  await flushAsync();
+  notices = timeoutNotices(delivered);
+  assert.equal(notices.length, 1, '同一父下的三个会话共一个 familyKey，只发一条');
+  const skipped = debug.filter((line) => line.includes('session-timeout notice skipped'));
+  assert.equal(skipped.length, 2, '两个子会话各记一条跳过 debug');
+  assert.ok(skipped.some((line) => line.includes('session=session-child-a')));
+  assert.ok(skipped.some((line) => line.includes('session=session-child-b')));
+});
+
+test('independent sessions without a parent each keep their own timeout notice', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  const { debug, logger } = recordingLogger();
+  const notifier = timeoutHarness({ delivered, thresholdsFor: async () => [40], logger });
+  const rootA = { id: 'session-root-a', title: '独立会话 A', header: { cwd: '/code/www/demo' } };
+  const rootB = { id: 'session-root-b', title: '独立会话 B', header: { cwd: '/code/www/demo' } };
+  await startTurn(notifier, rootA);
+  await startTurn(notifier, rootB);
+
+  t.mock.timers.tick(TIMEOUT_TICK(40));
+  await flushAsync();
+  const notices = timeoutNotices(delivered);
+  assert.equal(notices.length, 2, '无血缘的两个会话互不影响，各发一条');
+  assert.deepEqual(
+    notices.map((entry) => entry.text.match(/Session ID：([\w-]+)/u)[1]).sort(),
+    ['session-root-a', 'session-root-b'],
+  );
+  assert.equal(debug.some((line) => line.includes('session-timeout notice skipped')), false,
+    '没有血缘的会话不会被族内去重跳过');
 });
 
 // ── 提问通知补字段（questionNotice）────────────────────────────────────────
