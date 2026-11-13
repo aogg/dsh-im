@@ -119,6 +119,7 @@ export async function createProductionController(ctx, config = {}, internals = {
     ...connection,
     workspace: defaultWorkspace,
     ungroupedWorkspace,
+    logger,
     autostart: false,
     dshBin: config.dshBin ?? 'dsh',
     ...(commandExecutor ? { commandExecutor } : {}),

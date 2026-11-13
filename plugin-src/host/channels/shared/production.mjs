@@ -149,6 +149,7 @@ export async function createTokenProductionController(ctx, config, internals, de
     ...connection,
     workspace: defaultWorkspace,
     ungroupedWorkspace,
+    logger,
     autostart: false,
     dshBin: config.dshBin ?? 'dsh',
     ...(commandExecutor ? { commandExecutor } : {}),
