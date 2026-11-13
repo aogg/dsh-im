@@ -3819,6 +3819,8 @@ export class FeishuHarnessBridge {
     const entry = { ...route, messageId, selections: multiValues, operatorOpenId, newSessionActionId, modelOffset, presetPage, workspacePage };
     const source = nonEmptyString(actionValue.source);
     const formText = nonEmptyString(formValue.steer_text);
+    // 过程卡输入框形态的 form_value：输入框 name=step_prompt_text。
+    const stepPromptText = nonEmptyString(formValue.step_prompt_text);
     const eventId = nonEmptyString(event?.event_id)
       ?? nonEmptyString(event?.header?.event_id)
       ?? nonEmptyString(event?.uuid)
@@ -3831,8 +3833,10 @@ export class FeishuHarnessBridge {
       multiValues,
       source,
       formText,
+      stepPromptText,
     });
-    const isStop = resolvedAction === 'stop';
+    const isStepStop = resolvedAction === 'step_stop';
+    const isStop = resolvedAction === 'stop' || isStepStop;
     const rawSteer = resolvedAction.startsWith('steer:')
       ? resolvedAction.slice('steer:'.length)
       : null;
@@ -3842,9 +3846,27 @@ export class FeishuHarnessBridge {
       && option !== null
       && option !== STEER_CUSTOM_SENTINEL)
       || (action === 'steer' && source === 'form' && formText !== null)
-      || (rawSteer !== null && rawSteer !== '' && !isCustomSteer);
+      || (rawSteer !== null && rawSteer !== '' && !isCustomSteer)
+      || (action === 'step_prompt_submit' && source === 'form' && stepPromptText !== null);
 
     return this.#queueCardAction(entry, identity, async () => {
+      // 过程卡交互区：停止 / 展开输入框 / 取消输入 / 表单提交提示词。
+      if (action === 'step_stop') {
+        await this.#handleStepCardStop(entry);
+        return;
+      }
+      if (action === 'step_prompt') {
+        await this.#handleStepCardPromptToggle(entry, true);
+        return;
+      }
+      if (action === 'step_prompt_cancel') {
+        await this.#handleStepCardPromptToggle(entry, false);
+        return;
+      }
+      if (action === 'step_prompt_submit') {
+        await this.#handleStepCardPromptSubmit(entry, stepPromptText ?? '');
+        return;
+      }
       // 补充指令卡片：快捷下拉(source=quick, option=指令) / 表单提交(source=form)
       if (action === 'steer') {
         if (source === 'quick' && option) {
@@ -5532,10 +5554,13 @@ export class FeishuHarnessBridge {
 
   /**
    * Stop the running task in the bound session (mirrors `/stop`).
+   * Returns the runControlCommand result (null when it threw) so the step
+   * card's stop button can distinguish an accepted stop from a no-op.
    */
   async #handleStop(key, chatId, replyTo = null) {
+    let result = null;
     try {
-      let result = await runControlCommand(
+      result = await runControlCommand(
         '/stop', this.#harness, this.#state, key, {
           signal: this.#signal,
           control: { owner: this, key },
@@ -5551,7 +5576,79 @@ export class FeishuHarnessBridge {
       await this.#send(chatId, result?.message || t('/stop 执行完成。'), { replyTo });
     } catch (error) {
       await this.#sendFailure(chatId, error, { logLabel: 'stop', replyTo });
+      return null;
     }
+    return result ?? null;
+  }
+
+  /**
+   * The running card's ⏹ stop press: the same chain as `/stop` (runControlCommand
+   * → markStepStopRequested → cancel pending question/approval), feedback via
+   * the command's own copy. The press is one-shot per card: the first accepted
+   * press latches `stopRequested` so repeated presses answer with an explicit
+   * notice instead of a second /stop round; a stop that did not take effect
+   * releases the latch so the button stays retryable.
+   */
+  async #handleStepCardStop(entry) {
+    const card = this.#stepCards.get(entry.key);
+    if (!card || card.broken) {
+      await this.#send(entry.chatId, t('当前聊天没有正在运行的任务。'), { replyTo: entry.messageId ?? null });
+      return;
+    }
+    if (card.stopRequested === true) {
+      await this.#send(entry.chatId, t('停止请求已提交，请等待任务停止。'), { replyTo: entry.messageId ?? null });
+      return;
+    }
+    card.stopRequested = true;
+    const result = await this.#handleStop(entry.key, entry.chatId, entry.messageId ?? null);
+    if (result?.stopped !== true) card.stopRequested = false;
+  }
+
+  /**
+   * Swap the running card between the button pair and the prompt input form.
+   * The shape lives in the card state (`promptInputOpen`), so every later
+   * content re-render keeps the form open until submit/cancel/seal. Toggle
+   * renders skip the coalescing wait so the form appears immediately.
+   */
+  async #handleStepCardPromptToggle(entry, open) {
+    const card = this.#stepCards.get(entry.key);
+    if (!card || card.broken) {
+      await this.#send(entry.chatId, t('任务已结束，没有正在运行的任务，无法补充指令。请直接发送消息开始新任务。'), { replyTo: entry.messageId ?? null });
+      return;
+    }
+    if (Boolean(card.promptInputOpen) === open) return;
+    card.promptInputOpen = open;
+    this.#renderStepCardImmediately(entry.key, card.chatId);
+  }
+
+  /**
+   * The prompt form's submit: restore the button shape first (the card stops
+   * being an input), then inject the text through the same `/steer` chain as
+   * the custom steer card (#sendSteer keeps enhancement + pending-interaction
+   * guard); its result arrives as a separate reply message.
+   */
+  async #handleStepCardPromptSubmit(entry, text) {
+    const card = this.#stepCards.get(entry.key);
+    const body = typeof text === 'string' ? text.trim() : '';
+    if (!card || card.broken) {
+      await this.#send(entry.chatId, t('任务已结束，没有正在运行的任务，无法补充指令。请直接发送消息开始新任务。'), { replyTo: entry.messageId ?? null });
+      return;
+    }
+    if (!body) {
+      await this.#send(entry.chatId, t('请输入提示词后再提交。'), { replyTo: entry.messageId ?? null });
+      return;
+    }
+    card.promptInputOpen = false;
+    this.#renderStepCardImmediately(entry.key, card.chatId);
+    await this.#sendSteer(entry, body);
+  }
+
+  /** Queue a step-card render without the coalescing wait (explicit UI toggles). */
+  #renderStepCardImmediately(key, chatId) {
+    const card = this.#stepCards.get(key);
+    if (!card || card.broken) return;
+    card.lastRenderAt = 0;
+    this.#queueStepCardRender(key, chatId);
   }
 
   /**
@@ -6764,6 +6861,13 @@ export class FeishuHarnessBridge {
         // visible on a delivered card).
         answerVersion: 0,
         renderedAnswerVersion: 0,
+        // Interactive footer of the running card, owned by card presses:
+        // promptInputOpen swaps the stop/prompt button pair for the prompt
+        // input form and survives every content re-render until submit,
+        // cancel or the turn's seal; stopRequested gives the stop button its
+        // one-press semantics (repeat presses answer with an explicit notice).
+        promptInputOpen: false,
+        stopRequested: false,
       };
       this.#stepCards.set(key, card);
     }
@@ -6896,7 +7000,7 @@ export class FeishuHarnessBridge {
    * their lifecycle is owned by the ask path, not the mirror recovery.
    * lastContent keeps stepStreamCard's raw JSON string (single-encoded).
    */
-  async #persistMirrorState(card, liveBlocks, status, stepCardPanels) {
+  async #persistMirrorState(card, liveBlocks, status, stepCardPanels, controls = null) {
     const sessionId = card.sessionSyncSessionId;
     if (!sessionId || typeof this.#state.setMirror !== 'function') return;
     await this.#state.setMirror(card.sessionSyncKey, {
@@ -6904,7 +7008,7 @@ export class FeishuHarnessBridge {
       chatId: card.chatId,
       cardIds: [...card.cardIds],
       claimedAt: Date.now(),
-      lastContent: stepStreamCard(liveBlocks, { status, stepCardPanels, workspaceTitle: card.workspaceTitle ?? undefined }),
+      lastContent: stepStreamCard(liveBlocks, { status, stepCardPanels, workspaceTitle: card.workspaceTitle ?? undefined, controls }),
       blocks: structuredClone(card.blocks), answerStart: card.answerStart, answerEnd: card.answerEnd,
       lastSeq: this.#sessionSyncTurns.get(card.sessionSyncKey)?.lastSeq ?? -1,
       pendingStep: this.#sessionSyncTurns.get(card.sessionSyncKey)?.pendingStep ?? null,
@@ -6912,7 +7016,7 @@ export class FeishuHarnessBridge {
   }
 
   /** Sync only this interaction's cards; earlier interactions remain sealed. */
-  async #syncStepCardChunks(card, chunks, status, stepCardPanels) {
+  async #syncStepCardChunks(card, chunks, status, stepCardPanels, controls = null) {
     const answerVersion = card.answerVersion ?? 0;
     const activeIds = card.cardIds.slice(card.activeCardStart);
     const groups = chunks.length ? [...chunks] : [[]];
@@ -6923,10 +7027,13 @@ export class FeishuHarnessBridge {
     }
     // Serialize before the first await: a concurrent draft must not change the
     // payload halfway through this render or be marked as already delivered.
+    // Only the live (last) chunk carries the interactive footer; sealed spill
+    // chunks stay inert so their history never grows buttons.
     const contents = groups.map((blocks, index) => stepStreamCard(blocks, {
       status: index === groups.length - 1 ? status : 'sealed',
       stepCardPanels,
       workspaceTitle: card.workspaceTitle ?? undefined,
+      controls: index === groups.length - 1 ? controls : null,
     }));
     for (let index = 0; index < contents.length; index += 1) {
       let id = activeIds[index];
@@ -6936,9 +7043,15 @@ export class FeishuHarnessBridge {
           await this.#patchStepCard(id, content);
         }
       } else {
+        // Register the conversation key for the live card only, so the button
+        // callbacks can locate the session; sealed spill chunks get no route.
+        const isLiveChunk = index === contents.length - 1;
+        const routed = isLiveChunk && status === 'running' && !card.deliveryViaOpenId
+          ? { key: card.key }
+          : {};
         id = await this.#sendCard(card.chatId, content, card.deliveryViaOpenId
-          ? { receiveIdType: 'open_id' }
-          : { replyTo: card.replyToMessageId });
+          ? { receiveIdType: 'open_id', ...routed }
+          : { replyTo: card.replyToMessageId, ...routed });
         card.cardIds.push(id);
         activeIds.push(id);
       }
@@ -6963,6 +7076,19 @@ export class FeishuHarnessBridge {
     return typeof title === 'string' && title.trim() ? title.trim() : basename(current);
   }
 
+  /**
+   * The interactive footer of the live running card, snapshotted once per
+   * render: the actual render, the byte-budget split and the session-sync
+   * mirror must all see the same shape even if a press flips the form while
+   * this render's sends are still in flight (Issue-326 lesson).
+   * Session-sync mirror cards are omitted: their keys are mirror-scoped, not
+   * conversation keys, so /stop-style control has no session to bind to.
+   */
+  #stepCardControls(card) {
+    if (card.deliveryViaOpenId) return null;
+    return { kind: card.promptInputOpen === true ? 'prompt' : 'actions' };
+  }
+
   async #renderStepCardNow(chatId, card) {
     if (card.broken) return;
     if (card.workspaceTitle === undefined) {
@@ -6971,12 +7097,13 @@ export class FeishuHarnessBridge {
       card.workspaceTitle = await this.#stepCardWorkspaceTitle(card.key).catch(() => null);
     }
     const stepCardPanels = this.#stepCardPanels;
-    const chunks = splitStepStreamCardBlocks(card.blocks, undefined, undefined, stepCardPanels);
+    const controls = this.#stepCardControls(card);
+    const chunks = splitStepStreamCardBlocks(card.blocks, undefined, undefined, stepCardPanels, controls);
     if (!chunks.length && card.messageId === null) return;
     const live = chunks[chunks.length - 1] ?? [];
     try {
-      await this.#syncStepCardChunks(card, chunks, 'running', stepCardPanels);
-      await this.#persistMirrorState(card, live, 'running', stepCardPanels);
+      await this.#syncStepCardChunks(card, chunks, 'running', stepCardPanels, controls);
+      await this.#persistMirrorState(card, live, 'running', stepCardPanels, controls);
       card.lastRenderAt = this.#stepPushClock.now();
     } catch (error) {
       card.broken = true;
@@ -7092,6 +7219,9 @@ export class FeishuHarnessBridge {
     card.chunkCount = 1;
     card.answerStart = null;
     card.answerEnd = null;
+    // The prompt form belonged to the sealed card; the fresh card opens with
+    // the button pair again.
+    card.promptInputOpen = false;
     card.lastRenderAt = 0;
   }
 

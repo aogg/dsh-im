@@ -67,6 +67,65 @@ test('streaming card splitting measures the selected panel expansion at the byte
   assert.ok(chunks.every((chunk) => Buffer.byteLength(stepStreamCard(chunk, { stepCardPanels })) <= limit));
 });
 
+test('running step card renders stop/prompt controls below the status line only while running', () => {
+  const blocks = [{ kind: 'message', text: '过程内容' }];
+  const card = JSON.parse(stepStreamCard(blocks, { controls: { kind: 'actions' } }));
+  const elements = card.body.elements;
+  assert.deepEqual(
+    buttons(card).map((button) => button.behaviors[0].value.action),
+    ['step_stop', 'step_prompt'],
+    'the running card ends with the stop / force-prompt pair',
+  );
+  assert.equal(elements.at(-2).tag, 'hr', 'a separator sits between the status line and the pair');
+  assert.deepEqual(
+    elements.at(-1).columns.map((column) => column.elements[0].text.content),
+    ['⏹ 停止任务', '✍️ 强制提交提示词'],
+  );
+  assert.match(JSON.stringify(elements.at(-3)), /_运行中_/, 'the status line stays above the controls');
+  for (const status of ['completed', 'stopped', 'aborted', 'sealed']) {
+    const finished = JSON.parse(stepStreamCard(blocks, { status, controls: { kind: 'actions' } }));
+    assert.deepEqual(buttons(finished), [], `${status} never renders controls`);
+    assert.equal(JSON.stringify(finished).includes('step_prompt'), false);
+  }
+});
+
+test('running step card prompt form swaps the pair for an input, a submit and a cancel button', () => {
+  const blocks = [{ kind: 'message', text: '过程内容' }];
+  const card = JSON.parse(stepStreamCard(blocks, { controls: { kind: 'prompt' } }));
+  const forms = card.body.elements.filter((element) => element.tag === 'form');
+  assert.equal(forms.length, 1, 'the prompt form is rendered');
+  const [input] = forms[0].elements.filter((element) => element.tag === 'input');
+  assert.equal(input.name, 'step_prompt_text');
+  const [submit] = forms[0].elements.filter((element) => element.tag === 'button');
+  assert.equal(submit.name, 'step_prompt_submit');
+  assert.equal(submit.form_action_type, 'submit');
+  assert.deepEqual(submit.behaviors[0].value, { action: 'step_prompt_submit', source: 'form' });
+  assert.deepEqual(
+    buttons(card).map((button) => button.behaviors[0].value.action),
+    ['step_prompt_submit', 'step_prompt_cancel'],
+    'the form submit button plus the cancel callback button, no stop button',
+  );
+  for (const status of ['completed', 'stopped', 'aborted', 'sealed']) {
+    const finished = JSON.parse(stepStreamCard(blocks, { status, controls: { kind: 'prompt' } }));
+    assert.equal(
+      finished.body.elements.some((element) => element.tag === 'form'),
+      false,
+      `${status} never renders the prompt form`,
+    );
+  }
+});
+
+test('splitting budgets the interactive footer so chunk math matches the live render', () => {
+  const blocks = [{ kind: 'tools', lines: ['first'] }, { kind: 'tools', lines: ['second'] }];
+  const rendered = (chunk) => stepStreamCard(chunk, { controls: { kind: 'prompt' } });
+  const limit = Buffer.byteLength(rendered(blocks)) - 1;
+  assert.equal(splitStepStreamCardBlocks(blocks, limit).length, 1, 'without controls one chunk fits');
+  const chunks = splitStepStreamCardBlocks(blocks, limit, undefined, undefined, { kind: 'prompt' });
+  assert.equal(chunks.length, 2, 'the form bytes push the second block over the limit');
+  assert.deepEqual(chunks.flat(), blocks);
+  assert.ok(chunks.every((chunk) => Buffer.byteLength(rendered(chunk)) <= limit));
+});
+
 test('approval cards replace actions with the resolved text and preserve operation details', () => {
   const details = {
     toolName: 'write',

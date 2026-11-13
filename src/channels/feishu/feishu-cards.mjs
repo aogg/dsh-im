@@ -1491,9 +1491,13 @@ export const STEP_STREAM_CARD_MAX_BYTES = 24_000;
  * collapsed "process details" panel so the sealed card stays compact.
  * `workspaceTitle` prefixes the card header with the conversation's effective
  * workspace name when the caller can resolve one.
+ * `controls` renders the interactive footer below the status line on a running
+ * card only: `{ kind: 'actions' }` shows the stop / force-prompt button pair,
+ * `{ kind: 'prompt' }` swaps the pair for the prompt input form. Terminal and
+ * sealed cards never render controls regardless of this option.
  */
 
-export function stepStreamCard(rawBlocks, { status = 'running', stepCardPanels, workspaceTitle } = {}) {
+export function stepStreamCard(rawBlocks, { status = 'running', stepCardPanels, workspaceTitle, controls } = {}) {
   const running = status === 'running';
   const panels = normalizeFeishuStepCardPanels(stepCardPanels);
   const elements = [];
@@ -1526,6 +1530,16 @@ export function stepStreamCard(rawBlocks, { status = 'running', stepCardPanels, 
   if (elements.length === 0) elements.push({ tag: 'markdown', content: ' ' });
   if (status !== 'sealed') {
     elements.push({ tag: 'markdown', content: `_${stepStatusText(status)}_` });
+  }
+  if (running && controls?.kind === 'actions') {
+    // 活动过程卡的交互区：状态行之下并排「停止」与「强制提交提示词」。
+    elements.push(
+      { tag: 'hr' },
+      buttonPair(t('⏹ 停止任务'), 'step_stop', t('✍️ 强制提交提示词'), 'step_prompt'),
+    );
+  } else if (running && controls?.kind === 'prompt') {
+    // 输入框形态：form（输入 + 提交）与取消按钮；提交/取消都走卡片回调。
+    elements.push({ tag: 'hr' }, stepPromptFormElement(), button(t('取消'), 'step_prompt_cancel'));
   }
   return JSON.stringify({
     schema: '2.0',
@@ -1573,6 +1587,32 @@ function stepPanel(lines, { title, expanded }) {
       icon_expanded_angle: -180,
     },
     elements: [{ tag: 'markdown', content: lines.join('\n') }],
+  };
+}
+
+/** The prompt-input form of a running step card (input + submit, Card 2.0 form). */
+function stepPromptFormElement() {
+  return {
+    tag: 'form',
+    name: 'step_prompt_form',
+    elements: [
+      {
+        tag: 'input',
+        name: 'step_prompt_text',
+        placeholder: { tag: 'plain_text', content: t('输入要强制提交的提示词') },
+      },
+      {
+        tag: 'button',
+        // Card 2.0 form controls need stable names so the client can construct
+        // a submit action (and expose action.form_value) reliably.
+        name: 'step_prompt_submit',
+        text: { tag: 'plain_text', content: t('提交') },
+        type: 'primary',
+        width: 'fill',
+        form_action_type: 'submit',
+        behaviors: [{ type: 'callback', value: { action: 'step_prompt_submit', source: 'form' } }],
+      },
+    ],
   };
 }
 
@@ -1755,6 +1795,7 @@ export function splitStepStreamCardBlocks(
   limit = STEP_STREAM_CARD_MAX_BYTES,
   maxTables = STEP_STREAM_CARD_MAX_TABLES,
   stepCardPanels,
+  controls,
 ) {
   // A single block can carry more tables than a card accepts — one short answer
   // with six small tables — and splitting only between blocks cannot help. Each
@@ -1767,7 +1808,12 @@ export function splitStepStreamCardBlocks(
   const chunks = [];
   let current = [];
   for (const block of list) {
-    const tooLarge = Buffer.byteLength(stepStreamCard([...current, block], { stepCardPanels }), 'utf8') > limit;
+    // The byte budget renders the running-status card WITH the same interactive
+    // footer the live render will carry, so the size math matches delivery.
+    const tooLarge = Buffer.byteLength(
+      stepStreamCard([...current, block], { stepCardPanels, controls }),
+      'utf8',
+    ) > limit;
     const tooManyTables = stepStreamCardTableCount([...current, block]) > maxTables;
     if (current.length > 0 && (tooLarge || tooManyTables)) {
       chunks.push(current);

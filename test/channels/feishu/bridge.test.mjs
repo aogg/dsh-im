@@ -11617,6 +11617,316 @@ test('step push streaming_card mode: /stop during a turn seals the card 已停�
   assert.ok(!text.some((line) => line.includes('被停止的答案')), 'the answer stays inside the card');
 });
 
+/** The latest rendered step-card content (created card or patched content). */
+function latestStepCard(interactiveCreates, patches) {
+  return patches.at(-1)?.content ?? interactiveCreates.at(-1) ?? null;
+}
+
+function stepCardHasAction(card, action) {
+  return Boolean(card) && buttonsFromCard(card).some((button) => callbackAction(button) === action);
+}
+
+function stepCardForm(card) {
+  return (card?.body?.elements ?? []).filter((element) => element.tag === 'form')
+    .find((form) => form.elements.some((element) => element.tag === 'input' && element.name === 'step_prompt_text'))
+    ?? null;
+}
+
+function stepPromptSubmitEvent(messageId, promptText, operatorOpenId = 'ou_user') {
+  return {
+    operator: { open_id: operatorOpenId },
+    action: {
+      value: { action: 'step_prompt_submit', source: 'form' },
+      form_value: { step_prompt_text: promptText },
+    },
+    context: { open_message_id: messageId },
+  };
+}
+
+/**
+ * 渲染链合并窗口：patch 落地到 renderChain 的 finally 之间有微秒级间隙，
+ * 紧随其后的下一次 queueStepCardRender 会被合并吞掉（既有节流语义）。断言
+ * 通过后先等链路落定，再发下一次点击/内容更新，保证用例只测目标行为。
+ */
+async function stepCardSettle() {
+  await new Promise((resolve) => setTimeout(resolve, 30));
+}
+
+test('step push streaming_card mode: the running card carries stop/prompt controls, the seal removes them', async (t) => {
+  const fixture = stateFixture([['p2p:ou_user', 'session-active']]);
+  const { client, interactiveCreates, patches, text, ids } = stepCardClient();
+  const { stepPushClock } = stepPushClockFixture();
+  const ready = deferred();
+  const finish = deferred();
+  const bridge = new FeishuHarnessBridge({
+    client,
+    channel: stepPushChannel({}),
+    harness: stepPushHarness(async (_sessionId, _text, options) => {
+      await options.onUpdate({ type: 'tool', name: 'bash', arguments: '{"command":"sleep"}' });
+      ready.resolve();
+      await finish.promise;
+      return '最终答案';
+    }),
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+    stepPush: true,
+    stepPushMode: 'streaming_card',
+    stepPushClock,
+  });
+  t.after(() => finish.resolve());
+
+  const turn = bridge.accept(event('om_step_ctl_1', '跑长任务'));
+  await ready.promise;
+  await eventually(
+    () => stepCardHasAction(latestStepCard(interactiveCreates, patches), 'step_stop'),
+    'the running card grows the stop control',
+  );
+  const card = latestStepCard(interactiveCreates, patches);
+  assert.ok(stepCardHasAction(card, 'step_prompt'), 'both controls render on the running card');
+  assert.equal(ids.length, 1, 'the controls ride the process card, no extra message is sent');
+  assert.deepEqual(text, [], 'controls add no extra posts either');
+  finish.resolve();
+  await turn;
+  await bridge.waitForIdle();
+  const sealed = JSON.stringify(patches.at(-1)?.content ?? {});
+  assert.ok(!sealed.includes('step_stop') && !sealed.includes('step_prompt'), 'the sealed card has no controls');
+  assert.ok(sealed.includes('已完成'), 'the seal still marks the card completed');
+});
+
+test('step push streaming_card mode: the card stop button runs the /stop chain, seals 已停止 and repeats with a notice', async () => {
+  const fixture = stateFixture([['p2p:ou_user', 'session-active']]);
+  const { client, interactiveCreates, patches, text, ids } = stepCardClient();
+  const { stepPushClock } = stepPushClockFixture();
+  const { calls, harness } = activeTurnHarness();
+  const release = deferred();
+  harness.ask = async (_sessionId, _text, options) => {
+    await options.onUpdate({ type: 'tool', name: 'bash', arguments: '{"command":"sleep"}' });
+    await release.promise;
+    return '被停止的答案';
+  };
+  const bridge = new FeishuHarnessBridge({
+    client,
+    channel: stepPushChannel({}),
+    harness,
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+    stepPush: true,
+    stepPushMode: 'streaming_card',
+    stepPushClock,
+  });
+
+  const turn = bridge.accept(event('om_step_ctl_2', '跑长任务'));
+  await eventually(
+    () => stepCardHasAction(latestStepCard(interactiveCreates, patches), 'step_stop'),
+    'the running card grows the stop control',
+  );
+  const liveCardId = ids.at(-1);
+  await bridge.onCardAction(cardActionEvent(liveCardId, 'step_stop', 'ou_user',
+    latestStepCard(interactiveCreates, patches)));
+  assert.equal(calls.stop.length, 1, 'the press reaches stopActiveTurn exactly once');
+  assert.equal(calls.stop[0].control.key, 'p2p:ou_user', 'the card route resolves the conversation');
+  assert.ok(text.includes('已请求停止当前任务。'), 'the /stop copy answers the press');
+  await bridge.onCardAction(cardActionEvent(liveCardId, 'step_stop', 'ou_user'));
+  assert.equal(calls.stop.length, 1, 'the repeat press does not call stopActiveTurn again');
+  assert.ok(text.includes('停止请求已提交，请等待任务停止。'), 'the repeat press answers with an explicit notice');
+  release.resolve();
+  await turn;
+  await bridge.waitForIdle();
+  const sealed = JSON.stringify(patches.at(-1)?.content ?? {});
+  assert.ok(sealed.includes('已停止'), 'the card seals as stopped');
+  assert.ok(!sealed.includes('step_stop'), 'the sealed card has no controls');
+});
+
+test('step push streaming_card mode: the card stop press is command-gated like /stop', async () => {
+  const fixture = stateFixture([['p2p:ou_user', 'session-active']]);
+  const { client, interactiveCreates, patches, text, ids } = stepCardClient();
+  const { stepPushClock } = stepPushClockFixture();
+  const { calls, harness } = activeTurnHarness();
+  const release = deferred();
+  harness.ask = async (_sessionId, _text, options) => {
+    await options.onUpdate({ type: 'tool', name: 'bash', arguments: '{"command":"sleep"}' });
+    await release.promise;
+    return '答案';
+  };
+  const bridge = new FeishuHarnessBridge({
+    client,
+    channel: stepPushChannel({}),
+    harness,
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+    accessPolicy: directAccessPolicy({ users: [{ id: 'ou_user', canExecuteCommands: false }] }),
+    stepPush: true,
+    stepPushMode: 'streaming_card',
+    stepPushClock,
+  });
+
+  const turn = bridge.accept(event('om_step_ctl_3', '跑长任务'));
+  await eventually(
+    () => stepCardHasAction(latestStepCard(interactiveCreates, patches), 'step_stop'),
+    'the running card grows the stop control',
+  );
+  const liveCardId = ids.at(-1);
+  await bridge.onCardAction(cardActionEvent(liveCardId, 'step_stop', 'ou_user',
+    latestStepCard(interactiveCreates, patches)));
+  await bridge.onCardAction(stepPromptSubmitEvent(liveCardId, '试着注入', 'ou_user'));
+  assert.deepEqual(calls.stop, [], 'a stop press without command permission never reaches stopActiveTurn');
+  assert.deepEqual(calls.steer, [], 'a prompt submit without command permission never reaches steerActiveTurn');
+  assert.ok(text.includes(COMMAND_PERMISSION_DENIED_MESSAGE), 'the press is answered with the permission notice');
+  release.resolve();
+  await turn;
+  await bridge.waitForIdle();
+});
+
+test('step push streaming_card mode: the prompt form opens, survives refreshes, submits as /steer and restores the buttons', async (t) => {
+  const fixture = stateFixture([['p2p:ou_user', 'session-active']]);
+  const { client, interactiveCreates, patches, text, ids } = stepCardClient();
+  const { stepPushClock } = stepPushClockFixture();
+  const { calls, harness } = activeTurnHarness();
+  const ready = deferred();
+  const finish = deferred();
+  let update = null;
+  harness.ask = async (_sessionId, _text, options) => {
+    update = options.onUpdate;
+    await options.onUpdate({ type: 'tool', name: 'bash', arguments: '{"command":"sleep"}' });
+    ready.resolve();
+    await finish.promise;
+    return '最终答案';
+  };
+  const bridge = new FeishuHarnessBridge({
+    client,
+    channel: stepPushChannel({}),
+    harness,
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+    stepPush: true,
+    stepPushMode: 'streaming_card',
+    stepPushClock,
+  });
+  t.after(() => finish.resolve());
+
+  const turn = bridge.accept(event('om_step_ctl_4', '跑长任务'));
+  await ready.promise;
+  await eventually(
+    () => stepCardHasAction(latestStepCard(interactiveCreates, patches), 'step_prompt'),
+    'the running card grows the prompt control',
+  );
+  await stepCardSettle();
+  const liveCardId = ids.at(-1);
+  await bridge.onCardAction(cardActionEvent(liveCardId, 'step_prompt', 'ou_user'));
+  await eventually(
+    () => stepCardForm(latestStepCard(interactiveCreates, patches)) !== null,
+    'the card swaps to the prompt input form',
+  );
+  await stepCardSettle();
+  assert.ok(!stepCardHasAction(latestStepCard(interactiveCreates, patches), 'step_stop'),
+    'the button pair is replaced while the form is open');
+  // 后续过程内容刷新不得覆盖输入框形态。
+  const rendersBefore = interactiveCreates.length + patches.length;
+  await update({ type: 'tool', name: 'bash', arguments: '{"command":"sleep 2"}' });
+  await eventually(
+    () => interactiveCreates.length + patches.length > rendersBefore,
+    'a later process update re-renders the card',
+  );
+  await stepCardSettle();
+  assert.ok(stepCardForm(latestStepCard(interactiveCreates, patches)) !== null,
+    'the form survives the content refresh');
+  // 空提交被拦截，输入框保持。
+  await bridge.onCardAction(stepPromptSubmitEvent(liveCardId, '   '));
+  assert.ok(text.includes('请输入提示词后再提交。'), 'an empty submit asks for a prompt');
+  assert.deepEqual(calls.steer, [], 'an empty submit never reaches steerActiveTurn');
+  assert.ok(stepCardForm(latestStepCard(interactiveCreates, patches)) !== null,
+    'the form stays open after an empty submit');
+  // 提交：等价 /steer，提交后恢复按钮形态。
+  await bridge.onCardAction(stepPromptSubmitEvent(liveCardId, ' 强制提交的提示词 '));
+  assert.deepEqual(calls.steer.map((call) => call.text), ['强制提交的提示词'],
+    'the trimmed text reaches steerActiveTurn through the /steer chain');
+  assert.ok(text.includes('已提交补充指令，Agent 会在下一步读取。'), 'the steer copy answers the submit');
+  await eventually(
+    () => stepCardHasAction(latestStepCard(interactiveCreates, patches), 'step_stop'),
+    'the button pair is restored after the submit',
+  );
+  await stepCardSettle();
+  assert.ok(stepCardForm(latestStepCard(interactiveCreates, patches)) === null,
+    'the form is gone after the submit');
+  // 取消：展开后再取消，恢复按钮形态。
+  await bridge.onCardAction(cardActionEvent(liveCardId, 'step_prompt', 'ou_user'));
+  await eventually(
+    () => stepCardForm(latestStepCard(interactiveCreates, patches)) !== null,
+    'the form opens again',
+  );
+  await stepCardSettle();
+  await bridge.onCardAction(cardActionEvent(liveCardId, 'step_prompt_cancel', 'ou_user'));
+  await eventually(
+    () => stepCardHasAction(latestStepCard(interactiveCreates, patches), 'step_stop'),
+    'cancel restores the button pair',
+  );
+  await stepCardSettle();
+  assert.ok(stepCardForm(latestStepCard(interactiveCreates, patches)) === null,
+    'cancel removes the form');
+  finish.resolve();
+  await turn;
+  await bridge.waitForIdle();
+  const sealed = JSON.stringify(patches.at(-1)?.content ?? {});
+  assert.ok(!sealed.includes('step_prompt'), 'the sealed card has no controls');
+});
+
+test('step push streaming_card mode: spilled chunks stay inert, only the live chunk carries the controls', async (t) => {
+  const fixture = stateFixture([['p2p:ou_user', 'session-active']]);
+  const { client, interactiveCreates, patches, ids } = stepCardClient();
+  const { stepPushClock } = stepPushClockFixture();
+  const ready = deferred();
+  const finish = deferred();
+  let update = null;
+  const bridge = new FeishuHarnessBridge({
+    client,
+    channel: stepPushChannel({}),
+    harness: stepPushHarness(async (_sessionId, _text, options) => {
+      update = options.onUpdate;
+      // 一次超出单卡容量的答案草稿，把活动区分成 sealed + live 两张卡。
+      await options.onUpdate({ type: 'assistant-message', step: 0, text: `长${'答案'.repeat(12_000)}` });
+      ready.resolve();
+      await finish.promise;
+      return '最终答案';
+    }),
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+    stepPush: true,
+    stepPushMode: 'streaming_card',
+    stepPushClock,
+  });
+  t.after(() => finish.resolve());
+
+  const turn = bridge.accept(event('om_step_ctl_5', '跑长任务'));
+  await ready.promise;
+  await eventually(
+    () => (interactiveCreates.length + patches.length) >= 2
+      && stepCardHasAction(latestStepCard(interactiveCreates, patches), 'step_stop'),
+    'the oversized answer spills across a sealed chunk and a live chunk with controls',
+  );
+  const liveCardId = ids.at(-1);
+  assert.ok(stepCardHasAction(latestStepCard(interactiveCreates, patches), 'step_stop'),
+    'the live chunk carries the controls');
+  assert.ok(!JSON.stringify(interactiveCreates[0]).includes('step_stop'),
+    'the sealed spill chunk stays inert');
+  await stepCardSettle();
+  // 活动卡的回调可定位会话：点击取消（无副作用动作）验证路由。
+  await bridge.onCardAction(cardActionEvent(liveCardId, 'step_prompt', 'ou_user'));
+  await eventually(
+    () => stepCardForm(latestStepCard(interactiveCreates, patches)) !== null,
+    'the live chunk swaps to the prompt form',
+  );
+  finish.resolve();
+  await turn;
+  await bridge.waitForIdle();
+  const sealed = JSON.stringify(patches.at(-1)?.content ?? {});
+  assert.ok(!sealed.includes('step_prompt'), 'the seal removes the controls');
+});
+
 test('step push streaming_card mode without the step push flag keeps the main streaming path', async () => {
   const fixture = stateFixture();
   const streamCalls = [];
