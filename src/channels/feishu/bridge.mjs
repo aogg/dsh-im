@@ -116,6 +116,7 @@ import {
   messageFailureText,
   setLastMessageFailure,
 } from '../shared/message-failure.mjs';
+import { extractConnectionEvidence } from '../shared/connection-error.mjs';
 import { beginStatusReaction } from '../shared/status-reaction.mjs';
 import {
   COMMAND_PERMISSION_DENIED_MESSAGE,
@@ -1861,13 +1862,32 @@ export class FeishuHarnessBridge {
     logLevel = 'warn',
     userMessage,
     reason,
+    conversationKey = null,
   } = {}) {
     this.#status.lastError = error?.message ?? String(error);
     const failure = setLastMessageFailure(this.#status, error, { userMessage, reason });
+    const diagnostic = messageFailureDiagnostic(error, failure);
     this.#logger?.[logLevel]?.(
       `[dsh-feishu] ${logLabel} failed [${failure.referenceId}]:`,
-      messageFailureDiagnostic(error, failure),
+      diagnostic,
     );
+    // F5：单行结构化宿主日志（对齐 delivery-failure-log 的做法），保证用户
+    // 报回的 MF- 参考号可以按行 grep 追溯：会话、阶段、提交状态、错误码与
+    // 原因一应俱全，不再只有 IM 侧文案。按仓库安全准则不拷贝异常原文。
+    const evidence = extractConnectionEvidence(error);
+    this.#logger?.[logLevel]?.(`[dsh-im:feishu] ${logLabel} failed [${failure.referenceId}] ${JSON.stringify({
+      conversationKey,
+      sessionId: evidence.correlation.sessionId
+        ?? (typeof diagnostic?.details?.sessionId === 'string' ? diagnostic.details.sessionId : null),
+      promptRpcId: evidence.correlation.promptRpcId ?? null,
+      stage: evidence.details.stage ?? null,
+      submissionState: evidence.details.submissionState ?? null,
+      code: failure.code,
+      reason: failure.reason,
+      referenceId: failure.referenceId,
+      signalAborted: Boolean(this.#signal?.aborted),
+      time: new Date().toISOString(),
+    })}`);
     return failure;
   }
 
@@ -1899,6 +1919,7 @@ export class FeishuHarnessBridge {
       logLevel: 'error',
       userMessage,
       reason: imagePromptDiagnostic(error)?.reason,
+      conversationKey: key,
     });
     await this.#finishReaction(messageId, processingReaction, 'ERROR');
     const failureText = error?.batchInputMessage
@@ -6979,7 +7000,7 @@ export class FeishuHarnessBridge {
    * the answer is visible, `{ ok: false, error }` on failure, or null when
    * no card exists. Callers fall back unless ok is true. Safe to call twice.
    */
-  async #finishStepCard(key, { stopped = false, answerText = null } = {}) {
+  async #finishStepCard(key, { stopped = false, aborted = false, answerText = null } = {}) {
     const card = this.#stepCards.get(key);
     this.#stepCards.delete(key);
     if (!card) return null;
@@ -6987,7 +7008,9 @@ export class FeishuHarnessBridge {
       await card.renderChain?.catch?.(() => {});
     } catch { /* the seal below decides what the user sees */ }
     if (card.broken) return { ok: false, error: card.lastError };
-    const status = stopped ? 'stopped' : 'completed';
+    // A3：三态封存——stopped=已停止（用户主动）、aborted=已中止（失败）、
+    // completed=已完成；词汇与 completionCard 一致。
+    const status = stopped ? 'stopped' : aborted ? 'aborted' : 'completed';
     const body = typeof answerText === 'string' ? answerText : '';
     // Whether the answer was already visible from a streamed draft render —
     // decided BEFORE the seal writes the final text.
@@ -7610,8 +7633,12 @@ export class FeishuHarnessBridge {
     } catch (error) {
       await cot?.finish(error);
       if (streamingCard) {
+        // A3：仅用户主动停止（stepStopFlag 打标）才封存「已停止」；其余失败
+        // 封存「已中止」，词汇对齐 completionCard（completed=已完成/
+        // stopped=已停止/aborted=已中止），不把失败伪装成用户停止。
+        const userStopped = stepStopFlag?.requested === true;
         this.#stepStopFlags.delete(key);
-        await this.#finishStepCard(key, { stopped: true });
+        await this.#finishStepCard(key, { stopped: userStopped, aborted: !userStopped });
       }
       throw error;
     } finally {

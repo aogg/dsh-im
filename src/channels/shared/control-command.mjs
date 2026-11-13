@@ -68,6 +68,21 @@ export async function stopActiveTurnFor(harness, state, key, control, signal) {
   return session.stopActiveTurn(control, requestOptions(signal));
 }
 
+// A5：stopActiveTurn 返回 false 只说明「所有权账本认为没有可停的 turn」，
+// turn 实际可能活着（例如正阻塞在后台工具调用上）。用既有探测确认：
+// hasActiveTurn（带 control 权限口径）优先，退回 isRunning（会话级口径）。
+// 探测异常按未知处理，不改变 /stop 的答复语义。
+async function probeSessionStillRunning(session, control, signal) {
+  const options = requestOptions(signal);
+  if (typeof session.hasActiveTurn === 'function') {
+    return session.hasActiveTurn(control, options);
+  }
+  if (typeof session.isRunning === 'function') {
+    return session.isRunning(options);
+  }
+  return null;
+}
+
 export async function runControlCommand(text, harness, state, key, {
   signal,
   hasImages = false,
@@ -102,6 +117,30 @@ export async function runControlCommand(text, harness, state, key, {
       if (background === 'stopped') return commandResult(t('已请求停止后台任务。'), { stopped: true });
       if (background === 'unavailable') {
         return commandResult(t('无法安全停止后台任务，请在 Harness 中查看并停止对应任务。'));
+      }
+    }
+    if (!stopped) {
+      // A5 假阴性兜底：所有权账本说没有可停的 turn，但 turn 实际可能活着。
+      // 先用既有探测确认（hasActiveTurn → isRunning），探测到仍在运行而停止
+      // 未生效时如实告知，绝不说「没有正在运行的任务」误导用户。
+      let stillRunning = null;
+      try {
+        stillRunning = await probeSessionStillRunning(session, control, signal);
+      } catch (probeError) {
+        console.warn(`[dsh-im] /stop liveness probe failed [${JSON.stringify({
+          event: 'stop-probe-failed', scene: 'control-command', stage: 'stop',
+          conversationKey: key, error: probeError?.message ?? String(probeError),
+          time: new Date().toISOString(),
+        })}]`);
+        stillRunning = null;
+      }
+      if (stillRunning === true) {
+        console.warn(`[dsh-im] /stop reported nothing running but the session still looks active [${JSON.stringify({
+          event: 'stop-ineffective', scene: 'control-command', stage: 'stop',
+          conversationKey: key, sessionId: typeof session?.sessionId === 'string' ? session.sessionId : null,
+          time: new Date().toISOString(),
+        })}]`);
+        return commandResult(t('检测到任务仍在运行，本次停止请求未生效，请稍后重试或到 DSH 手动停止。'));
       }
     }
     return stopped

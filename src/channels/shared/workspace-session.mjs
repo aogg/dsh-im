@@ -126,6 +126,11 @@ export async function askInWorkspaceSession({
   const renameOptions = renameSignal ? { signal: renameSignal } : undefined;
   let unreadableSessionId;
   while (true) {
+    // F3：本轮是否新写入了绑定（新建会话并 setSession 成功）。新建绑定后
+    // 首条 ask 就失败时，绑定是死的——最终失败路径上清除它让下条消息重建；
+    // 既有会话仅本次失败则保留绑定，只记日志。每轮重置：stale 重试复用
+    // 既有绑定（或切换方刚写入的新绑定）时绝不能误清。
+    let bindingWrittenHere = false;
     const diagnostic = { stage: 'session.prepare', submissionState: 'not-submitted' };
     let dsBotSession = false;
     try {
@@ -171,6 +176,11 @@ export async function askInWorkspaceSession({
           } else if (sessionId !== plannedSessionId && await state.setSession(key, sessionId) === false) {
             return null;
           }
+          // F3：plannedSessionId === null 分支同样可能是「本次新写入」——
+          // 旧值绑定在上一次调用中留下，本次覆盖成功即视为新写入，失败时
+          // 一并清理，避免死绑定滞留旧值。plannedSessionId !== null 且命中
+          // 预定 id 时绑定也在本次写入（152 行），同样算新写入。
+          bindingWrittenHere = true;
           // Binding committed: capture the conversation's effective-workspace
           // generation together with the session, so the prompt below is fenced
           // against a conversation switch that only commits after the bind.
@@ -228,8 +238,12 @@ export async function askInWorkspaceSession({
         : content ?? text;
       try {
         // An alternate Harness adapter may not supply finer ask() diagnostics.
+        // A2：提交状态不由这里预置——真实 stage/submissionState 以
+        // harness-client #ask 冒泡的诊断为准（prompt.submit/reply.wait、
+        // accepted/unknown）；alternate adapter 未提供更细诊断时保持
+        // not-submitted 的保守口径，「消息已尝试提交…」文案只在提交请求
+        // 确实发出过后才可能出现。
         diagnostic.stage = 'operation';
-        diagnostic.submissionState = 'unknown';
         answer = await binding.session.ask(prompt, artifactOptions);
       } catch (error) {
         if (error?.code === 'harness-reply-timeout' && deferredDelivery) {
@@ -259,7 +273,32 @@ export async function askInWorkspaceSession({
         unreadableSessionId = diagnostic.sessionId;
         continue;
       }
-      if (error?.code !== WORKSPACE_SESSION_STALE) throw failure;
+      if (error?.code !== WORKSPACE_SESSION_STALE) {
+        // F3 死绑定清理：只有「本次调用新写入的绑定」在最终失败时才清除，
+        // 让下一条消息重建会话；既有会话仅本次 ask 失败则保留绑定（历史
+        // 上下文仍有价值），只记宿主日志。stale 的 continue 不进这里——
+        // 切换方可能刚写入新绑定，绝不能误清。
+        if (bindingWrittenHere && typeof state?.clearSession === 'function') {
+          try {
+            await state.clearSession(key);
+            console.warn(`[dsh-im] session-binding cleared [${JSON.stringify({
+              event: 'binding-clear', scene: 'workspace-session', stage: 'ask-failed',
+              conversationKey: key, sessionId: diagnostic.sessionId,
+              code: error?.code ?? 'unknown', time: new Date().toISOString(),
+            })}]`);
+          } catch (clearError) {
+            console.warn('[dsh-im] unable to clear the just-created session binding:',
+              clearError?.message ?? String(clearError));
+          }
+        } else if (diagnostic.sessionId) {
+          console.warn(`[dsh-im] ask failed on an existing bound session; binding kept [${JSON.stringify({
+            event: 'binding-kept', scene: 'workspace-session', stage: 'ask-failed',
+            conversationKey: key, sessionId: diagnostic.sessionId,
+            code: error?.code ?? 'unknown', time: new Date().toISOString(),
+          })}]`);
+        }
+        throw failure;
+      }
     }
   }
 }

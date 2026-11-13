@@ -303,6 +303,8 @@ export default {
     'Control commands support text only; please remove images and try again.',
   '当前聊天没有正在运行的任务。': 'This chat has no running task.',
   '已请求停止当前任务。': 'Stop requested for the current task.',
+  '检测到任务仍在运行，本次停止请求未生效，请稍后重试或到 DSH 手动停止。':
+    'The task still appears to be running and this stop request did not take effect. Try again shortly, or stop it manually in DSH.',
   '当前聊天没有正在运行的任务，请直接发送普通消息。':
     'This chat has no running task; just send a regular message.',
   '当前聊天没有绑定会话，无法补充指令。请先绑定会话。':

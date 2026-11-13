@@ -78,6 +78,14 @@ const FAILURE_MESSAGES = Object.freeze({
     '本轮处理被阻止，未能完成。请在 DSH 中查看会话状态和相关提示。',
   TURN_INTERRUPTED:
     '任务被意外中断，本次未完成。请重试。',
+  // A1：用户主动停止且本轮没有生成回复时，不再落 INTERNAL_UNKNOWN；
+  // 文案如实描述「已停止、无回复」，并给出下一步动作。
+  TURN_STOPPED:
+    '任务已停止，本条消息没有生成回复。如需继续请重新发送。',
+  // A4：排队中的消息随前序 turn 的用户停止一起被取消，宿主不会再消费它；
+  // 如实告知并引导重发，绝不报成 INTERNAL_UNKNOWN。
+  QUEUED_CANCELLED:
+    '任务被停止，排队中的本条消息已随之取消，请重新发送。',
   SESSION_NOT_FOUND:
     '当前会话已不存在。请发送 /new 创建新会话后重试。',
   SESSION_UNREADABLE:
@@ -153,6 +161,13 @@ function failureCode(error, details) {
   if (code === 'model-max-tokens') return 'MODEL_OUTPUT_LIMIT';
   if (code === 'turn-blocked') return 'TURN_BLOCKED';
   if (['turn-interrupted', 'turn-aborted'].includes(code)) return 'TURN_INTERRUPTED';
+  // A1：turnStoppedError 只带肯定的停止证据（ownership.stopRequested）抛出，
+  // 专属文案不再误报 INTERNAL_UNKNOWN；无停止证据的 AbortError 仍走
+  // transportFailureCode 的保守口径，不把未知错误美化成停止。
+  if (code === 'turn-stopped') return 'TURN_STOPPED';
+  // A4：排队消息随前序停止取消，专属文案；queuedCancelledError 只在
+  // 「已接受提交 + 未认领 + 停止类收尾 + 宽限后确认会话已停」时抛出。
+  if (code === 'queued-cancelled') return 'QUEUED_CANCELLED';
   if (isSessionNotFound(code)) return 'SESSION_NOT_FOUND';
   if (code === 'session-unreadable') return 'SESSION_UNREADABLE';
   if (code === 'session-archived') return 'SESSION_ARCHIVED';

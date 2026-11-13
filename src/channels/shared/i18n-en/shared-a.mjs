@@ -91,6 +91,10 @@ export default {
     'This message may still be queued in the Session. Check its status in DSH before submitting it again.',
   '任务被意外中断，本次未完成。请重试。':
     'The task was unexpectedly interrupted and did not finish. Please try again.',
+  '任务已停止，本条消息没有生成回复。如需继续请重新发送。':
+    'The task was stopped, so this message produced no reply. Send it again if you want to continue.',
+  '任务被停止，排队中的本条消息已随之取消，请重新发送。':
+    'The task was stopped, and this queued message was cancelled with it. Please send it again.',
   '当前会话已不存在。请发送 /new 创建新会话后重试。':
     'The current Session no longer exists. Send /new to create one, then try again.',
   '当前会话仍在处理上一项任务。请等待完成，或发送 /stop 后重试。':

@@ -1579,6 +1579,8 @@ function stepPanel(lines, { title, expanded }) {
 export function stepStatusText(status) {
   if (status === 'completed') return t('已完成');
   if (status === 'stopped') return t('已停止');
+  // A3：失败封存为「已中止」，词汇对齐 completionCard，不伪装成用户停止。
+  if (status === 'aborted') return t('已中止');
   return t('运行中');
 }
 
