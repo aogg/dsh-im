@@ -266,10 +266,16 @@ export async function askInWorkspaceSession({
       // Retry once, only with positive evidence that no prompt was submitted.
       // The binding lock rechecks identity so a concurrent /new or workspace
       // switch cannot be overwritten by recovery of the previous Session.
+      // A2 之后 stage='operation' 是本层 ask 包装的标记：alternate adapter
+      // 的提交状态真的未知（没有更细诊断），not-submitted 只是默认假设，
+      // 绝不据此重发；只有 harness-client 冒泡的真实阶段（prompt.prepare 等）
+      // 携带的 not-submitted 才构成「确认未提交」的正面证据。
+      const evidence = extractConnectionEvidence(failure).details;
       if (!unreadableSessionId && !dsBotSession && diagnostic.sessionId
         && error?.code === 'session-unreadable'
         && !renameSignal?.aborted && !existsOptions?.signal?.aborted
-        && extractConnectionEvidence(failure).details.submissionState === 'not-submitted') {
+        && evidence.submissionState === 'not-submitted'
+        && evidence.stage !== 'operation') {
         unreadableSessionId = diagnostic.sessionId;
         continue;
       }
