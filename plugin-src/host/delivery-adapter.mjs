@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto';
 import {
   BOT_SELF_ORIGIN,
+  archivedPrivateDeliverySuggestion,
   botSelfDeliverySuggestion,
   deliverySuggestionsWithBotSelf,
   deliverySuggestionFromConversationKey,
+  ownerDeliverySuggestion,
   privateConversationKeyMatchesTarget,
   privateDeliverySuggestionFromConversationKey,
   resolvePrivateConversationKey,
@@ -417,6 +419,12 @@ export function createDeliveryAdapter({
   stateFor,
   stateForSync = null,
   dsBot,
+  /**
+   * 这台机器人所属渠道的 bot 配置读取器（只读，可为 null）。事件通知的第三级
+   * 兜底要拿创建人标识（飞书 ownerOpenIds 等）来拼私聊收件人；读不到或抛错
+   * 只降级成「没有这一级」，不影响前两级。
+   */
+  botConfigFor = null,
 }) {
   if (!supportsDeliveryChannel(channel)) throw new TypeError(`Unsupported delivery channel: ${channel}`);
   if (!workspaces || typeof workspaces !== 'object') {
@@ -475,6 +483,50 @@ export function createDeliveryAdapter({
     return coreController[method](botId, original.target, guarded, {
       ...options, key: original.conversationKey, validate,
     });
+  };
+  // 「机器人本体」兜底的三级实现（见 notificationFallbackTargets）：每一级都
+  // 只读、失败只 warn 并交回 null 让下一级接着试，绝不把异常抛给通知扇出。
+  const fallbackWarn = (level, error) => {
+    console.warn('[dsh-im] [事件通知] [机器人本体兜底]',
+      `level=${level}`,
+      `channel=${channel}`,
+      `error=${error?.code ?? error?.name ?? error?.message ?? String(error)}`);
+  };
+  /** 一级：渠道 state 里第一个已绑定的私聊会话（历史口径，不变）。 */
+  const stateBotSelfSuggestion = async (botId) => {
+    try {
+      return botSelfDeliverySuggestion(channel, stateSessions(await stateFor(botId)));
+    } catch (error) {
+      fallbackWarn('conversation-state', error);
+      return null;
+    }
+  };
+  /** 二级：会话来源档案（bot-session-registry）里这台机器人录过的第一条私聊键。 */
+  const archivedBotSelfSuggestion = (botId, archive) => {
+    try {
+      if (!archive || typeof archive.originsForBot !== 'function') return null;
+      return archivedPrivateDeliverySuggestion(channel, archive.originsForBot(botId));
+    } catch (error) {
+      fallbackWarn('session-origin-archive', error);
+      return null;
+    }
+  };
+  /** 三级：bot 配置里的创建人标识；拼出来的路由还要过一遍渠道校验才算数。 */
+  const ownerBotSelfSuggestion = async (botId) => {
+    try {
+      if (typeof botConfigFor !== 'function') return null;
+      const suggestion = ownerDeliverySuggestion(channel, await botConfigFor(botId));
+      if (!suggestion) return null;
+      const normalized = normalizeDeliveryTarget(channel, {
+        targetId: BOT_SELF_NOTIFICATION_TARGET_ID,
+        kind: suggestion.kind,
+        route: suggestion.route,
+      });
+      return { kind: normalized.kind, route: normalized.route };
+    } catch (error) {
+      fallbackWarn('bot-owner', error);
+      return null;
+    }
   };
   return Object.freeze({
     channel,
@@ -558,21 +610,26 @@ export function createDeliveryAdapter({
     },
     /**
      * Implicit notification recipients for a bot that resolved to none of its
-     * stored delivery targets: its own first private chat (机器人本体). Reads
-     * only the channel's already-persisted conversation state — no network, no
-     * writes — and answers `[]` (never throws) when the bot has no private chat
-     * to point at, so a notification is never invented into a stranger's chat.
+     * stored delivery targets: its own first private chat (机器人本体). Three
+     * levels, first hit wins, all read-only (no network, no writes):
+     *   1. the channel's persisted conversation state — its first bound private
+     *      chat (historical 口径, unchanged);
+     *   2. the durable session-origin archive (bot-session-registry) — a private
+     *      conversation key this bot once served, still known after the state's
+     *      `sessions` map was cleared or moved on;
+     *   3. the creator/owner identity in the bot's own config (飞书
+     *      ownerOpenIds / 微信 ownerUserId / QQ ownerUserOpenid / 钉钉
+     *      approvedSenders / Telegram allowedUsers) — only for channels where
+     *      that identity is itself a deliverable private route.
+     * A level that throws is warned about and skipped (the next level still
+     * runs), and with all three empty the answer is `[]`: a notification is
+     * never invented into a stranger's chat, and the caller — not this method —
+     * decides how to report "no recipient".
      */
-    async notificationFallbackTargets(botId) {
-      let sessions = null;
-      try {
-        sessions = stateSessions(await stateFor(botId));
-      } catch (error) {
-        console.warn('[dsh-im] [通知兜底] [机器人本体] conversation state unreadable:',
-          error?.code ?? error?.name ?? error?.message ?? String(error));
-        return [];
-      }
-      const suggestion = botSelfDeliverySuggestion(channel, sessions);
+    async notificationFallbackTargets(botId, { sessionOriginArchive = null } = {}) {
+      let suggestion = await stateBotSelfSuggestion(botId);
+      if (!suggestion) suggestion = archivedBotSelfSuggestion(botId, sessionOriginArchive);
+      if (!suggestion) suggestion = await ownerBotSelfSuggestion(botId);
       if (!suggestion) return [];
       return [{
         targetId: BOT_SELF_NOTIFICATION_TARGET_ID,

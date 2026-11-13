@@ -238,6 +238,85 @@ export function botSelfDeliverySuggestion(channel, sessions) {
 }
 
 /**
+ * 创建人（bot 配置里记录的 owner/创建者标识）能不能直接当收件人：
+ * 只取第一个「干净」的标识，通配符（`*`）不是收件人，空值跳过。
+ */
+function firstIdentity(values) {
+  for (const value of Array.isArray(values) ? values : [values]) {
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'bigint') continue;
+    const id = String(value).trim();
+    // `*` 是接入配置里的通配符（谁都可以），把它当收件人就是伪造收件人。
+    if (!id || id === '*') continue;
+    if (!opaqueId(id)) continue;
+    return id;
+  }
+  return null;
+}
+
+/**
+ * 二级兜底：从会话来源档案（bot-session-registry，`sessionId → { channel,
+ * origin: { botId, conversationKey } }`）里，找这台机器人录过的第一条私聊会话
+ * 键，推导成投递路由。渠道 state 的 `sessions` 被清空/迁移过（活绑定消失）时，
+ * 档案里仍留着「这个机器人曾经在哪条私聊里说过话」，它和 `sessions` 里的私聊
+ * 键同一套解析器，同一路由只算一条，取第一条。
+ */
+export function archivedPrivateDeliverySuggestion(channel, origins) {
+  if (!CHANNELS.has(channel) || !Array.isArray(origins)) return null;
+  const seen = new Set();
+  for (const entry of origins) {
+    if (!isRecord(entry)) continue;
+    // 档案条目记着它当时走的渠道；跨渠道的键形状不同，不能混着解析。
+    if (typeof entry.channel === 'string' && entry.channel !== channel) continue;
+    const suggestion = privateDeliverySuggestionFromConversationKey(channel, entry.conversationKey);
+    if (!suggestion) continue;
+    const identity = routeIdentity(suggestion);
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    return suggestion;
+  }
+  return null;
+}
+
+/**
+ * 三级兜底（最后）：用 bot 配置里的创建人标识拼一条私聊路由。只认「这个标识
+ * 本身就是一条可投递路由」的渠道：飞书/微信/QQ/钉钉的创建人 id 就是私聊收件
+ * 标识，Telegram 私聊的 chat id 就是用户 id。拿不到创建人、或创建人标识还要先
+ * 换一个可投递 id（例如 Discord 需要先开 DM 频道）的渠道一律返回 null —— 绝不
+ * 把猜测出来的标识当成收件人。
+ */
+export function ownerDeliverySuggestion(channel, config) {
+  if (!CHANNELS.has(channel) || !isRecord(config)) return null;
+  switch (channel) {
+    case 'feishu': {
+      const openId = firstIdentity(config.ownerOpenIds ?? config.ownerOpenId);
+      return openId ? { kind: 'user', route: { openId } } : null;
+    }
+    case 'weixin': {
+      const toUserId = firstIdentity(config.ownerUserId);
+      return toUserId ? { kind: 'user', route: { toUserId } } : null;
+    }
+    case 'qq': {
+      const userOpenId = firstIdentity(config.ownerUserOpenid);
+      return userOpenId ? { kind: 'user', route: { userOpenId } } : null;
+    }
+    case 'dingtalk': {
+      const staffId = firstIdentity(
+        (Array.isArray(config.approvedSenders) ? config.approvedSenders : [])
+          .map((sender) => sender?.staffId),
+      );
+      return staffId ? { kind: 'user', route: { userId: staffId } } : null;
+    }
+    case 'telegram': {
+      // Telegram 私聊的 chat id 就是用户 id；只认纯数字（与路由校验同口径）。
+      const chatId = firstIdentity(config.allowedUsers);
+      return chatId && /^-?\d+$/.test(chatId) ? { kind: 'chat', route: { chatId } } : null;
+    }
+    default:
+      return null;
+  }
+}
+
+/**
  * Everything the 投递设置 picker lists: the bot's own first private chat first
  * (tagged so the client can name it in the user's language), then every other
  * distinct route. The self route wins a route it shares with a plain private

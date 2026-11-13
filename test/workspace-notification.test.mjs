@@ -15,6 +15,7 @@ import {
   createDeliveryAdapter,
 } from '../plugin-src/host/delivery-adapter.mjs';
 import { createDeliveryService } from '../plugin-src/host/delivery-service.mjs';
+import { ownerDeliverySuggestion } from '../plugin-src/host/delivery-suggestions.mjs';
 import {
   createWorkspaceNotifier,
   crashNoticeText,
@@ -2210,4 +2211,350 @@ test('完成通知实际投递到机器人本体，且无兜底时留下可诊�
   assert.equal(warnings.some((line) => line.includes('[事件通知][无接收者]')
     && line.includes('event=completed') && line.includes('session=session-1')), true);
   deadNotifier.close?.();
+});
+
+// ── 事件通知「无接收者」的多级兜底（state → 会话来源档案 → 创建人） ───────────
+//
+// 现场：飞书机器人在事件通知里勾了 startup、没有显式接收目标，兜底只看渠道
+// state.json 的 sessions（活绑定）里第一条私聊。该机器人的 sessions 恰好是空的
+// （`"sessions": {}`），于是 🚀 启动通知在解析阶段被静默丢弃，日志里一个字都没
+// 留下。现在按三级回落：state.sessions → 会话来源档案（dsh-im/bot-sessions.json
+// 里这台机器人的 origin）→ bot 配置里的创建人标识，前一级有结果就不看下一级。
+
+/** 一个能让「机器人本体」三级兜底整条链路跑起来的真实适配器（默认飞书）。 */
+function botSelfHarness({
+  channel = 'feishu', botId = 'bot-self', sessions = null, targets = [],
+  notification = null, botConfigFor,
+  coreController = { async sendProactiveText() {} },
+} = {}) {
+  const workspaces = {
+    has: (id) => id === botId,
+    listBotIds: () => [botId],
+    listNotificationBots: () => [botId],
+    notificationFor: () => notification ?? {
+      // startup/shutdown/crash 都是宿主级事件，默认全勾上（与默认配置一致）。
+      events: {
+        completed: true, failed: true, question: true, startup: true, shutdown: true, crash: true,
+      },
+      workspaces: [], directories: [], targets: [], all: true,
+    },
+    listDeliveryTargets: () => targets,
+    listSuggestions: () => targets,
+    listSessionSyncTargets: () => [],
+  };
+  const adapter = createDeliveryAdapter({
+    channel,
+    workspaces,
+    coreController,
+    stateFor: async () => ({ snapshot: () => ({ sessions: sessions ?? {} }) }),
+    ...(botConfigFor === undefined ? {} : { botConfigFor }),
+  });
+  return { adapter, workspaces };
+}
+
+test('机器人本体 二级兜底：state 私聊为空时回落到会话来源档案', async () => {
+  // 真实数据形状：state.sessions 是空的，但 bot-sessions.json 里留着这台飞书
+  // 机器人的 p2p 会话键（含带话题维度的 managed 键，那种不能当私聊收件人）。
+  const archive = {
+    originsForBot: (botId) => (botId === 'bot-self'
+      ? [
+        { channel: 'feishu', conversationKey: 'p2p:ou_archive:managed:om_thread' },
+        { channel: 'wechat', conversationKey: 'p2p:ou_other_channel' },
+        { channel: 'feishu', conversationKey: 'p2p:ou_archive' },
+        { channel: 'feishu', conversationKey: 'p2p:ou_archive' },
+      ]
+      : []),
+  };
+  const { adapter } = botSelfHarness({ botConfigFor: async () => null });
+  const service = createDeliveryService({ sessionOriginArchive: archive });
+  service.registerAdapter(adapter);
+
+  const matches = await service.listStartupNotificationTargets('startup');
+  assert.equal(matches.length, 1, '二级兜底必须补出一个真实收件人');
+  assert.equal(matches[0].channel, 'feishu');
+  assert.equal(matches[0].targetId, BOT_SELF_NOTIFICATION_TARGET_ID);
+  assert.equal(matches[0].implicit, true);
+  // 话题键/别渠道的键被跳过，同一路由去重后只留第一条。
+  assert.deepEqual(matches[0].target.route, { openId: 'ou_archive' });
+});
+
+test('机器人本体 一级优先：state 里有私聊时不看档案和创建人', async () => {
+  const archive = {
+    originsForBot: () => [{ channel: 'feishu', conversationKey: 'p2p:ou_archive' }],
+  };
+  const { adapter } = botSelfHarness({
+    sessions: { 'p2p:ou_state': 'session-state' },
+    botConfigFor: async () => ({ ownerOpenIds: ['ou_owner'] }),
+  });
+  const service = createDeliveryService({ sessionOriginArchive: archive });
+  service.registerAdapter(adapter);
+  const matches = await service.listStartupNotificationTargets('startup');
+  assert.deepEqual(matches.map((match) => match.target.route), [{ openId: 'ou_state' }]);
+});
+
+test('机器人本体 三级兜底：state 与档案都空时用 bot 配置里的创建人标识', async () => {
+  const { adapter } = botSelfHarness({
+    botConfigFor: async (botId) => (botId === 'bot-self'
+      ? { ownerOpenIds: ['ou_9b1ba5a8908738582971d73b9c80fd68'] }
+      : null),
+  });
+  const service = createDeliveryService({
+    sessionOriginArchive: { originsForBot: () => [] },
+  });
+  service.registerAdapter(adapter);
+  const matches = await service.listStartupNotificationTargets('startup');
+  assert.equal(matches.length, 1, '有创建人标识就必须有一个真实收件人');
+  assert.equal(matches[0].targetId, BOT_SELF_NOTIFICATION_TARGET_ID);
+  assert.equal(matches[0].implicit, true);
+  assert.deepEqual(matches[0].target.route, { openId: 'ou_9b1ba5a8908738582971d73b9c80fd68' });
+
+  // shutdown/crash 共用同一份兜底。
+  const crash = await service.listStartupNotificationTargets('crash');
+  assert.deepEqual(crash.map((match) => match.target.route), [{ openId: 'ou_9b1ba5a8908738582971d73b9c80fd68' }]);
+});
+
+test('创建人三级兜底按渠道自己的 user 字段拼路由，拿不到标识的渠道静默跳过', () => {
+  // 各渠道 bot 配置里的创建人/授权用户字段 → 该渠道 user 类目标的 route 字段。
+  assert.deepEqual(ownerDeliverySuggestion('feishu', { ownerOpenIds: ['ou_owner'] }),
+    { kind: 'user', route: { openId: 'ou_owner' } });
+  assert.deepEqual(ownerDeliverySuggestion('feishu', { ownerOpenId: 'ou_single' }),
+    { kind: 'user', route: { openId: 'ou_single' } });
+  assert.deepEqual(ownerDeliverySuggestion('weixin', { ownerUserId: 'wxid_owner' }),
+    { kind: 'user', route: { toUserId: 'wxid_owner' } });
+  assert.deepEqual(ownerDeliverySuggestion('qq', { ownerUserOpenid: 'USER_OPENID' }),
+    { kind: 'user', route: { userOpenId: 'USER_OPENID' } });
+  assert.deepEqual(ownerDeliverySuggestion('dingtalk', {
+    approvedSenders: [{ staffId: 'staff_one' }, { staffId: 'staff_two' }],
+  }), { kind: 'user', route: { userId: 'staff_one' } });
+  assert.deepEqual(ownerDeliverySuggestion('telegram', { allowedUsers: ['123456789'] }),
+    { kind: 'chat', route: { chatId: '123456789' } });
+
+  // 通配符不是收件人；没有创建人标识 / 标识本身不是投递路由的渠道一律 null。
+  assert.equal(ownerDeliverySuggestion('feishu', { ownerOpenIds: ['*'] }), null);
+  assert.equal(ownerDeliverySuggestion('feishu', { ownerOpenIds: [] }), null);
+  assert.equal(ownerDeliverySuggestion('feishu', {}), null);
+  assert.equal(ownerDeliverySuggestion('telegram', { allowedUsers: ['@someone'] }), null);
+  assert.equal(ownerDeliverySuggestion('wecom', { remoteBotId: 'wecom_bot' }), null);
+  assert.equal(ownerDeliverySuggestion('slack', { username: 'dsh' }), null);
+  assert.equal(ownerDeliverySuggestion('matrix', { userId: '@bot:example.org' }), null);
+  assert.equal(ownerDeliverySuggestion('not-a-channel', { ownerOpenIds: ['ou_owner'] }), null);
+});
+
+test('三级兜底全空返回空数组且不抛，任一级异常只 warn 后继续下一级', async () => {
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    // 三级全空：state 空、档案空、配置读不到 → []，一个收件人都不伪造。
+    const empty = botSelfHarness({ botConfigFor: async () => null });
+    assert.deepEqual(
+      await empty.adapter.notificationFallbackTargets('bot-self', {
+        sessionOriginArchive: { originsForBot: () => [] },
+      }),
+      [],
+    );
+
+    // 每一级都炸：只 warn，不抛，最后仍是 []。
+    const broken = createDeliveryAdapter({
+      channel: 'feishu',
+      workspaces: { has: () => true, listDeliveryTargets: () => [] },
+      coreController: {},
+      stateFor: async () => { throw Object.assign(new Error('state unreadable'), { code: 'state-unreadable' }); },
+      botConfigFor: async () => { throw Object.assign(new Error('config unreadable'), { code: 'config-unreadable' }); },
+    });
+    assert.deepEqual(
+      await broken.notificationFallbackTargets('bot-self', {
+        sessionOriginArchive: {
+          originsForBot: () => { throw Object.assign(new Error('archive unreadable'), { code: 'archive-unreadable' }); },
+        },
+      }),
+      [],
+    );
+    const text = warnings.join('\n');
+    assert.match(text, /\[事件通知\] \[机器人本体兜底\] level=conversation-state/u);
+    assert.match(text, /error=state-unreadable/u);
+    assert.match(text, /\[事件通知\] \[机器人本体兜底\] level=session-origin-archive/u);
+    assert.match(text, /error=archive-unreadable/u);
+    assert.match(text, /\[事件通知\] \[机器人本体兜底\] level=bot-owner/u);
+    assert.match(text, /error=config-unreadable/u);
+
+    // 一级炸了，二级照样接上（异常不能变成「没有收件人」）。
+    const rescued = createDeliveryAdapter({
+      channel: 'feishu',
+      workspaces: { has: () => true, listDeliveryTargets: () => [] },
+      coreController: {},
+      stateFor: async () => { throw Object.assign(new Error('state unreadable'), { code: 'state-unreadable' }); },
+    });
+    assert.deepEqual(
+      await rescued.notificationFallbackTargets('bot-self', {
+        sessionOriginArchive: {
+          originsForBot: () => [{ channel: 'feishu', conversationKey: 'p2p:ou_archive' }],
+        },
+      }),
+      [{ targetId: BOT_SELF_NOTIFICATION_TARGET_ID, kind: 'user', route: { openId: 'ou_archive' } }],
+    );
+
+    // 创建人拼出来的路由还要过渠道校验：不合法的形状不当作收件人。
+    const invalidOwner = botSelfHarness({
+      botConfigFor: async () => ({ ownerOpenIds: ['not an open id'] }),
+    });
+    assert.deepEqual(await invalidOwner.adapter.notificationFallbackTargets('bot-self'), []);
+    assert.match(warnings.join('\n'), /\[事件通知\] \[机器人本体兜底\] level=bot-owner/u);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
+test('显式接收目标优先于创建人兜底', async () => {
+  const explicit = { targetId: 'tgt_one', kind: 'group', route: { chatId: 'oc_group' } };
+  const { adapter } = botSelfHarness({
+    targets: [explicit],
+    notification: {
+      events: { completed: true, failed: true, question: true, startup: true },
+      workspaces: [], directories: [], targets: ['tgt_one'], all: true,
+    },
+    botConfigFor: async () => ({ ownerOpenIds: ['ou_owner'] }),
+  });
+  const service = createDeliveryService();
+  service.registerAdapter(adapter);
+  const startup = await service.listStartupNotificationTargets('startup');
+  assert.deepEqual(startup.map((match) => match.targetId), ['tgt_one']);
+  assert.equal(startup[0].implicit, undefined, '显式目标不带 implicit 标记');
+  const completed = await service.listWorkspaceNotificationTargets('/code/www/demo', 'completed');
+  assert.deepEqual(completed.map((match) => match.targetId), ['tgt_one']);
+});
+
+test('listNotificationSubscribers 只报「勾选了事件却解析不到目标」的机器人', async () => {
+  const service = createDeliveryService();
+  // bot-a：勾了 startup、没有显式目标、兜底也空 → 必须报出来。
+  service.registerAdapter(notificationAdapter({
+    channel: 'feishu', botId: 'bot-a', targets: [], fallbackTargets: [],
+  }));
+  // bot-b：根本没勾 startup → 不是「勾了发不出去」。
+  service.registerAdapter(notificationAdapter({
+    channel: 'telegram', botId: 'bot-b', targets: [],
+    notification: { events: { completed: true }, workspaces: [], directories: [], targets: [], all: true },
+    fallbackTargets: [],
+  }));
+  // bot-c：勾了 startup 且有显式目标 → 发得出去，不报。
+  service.registerAdapter(notificationAdapter({
+    channel: 'slack', botId: 'bot-c',
+    targets: [{ targetId: 'tgt_c', kind: 'conversation', route: { channelId: 'C0123456789' } }],
+    notification: {
+      events: { startup: true }, workspaces: [], directories: [], targets: [], all: true,
+    },
+    fallbackTargets: [],
+  }));
+  // bot-d：勾的目标 id 已经不存在、兜底也空 → 报 targets-unresolved。
+  service.registerAdapter(notificationAdapter({
+    channel: 'qq', botId: 'bot-d', targets: [],
+    notification: {
+      events: { startup: true }, workspaces: [], directories: [], targets: ['tgt_gone'], all: true,
+    },
+    fallbackTargets: [],
+  }));
+
+  const unresolved = await service.listNotificationSubscribers('startup');
+  assert.deepEqual(unresolved.map((entry) => [entry.channel, entry.botId, entry.reason]), [
+    ['feishu', 'bot-a', 'no-delivery-target'],
+    ['qq', 'bot-d', 'targets-unresolved'],
+  ]);
+  // 只读诊断：重复查询结果一致，且不会把能发出去的机器人算进来。
+  assert.deepEqual((await service.listNotificationSubscribers('startup')).map((entry) => entry.botId),
+    ['bot-a', 'bot-d']);
+});
+
+test('启动通知没有接收者时区分两种日志：无订阅者 debug / 有订阅者 warn', async () => {
+  // (a) 没有任何机器人勾选 startup：正常的「没人订阅」，只留一行 debug。
+  const quietWarnings = [];
+  const quietDebug = [];
+  const quiet = {
+    listStartupNotificationTargets: async () => [],
+    listNotificationSubscribers: async () => [],
+  };
+  assert.equal(await scheduleStartupNotice(quiet, {
+    logger: { warn: (...args) => quietWarnings.push(args.join(' ')), debug: (...args) => quietDebug.push(args.join(' ')) },
+    uptime: () => 3, delayMs: 1, unrefTimer: false,
+  }), null);
+  assert.deepEqual(quietWarnings, [], '没人订阅是正常配置，不刷 warn');
+  assert.match(quietDebug.join('\n'), /\[dsh-im\]\[事件通知\] event=startup .*subscribed=0 reason=no-subscriber/u);
+
+  // (b) 有机器人勾选却解析不到接收目标：异常，必须 warn 出 bot/channel/原因。
+  const warnings = [];
+  const subscribed = {
+    listStartupNotificationTargets: async () => [],
+    listNotificationSubscribers: async () => [
+      { channel: 'feishu', botId: 'bot-self', reason: 'no-delivery-target', targetCount: 0, selectedCount: 0 },
+    ],
+  };
+  assert.equal(await scheduleStartupNotice(subscribed, {
+    logger: { warn: (...args) => warnings.push(args.join(' ')), debug() {} },
+    uptime: () => 3, delayMs: 1, unrefTimer: false,
+  }), null);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /\[dsh-im\]\[事件通知\]\[无接收者\] host event dropped/u);
+  assert.match(warnings[0], /event=startup/u);
+  assert.match(warnings[0], /subscribed=1/u);
+  assert.match(warnings[0], /bots=feishu:bot-self/u);
+  assert.match(warnings[0], /reasons=no-delivery-target/u);
+  assert.match(warnings[0], /fallback=bot-self-unavailable/u);
+});
+
+test('shutdown/crash 通知没有接收者时同样是「无订阅者 debug / 有订阅者 warn」', async () => {
+  const quietDebug = [];
+  const quietWarnings = [];
+  const quiet = {
+    listStartupNotificationTargets: async () => [],
+    listNotificationSubscribers: async () => [],
+    sendWorkspaceNotice: async () => ({ sent: true }),
+  };
+  assert.equal(await sendHostEventNotice(quiet, 'shutdown', 'bye', {
+    logger: { debug: (...args) => quietDebug.push(args.join(' ')), warn: (...args) => quietWarnings.push(args.join(' ')) },
+  }), 0);
+  assert.deepEqual(quietWarnings, []);
+  assert.match(quietDebug.join('\n'), /event=shutdown .*no-subscriber/u);
+
+  const warnings = [];
+  const dead = {
+    listStartupNotificationTargets: async () => [],
+    listNotificationSubscribers: async () => [
+      { channel: 'telegram', botId: 'bot-one', reason: 'no-bot-self-target' },
+      { channel: 'qq', botId: 'bot-two', reason: 'targets-unresolved' },
+    ],
+    sendWorkspaceNotice: async () => ({ sent: true }),
+  };
+  assert.equal(await sendHostEventNotice(dead, 'crash', 'boom', {
+    logger: { debug() {}, warn: (...args) => warnings.push(args.join(' ')) },
+  }), 0);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /event=crash/u);
+  assert.match(warnings[0], /bots=telegram:bot-one,qq:bot-two/u);
+  assert.match(warnings[0], /reasons=no-bot-self-target,targets-unresolved/u);
+});
+
+test('订阅诊断自己失败时只降级成一条 warn，通知流程照旧 fail-open', async () => {
+  const warnings = [];
+  const brokenDiagnosis = {
+    listStartupNotificationTargets: async () => [],
+    listNotificationSubscribers: async () => {
+      throw Object.assign(new Error('diagnosis down'), { code: 'diagnosis-unreadable' });
+    },
+  };
+  assert.equal(await scheduleStartupNotice(brokenDiagnosis, {
+    logger: { warn: (...args) => warnings.push(args.join(' ')), debug() {} },
+    uptime: () => 3, delayMs: 1, unrefTimer: false,
+  }), null);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /event=startup/u);
+  assert.match(warnings[0], /reason=diagnostic-failed/u);
+  assert.match(warnings[0], /error=diagnosis-unreadable/u);
+
+  // 老服务没有诊断方法：连 warn 都不该有，只留 debug。
+  const debugLines = [];
+  const legacy = { listStartupNotificationTargets: async () => [] };
+  assert.equal(await scheduleStartupNotice(legacy, {
+    logger: { warn: () => assert.fail('诊断缺失不该 warn'), debug: (...args) => debugLines.push(args.join(' ')) },
+    uptime: () => 3, delayMs: 1, unrefTimer: false,
+  }), null);
+  assert.match(debugLines.join('\n'), /reason=diagnostic-unavailable/u);
 });

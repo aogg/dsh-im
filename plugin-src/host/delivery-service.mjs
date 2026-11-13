@@ -780,21 +780,14 @@ export class DeliveryService {
         continue;
       }
       for (const botId of botIds) {
-        let config;
-        let targets;
+        let selection;
         try {
-          config = await adapter.notificationConfig(botId);
-          if (!config || config.events?.[event] !== true) continue;
-          targets = await adapter.listTargets(botId);
+          selection = await this.#notificationSelection(adapter, botId, event);
         } catch {
           continue;
         }
-        const selected = Array.isArray(config.targets) && config.targets.length > 0
-          ? targets.filter((target) => config.targets.includes(target?.targetId))
-          : targets;
-        const { list: resolved, implicit } = selected.length > 0
-          ? { list: selected, implicit: false }
-          : { list: await this.#fallbackNotificationTargets(adapter, botId), implicit: true };
+        if (!selection) continue;
+        const { list: resolved, implicit } = selection;
         for (const target of resolved) {
           if (typeof target?.targetId !== 'string' || typeof target?.kind !== 'string') continue;
           const key = `${botId}\u0000${target.targetId}`;
@@ -811,6 +804,76 @@ export class DeliveryService {
       }
     }
     return matches;
+  }
+
+  /**
+   * 只读诊断：哪些机器人勾选了宿主事件 `event`，却一个接收目标都解析不出来。
+   * 给 notifier 在「目标为空」时补上下文用——只回答「谁勾了但发不出去」，
+   * 不改写任何配置、不发消息，查不到的适配器/机器人直接跳过（fail-open）。
+   * 每条带 `reason`：`no-delivery-target` = 这台机器人一个投递目标都没有；
+   * `no-bot-self-target` = 有投递目标但没勾选（按全部目标取）、或选的 id 已失效，
+   * 而机器人本体兜底三级也全空；`targets-unresolved` = 勾选的目标 id 全部失效
+   * （兜底同样为空）。工作区绑定过滤不在本方法的职责里——它只对宿主级事件
+   * （startup/shutdown/crash）有诊断意义。
+   */
+  async listNotificationSubscribers(event = 'startup') {
+    const unresolved = [];
+    for (const { adapter } of this.#adapters.values()) {
+      if (typeof adapter.listNotificationBots !== 'function') continue;
+      let botIds;
+      try {
+        botIds = await adapter.listNotificationBots();
+      } catch {
+        continue;
+      }
+      for (const botId of botIds) {
+        let selection;
+        try {
+          selection = await this.#notificationSelection(adapter, botId, event);
+        } catch {
+          continue;
+        }
+        if (!selection) continue;
+        // 与扇出同一口径：形状不完整的目标在发送时会被丢掉，这里也算「发不出去」。
+        const deliverable = selection.list.filter((target) => (
+          typeof target?.targetId === 'string' && typeof target?.kind === 'string'
+        ));
+        if (deliverable.length > 0) continue;
+        const { targets, selected, explicit } = selection;
+        unresolved.push({
+          channel: adapter.channel,
+          botId,
+          reason: explicit
+            ? 'targets-unresolved'
+            : targets.length > 0 ? 'no-bot-self-target' : 'no-delivery-target',
+          targetCount: targets.length,
+          selectedCount: selected.length,
+        });
+      }
+    }
+    return unresolved;
+  }
+
+  /**
+   * 一台机器人对某个通知事件的接收目标解析（`listStartupNotificationTargets`
+   * 与 `listNotificationSubscribers` 共用同一口径，避免「诊断说发得出去、扇出
+   * 却发不出去」）。没勾选该事件返回 null；勾了就把「显式目标优先，否则机器人
+   * 本体兜底」的结果一并带回。抛错由调用方按原有的 fail-open 语义吞掉。
+   */
+  async #notificationSelection(adapter, botId, event) {
+    const config = await adapter.notificationConfig(botId);
+    if (!config || config.events?.[event] !== true) return null;
+    const targets = await adapter.listTargets(botId);
+    // 是否勾了显式接收目标（勾了但 id 已失效也算「选了」）：诊断按它区分
+    // 「选的目标没了」和「压根没选，靠机器人本体兜底」。
+    const explicit = Array.isArray(config.targets) && config.targets.length > 0;
+    const selected = explicit
+      ? targets.filter((target) => config.targets.includes(target?.targetId))
+      : targets;
+    const { list, implicit } = selected.length > 0
+      ? { list: selected, implicit: false }
+      : { list: await this.#fallbackNotificationTargets(adapter, botId), implicit: true };
+    return { targets, explicit, selected, list, implicit };
   }
 
   /**
@@ -1373,12 +1436,17 @@ export class DeliveryService {
    * this, `targets: []` (or a set of stale target ids) meant "all delivery
    * targets", which for a bot that never created one is the empty set — every
    * event notification was then dropped with nothing but a debug line.
+   * The service owns the process-wide session-origin archive, so it is handed
+   * to the adapter here: the adapter's second fallback level looks up a private
+   * chat this bot once served even after its state `sessions` map went empty.
    * Failures degrade to "no recipient" instead of failing the fan-out.
    */
   async #fallbackNotificationTargets(adapter, botId) {
     if (typeof adapter.notificationFallbackTargets !== 'function') return [];
     try {
-      const fallback = await adapter.notificationFallbackTargets(botId);
+      const fallback = await adapter.notificationFallbackTargets(botId, {
+        sessionOriginArchive: this.#sessionOriginArchive,
+      });
       return Array.isArray(fallback) ? fallback : [];
     } catch (error) {
       console.warn('[dsh-im] [事件通知] [机器人本体兜底] target derivation failed:',

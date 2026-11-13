@@ -478,6 +478,9 @@ export async function createProductionController(ctx, config = {}, internals = {
     deliveryAdapter: createDeliveryAdapter({ dsBot: config.deliveryService?.dsBot,
       channel: 'feishu', workspaces, coreController, stateFor: stateForBotId,
       stateForSync: loadedStateForBotId,
+      // 事件通知三级兜底的「创建人」标识来源（ownerOpenIds）；只读，配置读不到
+      // 时这一级自动跳过，前两级不受影响。
+      botConfigFor: (botId) => configStore.getBot(botId),
     }),
     ready: supervisor.ready,
     async close() {

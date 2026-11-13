@@ -174,6 +174,21 @@ export function createBotSessionRegistry({ file, logger = console } = {}) {
       const entry = sessions.get(sessionId);
       return entry?.origin ? { channel: entry.channel, ...entry.origin } : null;
     },
+    /**
+     * 某一台机器人录过的全部会话来源（只读、同步）：`[{ channel, conversationKey }]`，
+     * 按档案写入顺序。事件通知没有显式接收目标、渠道 state 的 `sessions` 又是空的
+     * 时候，靠它找回「这台机器人曾经在哪条私聊里说过话」。空档案/未知机器人 = `[]`。
+     */
+    originsForBot(botId) {
+      ensureLoaded();
+      if (typeof botId !== 'string' || !botId) return [];
+      const origins = [];
+      for (const entry of sessions.values()) {
+        if (entry.origin?.botId !== botId) continue;
+        origins.push({ channel: entry.channel, conversationKey: entry.origin.conversationKey });
+      }
+      return origins;
+    },
     /** A `sessionId → channel` copy for callers that snapshot the archive. */
     channelMap() {
       ensureLoaded();

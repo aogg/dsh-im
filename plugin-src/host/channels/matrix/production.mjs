@@ -231,6 +231,9 @@ export async function createProductionController(ctx, config = {}, internals = {
     controller,
     deliveryAdapter: createDeliveryAdapter({
       channel: 'matrix', workspaces, coreController, stateFor,
+      // Matrix 的配置里没有创建人投递路由，这一级由 ownerDeliverySuggestion 跳过；
+      // 仍然把只读配置读取器交进去，渠道配置将来补上标识时不用再改接线。
+      botConfigFor: (botId) => configStore.get(botId),
     }),
     ready: supervisor.ready,
     async close() {

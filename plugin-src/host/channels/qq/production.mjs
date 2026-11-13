@@ -186,7 +186,11 @@ export async function createProductionController(ctx, config = {}, internals = {
   }).start();
   return {
     controller,
-    deliveryAdapter: createDeliveryAdapter({ dsBot: config.deliveryService?.dsBot, channel: 'qq', workspaces, coreController, stateFor }),
+    deliveryAdapter: createDeliveryAdapter({
+      dsBot: config.deliveryService?.dsBot, channel: 'qq', workspaces, coreController, stateFor,
+      // 事件通知三级兜底的「创建人」标识来源（ownerUserOpenid）。
+      botConfigFor: (botId) => configStore.get(botId),
+    }),
     ready: supervisor.ready,
     async close() {
       await supervisor.close();

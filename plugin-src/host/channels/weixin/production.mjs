@@ -250,6 +250,8 @@ export async function createProductionController(ctx, config = {}, internals = {
     controller,
     deliveryAdapter: createDeliveryAdapter({ dsBot: config.deliveryService?.dsBot,
       channel: 'weixin', workspaces, coreController, stateFor,
+      // 事件通知三级兜底的「创建人」标识来源（ownerUserId）。
+      botConfigFor: (botId) => configStore.get(botId),
     }),
     ready: supervisor.ready,
     async close() {

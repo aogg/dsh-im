@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 
 import { createImHostPlugin } from '../plugin-src/host/index.mjs';
@@ -49,6 +51,7 @@ function activation(internals) {
   const provided = {};
   const actionProviders = createNotificationActionProviders();
   const deliveryService = { listDsBotSessions: async () => [], actionProviders };
+  const deliveryOptions = [];
   const logger = { info() {}, warn() {}, error() {} };
   const errors = [];
   logger.error = (...args) => errors.push(args);
@@ -60,12 +63,16 @@ function activation(internals) {
   const plugin = createImHostPlugin({
     ...channelStubs(channels),
     ...quietInternals({
-      createDeliveryService: () => deliveryService,
+      createDeliveryService: (options) => {
+        deliveryOptions.push(options);
+        return deliveryService;
+      },
       ...internals,
     }),
   });
   return {
     deliveryService,
+    deliveryOptions,
     actionProviders,
     provided,
     logger,
@@ -261,6 +268,26 @@ test('the dshIm service exposes actionVersion 1 and the provider registration en
   assert.deepEqual(service.listActionProviders().map((entry) => entry.id), ['ci-pipeline']);
   assert.equal(dispose(), true);
   assert.deepEqual(service.listActionProviders(), []);
+});
+
+test('Host activation hands the session-origin archive to the delivery service', async () => {
+  // 事件通知「机器人本体」兜底的二级数据源：会话来源档案（bot-session-registry）。
+  // 渠道 state 的 sessions 为空时，适配器要按 botId 从这份档案里反查私聊会话，
+  // 所以必须由 Host 在创建投递服务时就交进去；丢掉它，二级兜底永远查不到东西。
+  const fixture = activation({
+    installSessionSyncCoordinator: () => {},
+    installWorkspaceNotifier: () => ({ close() {} }),
+    scheduleStartupNotice: () => Promise.resolve(null),
+  });
+
+  await fixture.apply({ dshHome: join(tmpdir(), 'dsh-im-host-startup-archive') });
+
+  const options = fixture.deliveryOptions[0];
+  assert.ok(options, '投递服务是通过注入口创建的');
+  assert.equal(typeof options.sessionOriginArchive?.originsForBot, 'function',
+    '机器人本体二级兜底要能从档案里按 botId 反查私聊会话');
+  assert.deepEqual(options.unavailableSessionSyncChannels, [],
+    '同一份选项里的其他装配不受影响');
 });
 
 test('the notificationActions config reaches the notifier as the resolve budget override', async () => {

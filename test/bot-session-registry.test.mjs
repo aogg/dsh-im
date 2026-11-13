@@ -186,6 +186,35 @@ test('records a conversation origin and answers originOf lookups', async (t) => 
   assert.equal(second.originOf('s-never-recorded'), null);
 });
 
+test('originsForBot answers every archived origin of one bot, read-only', async (t) => {
+  const file = await tempFile(t);
+  await mkdir(join(file, '..'), { recursive: true });
+  await writeFile(file, JSON.stringify({
+    version: 1,
+    sessions: {
+      's-first': { channel: 'feishu', lastSeen: 1_000, origin: { botId: 'bot_feishu', conversationKey: 'p2p:ou_first' } },
+      's-other-bot': { channel: 'feishu', lastSeen: 2_000, origin: { botId: 'bot_other', conversationKey: 'p2p:ou_other' } },
+      's-no-origin': { channel: 'feishu', lastSeen: 3_000 },
+      's-second': { channel: 'feishu', lastSeen: 4_000, origin: { botId: 'bot_feishu', conversationKey: 'group:oc_group' } },
+    },
+  }), 'utf8');
+  const registry = createBotSessionRegistry({ file, logger: console });
+
+  // 事件通知「机器人本体」二级兜底：按 botId 反查这台机器人录过的会话来源。
+  assert.deepEqual(registry.originsForBot('bot_feishu'), [
+    { channel: 'feishu', conversationKey: 'p2p:ou_first' },
+    { channel: 'feishu', conversationKey: 'group:oc_group' },
+  ], '按档案顺序返回，别的机器人/没有来源的条目都不算');
+  assert.deepEqual(registry.originsForBot('bot_unknown'), []);
+  assert.deepEqual(registry.originsForBot(''), []);
+  assert.deepEqual(registry.originsForBot(undefined), []);
+  // 只读：查完档案文件内容不变，也不会把空结果写成 dirty。
+  await registry.flush();
+  const stored = JSON.parse(await readFile(file, 'utf8'));
+  assert.deepEqual(Object.keys(stored.sessions).sort(),
+    ['s-first', 's-no-origin', 's-other-bot', 's-second']);
+});
+
 test('a legacy archive without origin fields reads back with originOf null', async (t) => {
   const file = await tempFile(t);
   await mkdir(join(file, '..'), { recursive: true });

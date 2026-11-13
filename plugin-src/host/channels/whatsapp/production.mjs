@@ -202,6 +202,8 @@ export async function createProductionController(ctx, config = {}, internals = {
     controller,
     deliveryAdapter: createDeliveryAdapter({ dsBot: config.deliveryService?.dsBot,
       channel: 'whatsapp', workspaces, coreController, stateFor,
+      // whatsapp 配置里只有机器人自己的账号 JID（不是收件人），这一级跳过。
+      botConfigFor: (botId) => configStore.get(botId),
     }),
     ready: supervisor.ready,
     async close() {

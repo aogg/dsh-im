@@ -278,6 +278,9 @@ export async function createTokenProductionController(ctx, config, internals, de
         stateFor,
         // The same store, without the await: it is a memo of already loaded bots.
         stateForSync: (botId) => stateStores.get(botId) ?? null,
+        // 事件通知三级兜底的「创建人」标识来源（Telegram allowedUsers 等）；
+        // 该渠道没有创建人投递路由时 ownerDeliverySuggestion 返回 null。
+        botConfigFor: (botId) => configStore.get(botId),
       }),
     } : {}),
     ready: supervisor.ready,

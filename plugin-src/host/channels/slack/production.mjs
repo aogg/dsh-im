@@ -176,6 +176,8 @@ export async function createProductionController(ctx, config = {}, internals = {
     controller,
     deliveryAdapter: createDeliveryAdapter({ dsBot: config.deliveryService?.dsBot,
       channel: 'slack', workspaces, coreController, stateFor,
+      // Slack 配置里没有创建人投递路由（channelId 只能来自会话），这一级跳过。
+      botConfigFor: (botId) => configStore.get(botId),
     }),
     ready: supervisor.ready,
     async close() {

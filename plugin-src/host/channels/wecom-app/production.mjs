@@ -222,6 +222,8 @@ export async function createProductionController(ctx, config = {}, internals = {
     controller,
     deliveryAdapter: createDeliveryAdapter({ dsBot: config.deliveryService?.dsBot,
       channel: 'wecom-app', workspaces, coreController, stateFor,
+      // 企业微信应用配置里没有创建人投递路由，这一级跳过（前两级照常）。
+      botConfigFor: (botId) => configStore.get(botId),
     }),
     ready: supervisor.ready,
     async close() {

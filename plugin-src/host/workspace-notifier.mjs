@@ -709,6 +709,46 @@ function fanOutChannels(targets) {
 }
 
 /**
+ * 「宿主事件一个接收目标都没有」的可诊断日志。两种情况必须区分开：
+ *   (a) 没有任何机器人勾选该事件 —— 正常配置，debug 一行即可；
+ *   (b) 有机器人勾选、却解析不到任何接收目标 —— 异常，必须 warn，并带上
+ *       勾选该事件的 channel:botId 列表和每个机器人的失败原因。
+ * 诊断由投递服务的只读方法 `listNotificationSubscribers` 提供；它失败（或老版本
+ * 服务没有这个方法）只能降级成一条 warn，绝不能让 fail-open 的通知流程抛错。
+ */
+async function reportHostEventWithoutTargets(deliveryService, event, logger) {
+  const prefix = `[dsh-im][事件通知] event=${event}`;
+  if (typeof deliveryService.listNotificationSubscribers !== 'function') {
+    logger.debug?.(`${prefix} no recipient subscribed=unknown reason=diagnostic-unavailable`);
+    return;
+  }
+  let subscribers;
+  try {
+    subscribers = await deliveryService.listNotificationSubscribers(event);
+  } catch (error) {
+    logger.warn?.(
+      `${prefix} no recipient subscribed=unknown reason=diagnostic-failed`
+        + ` error=${error?.code ?? error?.name ?? error?.message ?? String(error)}`,
+    );
+    return;
+  }
+  const unresolved = Array.isArray(subscribers) ? subscribers : [];
+  if (unresolved.length === 0) {
+    // (a) 没有订阅者：正常的「没人勾」，不是故障。
+    logger.debug?.(`${prefix} no recipient subscribed=0 reason=no-subscriber`);
+    return;
+  }
+  // (b) 有订阅者但谁也发不出去：配置问题，必须能直接回答「为什么没收到」。
+  logger.warn?.(
+    '[dsh-im][事件通知][无接收者] host event dropped'
+      + ` event=${event} subscribed=${unresolved.length}`
+      + ` bots=${unresolved.map((entry) => `${entry?.channel ?? '?'}:${entry?.botId ?? '?'}`).join(',')}`
+      + ` reasons=${[...new Set(unresolved.map((entry) => entry?.reason ?? 'unknown'))].join(',')}`
+      + ' recipient=0 fallback=bot-self-unavailable',
+  );
+}
+
+/**
  * Send one host-level notice (startup/shutdown/crash) to every bot that
  * checked `event`. Host events are workspace-independent, so the recipient
  * lookup is the same listing the startup notice uses. `text` is always the
@@ -734,7 +774,10 @@ export async function sendHostEventNotice(deliveryService, event, text, {
     return 0;
   }
   // 没有接收目标就没有「这次通知」：不调用提供者（与回合通知一致）。
-  if (targets.length === 0) return 0;
+  if (targets.length === 0) {
+    await reportHostEventWithoutTargets(deliveryService, event, logger);
+    return 0;
+  }
   // 发送前管线：宿主级事件没有会话，sessionId/workspace/workspaceLabel 一律 null，
   // 因此带 workspaces 过滤的提供者不会命中（与通知提供者的过滤口径一致）。
   // 跑在 guard 之前：取消不消耗限流额度。
@@ -824,7 +867,12 @@ export async function scheduleStartupNotice(deliveryService, {
       logger.warn?.(`[dsh-im] ignored startup notification lookup failure [${error?.code ?? error?.name}]`);
       return null;
     }
-    if (targets.length === 0) return null;
+    if (targets.length === 0) {
+      // 重查之后仍然一个人都发不到：不能再静默返回。区分「没人勾选 startup」
+      // （正常，debug）与「勾了却解析不到接收目标」（异常，warn + 订阅者清单）。
+      await reportHostEventWithoutTargets(deliveryService, 'startup', logger);
+      return null;
+    }
   }
   const startup = startupNotice();
   if (!waited) await waitOnce();
