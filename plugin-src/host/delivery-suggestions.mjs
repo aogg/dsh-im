@@ -261,7 +261,18 @@ function firstIdentity(values) {
  * 键同一套解析器，同一路由只算一条，取第一条。
  */
 export function archivedPrivateDeliverySuggestion(channel, origins) {
-  if (!CHANNELS.has(channel) || !Array.isArray(origins)) return null;
+  return archivedPrivateDeliverySuggestions(channel, origins)[0] ?? null;
+}
+
+/**
+ * 档案里这台机器人录过的、能直投的**全部**私聊路由（按档案顺序、按路由去重）。
+ * 投递设置「从建议选择」用它：一个只在话题里聊过的机器人，state 里一条私聊建议
+ * 都推不出来，档案里却仍有真实私聊——本体（第一条）与其它历史私聊都靠它列出来。
+ * 话题 managed 键与别渠道的键继续跳过（推导不出可直投路由）。
+ */
+export function archivedPrivateDeliverySuggestions(channel, origins) {
+  if (!CHANNELS.has(channel) || !Array.isArray(origins)) return [];
+  const suggestions = [];
   const seen = new Set();
   for (const entry of origins) {
     if (!isRecord(entry)) continue;
@@ -272,9 +283,17 @@ export function archivedPrivateDeliverySuggestion(channel, origins) {
     const identity = routeIdentity(suggestion);
     if (seen.has(identity)) continue;
     seen.add(identity);
-    return suggestion;
+    suggestions.push(suggestion);
   }
-  return null;
+  return suggestions;
+}
+
+/**
+ * 建议列表的去重键（kind + 规范化 route）：同一条路由在建议列表里只出现一次，
+ * 与 `deliverySuggestionsWithBotSelf` 的路由合并口径一致。
+ */
+export function deliverySuggestionRouteKey(value) {
+  return routeIdentity(value) ?? JSON.stringify(value ?? null);
 }
 
 /**

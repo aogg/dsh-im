@@ -371,7 +371,11 @@ export class DeliveryService {
     const id = botIdOf(botId);
     const adapter = await this.#adapterFor(id);
     try {
-      const suggestions = await adapter.listSuggestions(id);
+      // 与事件通知兜底同一个会话来源档案：只聊过话题、或 state 被清空过的机器人，
+      // 建议列表也要能看到并选择「机器人本体」（老适配器忽略这个参数）。
+      const suggestions = await adapter.listSuggestions(id, {
+        sessionOriginArchive: this.#sessionOriginArchive,
+      });
       if (!Array.isArray(suggestions)) throw new TypeError('Adapter returned invalid suggestions');
       return {
         botId: id,

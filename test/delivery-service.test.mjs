@@ -104,6 +104,51 @@ test('DeliveryService shares target CRUD and sending through one adapter', async
   await assert.rejects(service.send('bot_one', 'daily-report', 'missing'), { code: 'unknown-target' });
 });
 
+test('listSuggestions hands the session-origin archive to the adapter', async () => {
+  // 建议列表的兜底来源由投递服务统一提供（与事件通知兜底同一个档案实例）：
+  // 只聊过话题的机器人在页面上靠它才看得到「机器人本体」。
+  const archive = { originsForBot: () => [] };
+  const service = createDeliveryService({ sessionOriginArchive: archive });
+  const received = [];
+  service.registerAdapter({
+    channel: 'feishu',
+    ownsBot: (botId) => botId === 'bot_archive',
+    listBots: () => ['bot_archive'],
+    listTargets: () => [],
+    listSuggestions: (_botId, options) => { received.push(options); return []; },
+    createTarget: async () => null,
+    updateTarget: async () => null,
+    deleteTarget: async () => null,
+    sendText: async () => ({ sent: true }),
+  });
+
+  assert.deepEqual(await service.listSuggestions('bot_archive'), {
+    botId: 'bot_archive',
+    channel: 'feishu',
+    suggestions: [],
+  });
+  assert.equal(received.length, 1);
+  assert.equal(received[0].sessionOriginArchive, archive,
+    '服务把自己持有的会话来源档案原样交给适配器');
+
+  // 没有档案时传 null（适配器照常只用 state 的私聊键）。
+  const bare = createDeliveryService();
+  const bareReceived = [];
+  bare.registerAdapter({
+    channel: 'feishu',
+    ownsBot: () => true,
+    listBots: () => ['bot_archive'],
+    listTargets: () => [],
+    listSuggestions: (_botId, options) => { bareReceived.push(options); return []; },
+    createTarget: async () => null,
+    updateTarget: async () => null,
+    deleteTarget: async () => null,
+    sendText: async () => ({ sent: true }),
+  });
+  await bare.listSuggestions('bot_archive');
+  assert.equal(bareReceived[0].sessionOriginArchive, null);
+});
+
 test('DeliveryService validates public ids, text, cancellation, and unknown bots', async () => {
   const service = createDeliveryService();
   service.registerAdapter(memoryAdapter());

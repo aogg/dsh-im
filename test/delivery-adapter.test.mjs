@@ -599,6 +599,138 @@ test('a bot with no private conversation gets no bot-self suggestion', async () 
   assert.deepEqual(deliverySuggestionsWithBotSelf('email', {}), []);
 });
 
+// ── 建议列表的兜底来源：会话来源档案 + bot 配置创建人 ─────────────────────────
+//
+// 现场：飞书 bot 的 state.sessions 三条全是话题（managed）键，话题不能直投（要根
+// 消息 id），于是「投递设置 → 新建目标 → 从建议选择」是 0 条 —— 用户在页面上既看
+// 不到也选不到「机器人本体」，尽管事件通知已经能发出去。建议列表现在走与通知兜底
+// 同一套来源：渠道 state 的私聊键 → 会话来源档案里该机器人的私聊键 → bot 配置里的
+// 创建人标识；三处都推不出可直投路由时仍然是 []。
+
+/** 只聊过话题的飞书 bot（真实数据的形状）。 */
+const MANAGED_TOPIC_SESSIONS = {
+  'p2p:ou_owner:managed:om_topic_one': 'session-topic-1',
+  'p2p:ou_owner:managed:om_topic_two': 'session-topic-2',
+  'p2p:ou_owner:managed:om_topic_three': 'session-topic-3',
+};
+
+function archiveOrigins(entries, botId = 'bot-feishu') {
+  return { originsForBot: (id) => (id === botId ? entries : []) };
+}
+
+function suggestionsAdapter({ channel = 'feishu', sessions, botConfigFor } = {}) {
+  return createDeliveryAdapter({
+    channel,
+    workspaces: {},
+    coreController: {},
+    stateFor: async () => ({ snapshot: () => ({ sessions }) }),
+    ...(botConfigFor === undefined ? {} : { botConfigFor }),
+  });
+}
+
+test('a bot that only ever talked in topics still lists 机器人本体 from the archive', async () => {
+  const adapter = suggestionsAdapter({ sessions: MANAGED_TOPIC_SESSIONS });
+  // 先确认历史口径：只给 state（全是话题键）时一条建议都推不出来。
+  assert.deepEqual(await adapter.listSuggestions('bot-feishu'), []);
+
+  // 档案里有这条私聊：本体由它补出来放最前；话题键/别渠道键跳过，重复路由去重。
+  assert.deepEqual(await adapter.listSuggestions('bot-feishu', {
+    sessionOriginArchive: archiveOrigins([
+      { channel: 'feishu', conversationKey: 'p2p:ou_owner:managed:om_topic_one' },
+      { channel: 'qq', conversationKey: 'c2c:OPENID' },
+      { channel: 'feishu', conversationKey: 'p2p:ou_owner' },
+      { channel: 'feishu', conversationKey: 'p2p:ou_owner' },
+    ]),
+  }), [{ kind: 'user', route: { openId: 'ou_owner' }, origin: 'bot-self' }]);
+});
+
+test('the archive adds other known private chats as plain suggestions, deduped', async () => {
+  // state 里有一条私聊：第一行仍是它（本体），档案里别的私聊按普通建议追加在后面，
+  // 同一路由（含本体自己）不重复出现。
+  const adapter = suggestionsAdapter({ sessions: { 'p2p:ou_state': 'session-state' } });
+  assert.deepEqual(await adapter.listSuggestions('bot-feishu', {
+    sessionOriginArchive: archiveOrigins([
+      { channel: 'feishu', conversationKey: 'p2p:ou_state' },
+      { channel: 'feishu', conversationKey: 'p2p:ou_archived' },
+      { channel: 'feishu', conversationKey: 'p2p:ou_archived:managed:om_topic' },
+      { channel: 'feishu', conversationKey: 'p2p:ou_archived' },
+      { channel: 'feishu', conversationKey: 'p2p:ou_third' },
+    ]),
+  }), [
+    { kind: 'user', route: { openId: 'ou_state' }, origin: 'bot-self' },
+    { kind: 'user', route: { openId: 'ou_archived' } },
+    { kind: 'user', route: { openId: 'ou_third' } },
+  ]);
+});
+
+test('a route already listed from another key is promoted to 机器人本体, not duplicated', async () => {
+  // Telegram：'group:88' 与 'direct:88' 推导出同一条 chat 路由，但只有 direct 键算私聊。
+  // state 只给出 group:88（普通建议）时本体为空，档案里的 direct:88 要把它提升成本体，
+  // 而不是让同一路由出现两次。
+  const adapter = suggestionsAdapter({
+    channel: 'telegram',
+    sessions: { 'group:88': 'session-group' },
+  });
+  assert.deepEqual(await adapter.listSuggestions('bot-telegram', {
+    sessionOriginArchive: archiveOrigins([
+      { channel: 'telegram', conversationKey: 'direct:88' },
+    ], 'bot-telegram'),
+  }), [{ kind: 'chat', route: { chatId: '88' }, origin: 'bot-self' }]);
+});
+
+test('the bot config creator fills 机器人本体 when the archive has nothing', async () => {
+  const adapter = suggestionsAdapter({
+    sessions: MANAGED_TOPIC_SESSIONS,
+    botConfigFor: async () => ({ ownerOpenIds: ['ou_9b1ba5a8908738582971d73b9c80fd68'] }),
+  });
+  assert.deepEqual(await adapter.listSuggestions('bot-feishu', {
+    sessionOriginArchive: archiveOrigins([]),
+  }), [{
+    kind: 'user',
+    route: { openId: 'ou_9b1ba5a8908738582971d73b9c80fd68' },
+    origin: 'bot-self',
+  }]);
+
+  // 通配符创建人（`ownerOpenIds: ['*']`，真实新 bot 的配置）不是收件人：仍然 0 条。
+  const wildcard = suggestionsAdapter({
+    sessions: MANAGED_TOPIC_SESSIONS,
+    botConfigFor: async () => ({ ownerOpenIds: ['*'] }),
+  });
+  assert.deepEqual(await wildcard.listSuggestions('bot-feishu', {
+    sessionOriginArchive: archiveOrigins([]),
+  }), []);
+  // 创建人配置读取失败：只丢这一级，不抛出、不伪造建议。
+  const broken = suggestionsAdapter({
+    sessions: MANAGED_TOPIC_SESSIONS,
+    botConfigFor: async () => { throw Object.assign(new Error('config unreadable'), { code: 'config-unreadable' }); },
+  });
+  assert.deepEqual(await broken.listSuggestions('bot-feishu', {
+    sessionOriginArchive: archiveOrigins([]),
+  }), []);
+});
+
+test('an unreadable archive keeps the state suggestions and never breaks the page', async () => {
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    const adapter = suggestionsAdapter({ sessions: { 'p2p:ou_state': 'session-state' } });
+    assert.deepEqual(await adapter.listSuggestions('bot-feishu', {
+      sessionOriginArchive: {
+        originsForBot: () => { throw Object.assign(new Error('archive down'), { code: 'archive-unreadable' }); },
+      },
+    }), [{ kind: 'user', route: { openId: 'ou_state' }, origin: 'bot-self' }]);
+    assert.match(warnings.join('\n'), /\[dsh-im\] \[投递建议\] \[会话来源档案\]/u);
+    assert.match(warnings.join('\n'), /error=archive-unreadable/u);
+
+    // 没有档案参数（老调用方）时行为与以前逐字一致。
+    const legacy = suggestionsAdapter({ sessions: MANAGED_TOPIC_SESSIONS });
+    assert.deepEqual(await legacy.listSuggestions('bot-feishu', {}), []);
+  } finally {
+    console.warn = originalWarn;
+  }
+});
+
 test('the bot-self suggestion keeps the channel private route shape', () => {
   assert.deepEqual(
     deliverySuggestionsWithBotSelf('telegram', {

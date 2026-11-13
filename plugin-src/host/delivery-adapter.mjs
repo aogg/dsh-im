@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import {
   BOT_SELF_ORIGIN,
   archivedPrivateDeliverySuggestion,
+  archivedPrivateDeliverySuggestions,
   botSelfDeliverySuggestion,
+  deliverySuggestionRouteKey,
   deliverySuggestionsWithBotSelf,
   deliverySuggestionFromConversationKey,
   ownerDeliverySuggestion,
@@ -682,7 +684,18 @@ export function createDeliveryAdapter({
         return true;
       });
     },
-    async listSuggestions(botId) {
+    /**
+     * 投递设置「从建议选择」的列表。私聊来源与事件通知兜底同一套：渠道 state
+     * 的 `sessions` 私聊键、会话来源档案里这台机器人的私聊键（topic managed 键
+     * 不能直投，跳过）、bot 配置里的创建人标识。
+     *  - state 里已有私聊：第一行仍是那个「机器人本体」，档案里的其它私聊路由
+     *    按普通建议追加在后面（同一路由不重复出现）；
+     *  - state 里一条私聊都没有（例如只聊过话题、或 state 被清空过）：本体改由
+     *    档案第一条私聊、再退到创建人标识补出来，放在最前面 —— 页面至少能看见
+     *    并一键选择「机器人本体」，而不是 0 条；
+     *  - 三处都推不出可直投路由：返回 []，不伪造建议。
+     */
+    async listSuggestions(botId, { sessionOriginArchive = null } = {}) {
       const state = await stateFor(botId);
       if (!state || typeof state.snapshot !== 'function') {
         throw new TypeError('delivery suggestion state cannot be inspected');
@@ -690,6 +703,42 @@ export function createDeliveryAdapter({
       // 第一行固定是「机器人本体」：这台机器人第一个私聊会话（见
       // botSelfDeliverySuggestion），已有私聊时才出现。
       const suggestions = deliverySuggestionsWithBotSelf(channel, state.snapshot()?.sessions);
+      const seen = new Set(suggestions.map(deliverySuggestionRouteKey));
+      let archived = [];
+      try {
+        archived = archivedPrivateDeliverySuggestions(
+          channel,
+          typeof sessionOriginArchive?.originsForBot === 'function'
+            ? sessionOriginArchive.originsForBot(botId)
+            : [],
+        );
+      } catch (error) {
+        // 档案读不出来只丢「档案来源的建议」，页面照常用 state 的结果。
+        console.warn('[dsh-im] [投递建议] [会话来源档案]',
+          `channel=${channel}`,
+          `error=${error?.code ?? error?.name ?? error?.message ?? String(error)}`);
+      }
+      if (!suggestions.some((suggestion) => suggestion.origin === BOT_SELF_ORIGIN)) {
+        // 本体候选：档案里的第一条私聊 → bot 配置里的创建人（不再猜别的来源）。
+        const botSelf = archived[0] ?? await ownerBotSelfSuggestion(botId);
+        if (botSelf) {
+          // 同一路由已在 state 建议里出现过时，把那一行提升成「机器人本体」，
+          // 而不是让同一条私聊出现两次。
+          const key = deliverySuggestionRouteKey(botSelf);
+          const existing = suggestions.findIndex((suggestion) => (
+            deliverySuggestionRouteKey(suggestion) === key
+          ));
+          if (existing >= 0) suggestions.splice(existing, 1);
+          suggestions.unshift({ ...botSelf, origin: BOT_SELF_ORIGIN });
+          seen.add(key);
+        }
+      }
+      for (const suggestion of archived) {
+        const key = deliverySuggestionRouteKey(suggestion);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        suggestions.push(suggestion);
+      }
       return suggestions.map((suggestion) => normalizeDeliverySuggestion(channel, suggestion));
     },
     notificationConfig: (botId) => workspaces.notificationFor(botId),
