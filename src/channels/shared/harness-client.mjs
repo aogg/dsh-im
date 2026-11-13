@@ -43,6 +43,18 @@ const MAX_IM_INPUT_ORIGINS = 4096;
 // 上限才按已停处理进入超时流程。任一次探测成功即清零计数并刷新静默计时。
 const HARNESS_PROBE_RETRY_DELAYS_MS = [5_000, 15_000, 30_000];
 const HARNESS_PROBE_FAILURE_LIMIT = 3;
+// F2 提交链路看门狗：窗口复用 ask 的 timeoutMs（replyTimeoutMs 管道），触发
+// 前要求「提交未确认，或首轮响应未认领且无任何持久进展且回复轮询循环自身
+// 已停滞超过一个静默窗」。LOOP_GRACE 大于 300ms 轮询粒度，保证循环正常
+// 迭代时看门狗永不抢占既有 stall 分支（probe/方案②/harness-reply-timeout）
+// 的用例行为；看门狗到点未命中则重新武装，继续监督循环失能。
+const HARNESS_ASK_WATCHDOG_LOOP_GRACE_MS = 700;
+// A4 排队取消：看到别的 turn 以用户停止类原因收尾后，先宽限等待宿主消费
+// 队列（正常情况下下一排消息会立即开新 turn 认领本条），宽限过后仍未认领
+// 且会话明确不在运行才判定「随前序停止一起取消」。证据不足维持等待。
+const HARNESS_QUEUED_CANCEL_GRACE_MS = 2_000;
+// A4 探测不命中（会话仍在运行或探测异常）后的冷却窗，避免每 300ms 重复探测。
+const HARNESS_QUEUED_CANCEL_RETRY_MS = 5_000;
 
 function invalidateModelCatalog(entry) {
   if (!entry) return;
@@ -299,6 +311,22 @@ function validateModelCatalog(value, method, { session = false } = {}) {
 function turnStoppedError() {
   const error = new Error('Harness turn was stopped before producing a text reply');
   error.code = 'turn-stopped';
+  return error;
+}
+
+// A4：mode:'queue' 的提交已接受，但绑定会话当时 turn 忙；该 turn 之后以用户
+// 停止类原因收尾，且本条消息的 rpcId 从未被认领、会话也已停 —— 排队中的
+// 本条消息随前序停止一起取消，宿主不会再消费它。快速失败并如实告知，
+// 不能让消息滞留到静默超时才以 MODEL_REPLY_TIMEOUT 误导用户。
+function queuedCancelledError({ sessionId, promptRpcId, turn, reason } = {}) {
+  const error = new Error('Queued prompt was cancelled together with the stopped turn');
+  error.code = 'queued-cancelled';
+  error.promptAccepted = true;
+  error.details = {
+    sessionId, promptRpcId,
+    ...(Number.isSafeInteger(turn) ? { queuedBehindTurn: turn } : {}),
+    ...(reason ? { stoppedTurnReason: String(reason) } : {}),
+  };
   return error;
 }
 
@@ -625,6 +653,9 @@ export class HarnessReplyTracker {
   #pendingReasoning = new Map();
   #pendingReasoningChars = 0;
   #reasoning = false;
+  // A4：等待认领期间观测到的「别的 turn」以用户停止类原因收尾的事件。
+  // 'interrupted' 属 steer/续转语义，绝不计入；证据供调用方保守判定。
+  #foreignStop = null;
 
   constructor({ promptRpcId, afterSeq = -1, reasoning = false, finalAnswerOnly = false }) {
     this.#promptRpcId = promptRpcId;
@@ -664,6 +695,15 @@ export class HarnessReplyTracker {
 
   get turn() {
     return this.#targetTurn;
+  }
+
+  /**
+   * A4 证据：等待认领期间最后一次观测到的其他 turn 的停止类收尾
+   * `{ turn, reason, seq }`；未观测到时为 null。只在 tracker.turn===null 的
+   * 等待期更新，认领后不再变化。
+   */
+  get foreignStop() {
+    return this.#foreignStop;
   }
 
   #commitText(text, pushUpdate) {
@@ -755,8 +795,21 @@ export class HarnessReplyTracker {
         }
         // Model resolution or pre-step hooks can fail after the inbox claim
         // but before user/message. Only a proved claim may close this wait.
-        if (event.type !== 'turn/end' || failedTurn === null || failedTurn !== event.data?.turn) continue;
-        this.#targetTurn = failedTurn;
+        if (event.type === 'turn/end') {
+          // A4：等待期看到别的 turn 以用户停止类原因收尾（aborted/stopped/
+          // cancelled；'interrupted' 是 steer/续转语义，绝不能算进来，否则会
+          // 误伤排队消息的续转流程）。记录最新一条作为保守判定的证据。
+          const reasonKind = event.data?.reason?.kind ?? event.data?.reason;
+          if (['aborted', 'stopped', 'cancelled', 'canceled'].includes(reasonKind)) {
+            this.#foreignStop = {
+              turn: Number.isSafeInteger(event.data?.turn) ? event.data.turn : null,
+              reason: reasonKind,
+              seq,
+            };
+          }
+          if (failedTurn === null || failedTurn !== event.data?.turn) continue;
+          this.#targetTurn = failedTurn;
+        }
       }
       if (seq <= this.#lastSeq) continue;
       this.#lastSeq = seq;
@@ -1003,6 +1056,7 @@ export class HarnessClient {
   #sessionMaintenanceExecutor;
   #fileIngressExecutor;
   #imageInputPolicy;
+  #logger;
   #managedProcess = null;
   #interactionRegistry;
   #interactionOwnerships;
@@ -1030,6 +1084,7 @@ export class HarnessClient {
     sessionMaintenanceExecutor,
     fileIngressExecutor,
     imageInputPolicy = () => undefined,
+    logger,
   }) {
     if (typeof createWebSocket !== 'function') {
       throw new TypeError('createWebSocket must be a function');
@@ -1056,6 +1111,8 @@ export class HarnessClient {
     if (fileIngressExecutor !== undefined && typeof fileIngressExecutor !== 'function') {
       throw new TypeError('fileIngressExecutor must be a function');
     }
+    // F5：失败路径的宿主日志。渠道未注入 logger 时回退 console，保持既有行为。
+    this.#logger = logger && typeof logger.warn === 'function' ? logger : console;
     this.#baseUrl = baseUrl === undefined ? null : new URL(baseUrl);
     this.#apiProxy = this.#baseUrl ? null : apiProxy;
     if (!this.#baseUrl && (!this.#apiProxy || typeof this.#apiProxy !== 'object')) {
@@ -1964,15 +2021,44 @@ export class HarnessClient {
         'Harness file ingress is unavailable in this Host process.',
       );
     }
-    const sessionList = await this.rpc(
-      'session.list',
-      {},
-      30_000,
-      { signal },
-    );
-    const sessionWorkspace = sessionList?.items?.find(
-      (item) => item?.sessionId === sessionId,
-    )?.cwd;
+    // F1：session.list 只用于给冷会话提供权威 cwd。一条坏账本文件能让整个
+    // listing 抛错（如 SESSION_QUERY_PERSISTENCE_FAILED），不能让它毒化整条
+    // 带附件的 ask：降级为 workspace.list 兜底（items 形如 {path, sessionIds}，
+    // 按会话归属反查工作区路径），再不行就以未列出的 workspace 继续投递——
+    // 宿主侧执行器优先用活会话 header 的 cwd（热会话照常成功），彻底拿不到
+    // workspace 时再按既有 inbound-file-workspace-unavailable 明确失败。
+    let sessionWorkspace;
+    try {
+      const sessionList = await this.rpc(
+        'session.list',
+        {},
+        30_000,
+        { signal },
+      );
+      sessionWorkspace = sessionList?.items?.find(
+        (item) => item?.sessionId === sessionId,
+      )?.cwd;
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason ?? error;
+      console.warn(
+        '[dsh-im] session.list failed while staging inbound files; falling back to workspace.list:',
+        this.#logPrefix,
+        error?.message ?? String(error),
+      );
+      try {
+        const workspaceList = await this.rpc('workspace.list', {}, 30_000, { signal });
+        sessionWorkspace = (workspaceList?.items ?? []).find(
+          (item) => Array.isArray(item?.sessionIds) && item.sessionIds.includes(sessionId),
+        )?.path;
+      } catch (fallbackError) {
+        if (signal?.aborted) throw signal.reason ?? fallbackError;
+        console.warn(
+          '[dsh-im] workspace.list fallback failed too; staging without a listed workspace:',
+          this.#logPrefix,
+          fallbackError?.message ?? String(fallbackError),
+        );
+      }
+    }
     return this.#fileIngressExecutor({
       sessionId,
       workspace: sessionWorkspace,
@@ -1998,7 +2084,67 @@ export class HarnessClient {
 
   async #ask(sessionId, prompt, options, diagnostic) {
     const timeoutMs = options.timeoutMs ?? 600_000;
-    const signal = options.signal;
+    // F2 提交链路硬超时：窗口复用 timeoutMs（replyTimeoutMs 管道，无新增配置
+    // 项）。覆盖 ask 进入 → 附件/图片 staging/转换 → 提交 → 入库确认 的全程；
+    // prompt 接受后看门狗继续监督「首轮响应未认领且循环失能」的窗口，首轮
+    // 响应到达即完全让位于既有静默窗+探测（方案D/方案②/harness-reply-timeout）
+    // 语义。触发时抛 HarnessTransportError('harness-timeout','session.prompt')，
+    // 文案层按当时的 stage/submissionState 如实定性。
+    const askWatchdog = new AbortController();
+    const signal = options.signal
+      ? AbortSignal.any([options.signal, askWatchdog.signal])
+      : askWatchdog.signal;
+    // 回复轮询循环每完成一次迭代刷新一次心跳；看门狗以「心跳停滞」判定
+    // 循环失能，循环正常运转时绝不触发（不得抢占 stall 分支的既有用例）。
+    let askWatchdogLoopBeatAt = null;
+    let askWatchdogTimer = null;
+    const fireAskWatchdog = () => {
+      askWatchdogTimer = null;
+      const error = new HarnessTransportError('harness-timeout', 'session.prompt');
+      error.durationMs = timeoutMs;
+      error.timeoutMs = timeoutMs;
+      error.details = {
+        sessionId,
+        stage: diagnostic.stage,
+        submissionState: diagnostic.submissionState,
+        promptAccepted: diagnostic.submissionState === 'accepted',
+      };
+      this.#logger.warn(
+        `[dsh-im:${this.#logPrefix.replace(/^dsh-/u, '')}] ask watchdog fired before a confirmed reply`,
+        JSON.stringify(error.details),
+      );
+      askWatchdog.abort(error);
+    };
+    const armAskWatchdog = () => {
+      askWatchdogTimer = setTimeout(() => {
+        // 保守触发条件（全部满足才硬杀）：
+        // ① 提交链路尚未确认完成；或
+        // ② 首轮响应未认领（tracker.turn===null）且自提交以来没有任何持久
+        //    事件（含排队前序消息的事件——排队等待是合法状态，A4 另行处理）
+        //    且回复轮询循环自身已停滞超过一个静默窗（循环活着时 stall 分支
+        //    会自行处理无进展窗口，看门狗不抢占）。
+        const submitStalled = diagnostic.submissionState !== 'accepted';
+        const replyStalled = tracker.turn === null
+          && tracker.lastSeq === baselineSeq
+          && (askWatchdogLoopBeatAt === null
+            || Date.now() - askWatchdogLoopBeatAt
+              >= timeoutMs + HARNESS_ASK_WATCHDOG_LOOP_GRACE_MS);
+        if (submitStalled || replyStalled) {
+          fireAskWatchdog();
+          return;
+        }
+        armAskWatchdog();
+      }, timeoutMs);
+    };
+    const askWatchdogTouchLoop = () => {
+      askWatchdogLoopBeatAt = Date.now();
+    };
+    const stopAskWatchdog = () => {
+      if (askWatchdogTimer !== null) {
+        clearTimeout(askWatchdogTimer);
+        askWatchdogTimer = null;
+      }
+    };
     const onUpdate = typeof options.onUpdate === 'function' ? options.onUpdate : null;
     const progressMode = options.progressMode === 'live'
       ? 'live'
@@ -2031,6 +2177,9 @@ export class HarnessClient {
     const tracker = new HarnessReplyTracker({
       promptRpcId, afterSeq: baselineSeq, reasoning, finalAnswerOnly: options.finalAnswerOnly,
     });
+    // tracker/baselineSeq 就绪后才武装看门狗：极小的 timeoutMs 定时器最早在
+    // 下一宏任务触发，回调闭包读取它们时必须已越过 TDZ。
+    armAskWatchdog();
     let checkedBlockedSeq = baselineSeq;
     let lastProgressAt = Date.now();
     // 方案D：连续探测失败的次数；探测成功清零，达到 HARNESS_PROBE_FAILURE_LIMIT
@@ -2038,6 +2187,10 @@ export class HarnessClient {
     let probeFailures = 0;
     let lastPollSeq = tracker.lastSeq;
     let progressTail = Promise.resolve();
+    // A4 排队取消的判定状态：首次观测到停止类收尾的时刻，以及探测未命中
+    // （会话仍在运行/异常）后的冷却窗。
+    let queuedCancelMark = null;
+    let queuedCancelCooldownUntil = 0;
     const consumeProgress = (entries, { fromMux = false } = {}) => {
       const updates = tracker.consumeAll(entries, {
         live: progressMode === 'live',
@@ -2290,6 +2443,8 @@ export class HarnessClient {
         // Interaction ownership is intentionally not a liveness signal: it stays
         // active until turn/end and can therefore outlive a stalled turn.
         while (true) {
+          // F2：每次完整迭代开始刷新看门狗的循环心跳。
+          askWatchdogTouchLoop();
           await sleep(300, signal);
           const history = await this.#sessionRpc(
             'session.history',
@@ -2349,6 +2504,54 @@ export class HarnessClient {
               console.warn('[dsh-im] unable to recover slid-out turn events:',
                 this.#logPrefix, error?.message ?? String(error));
             }
+          }
+
+          // A4 排队取消：提交已接受、本条消息仍在等待认领时，看到别的 turn
+          // 以用户停止类原因收尾（tracker.foreignStop），先宽限等待宿主消费
+          // 队列；宽限过后仍未认领、停止之后没有任何新 user/message 或
+          // turn/start（队列没有再消费任何消息）、且会话明确不在运行
+          // （fail-open）时，判定本条排队消息已随前序停止一起取消，快速
+          // 失败如实告知。任一证据不足就维持既有等待/超时行为。
+          const foreignStop = promptAccepted && tracker.turn === null
+            && !ownership?.stopRequested
+            ? tracker.foreignStop
+            : null;
+          if (foreignStop && foreignStop.seq > baselineSeq) {
+            queuedCancelMark ??= Date.now();
+            if (Date.now() - queuedCancelMark >= HARNESS_QUEUED_CANCEL_GRACE_MS
+              && Date.now() >= queuedCancelCooldownUntil) {
+              const progressed = (history.events ?? []).some((entry) => {
+                const event = entry?.event ?? entry;
+                return Number(event?.seq) > foreignStop.seq
+                  && (event?.type === 'user/message' || event?.type === 'turn/start');
+              });
+              if (!progressed) {
+                let idle = false;
+                try {
+                  idle = (await this.isSessionRunning(sessionId, { signal })) === false;
+                } catch (error) {
+                  if (signal?.aborted) throw signal.reason ?? error;
+                  // fail-open：探测异常不算停，冷却后随下一轮轮询重试。
+                  idle = false;
+                }
+                if (idle) {
+                  this.#logger.warn(
+                    `[dsh-im:${this.#logPrefix.replace(/^dsh-/u, '')}] queued prompt cancelled together with the stopped turn`,
+                    JSON.stringify({
+                      sessionId, promptRpcId, turn: tracker.turn,
+                      stoppedTurn: foreignStop.turn, stoppedReason: foreignStop.reason,
+                      stoppedSeq: foreignStop.seq, baselineSeq,
+                    }),
+                  );
+                  throw queuedCancelledError({
+                    sessionId, promptRpcId, turn: foreignStop.turn, reason: foreignStop.reason,
+                  });
+                }
+                queuedCancelCooldownUntil = Date.now() + HARNESS_QUEUED_CANCEL_RETRY_MS;
+              }
+            }
+          } else {
+            queuedCancelMark = null;
           }
 
           if (tracker.turn === null && !ownership?.stopRequested) {
@@ -2447,6 +2650,7 @@ export class HarnessClient {
         throw turnStoppedError();
       }
     } finally {
+      stopAskWatchdog();
       releasePromptInputOrigin();
       if (!promptAccepted || turnFinished) {
         for (const staged of stagedBatches) {

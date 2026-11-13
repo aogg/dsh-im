@@ -860,7 +860,9 @@ test('HarnessClient stages inbound files, appends a neutral manifest, and cleans
   assert.equal(ingressCalls[0].workspace, '/tmp/exact-session-cwd');
   assert.deepEqual(ingressCalls[0].files, inboundSources);
   assert.equal(ingressCalls[0].files[0], inboundSources[0]);
-  assert.equal(ingressCalls[0].signal, undefined);
+  // F2：staging 收到 ask 的合成信号（含提交链路看门狗），挂死的下载可被中断。
+  assert.equal(ingressCalls[0].signal instanceof AbortSignal, true);
+  assert.equal(ingressCalls[0].signal.aborted, false);
   assert.equal(promptPayload.sessionId, 'session-inbound-files');
   assert.equal(promptPayload.mode, 'queue');
   assert.equal(promptPayload.content.length, 1);

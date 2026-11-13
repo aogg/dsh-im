@@ -165,7 +165,9 @@ export async function stageInboundFiles(message, {
           ? await source?.load?.({ signal })
           : source.data;
       } catch (error) {
-        if (signal?.aborted) throw error;
+        // F2：看门狗等复合信号的 abort reason（如提交链路超时）优先于下载
+        // 原始错误透出；真取消时 reason 是 AbortError，语义不变。
+        if (signal?.aborted) throw signal.reason ?? error;
         throw new InboundFileError(
           'inbound-file-download-failed',
           `Unable to download inbound file ${index + 1}: ${error?.message ?? String(error)}`,
@@ -193,7 +195,7 @@ export async function stageInboundFiles(message, {
             { signal },
           );
         } catch (error) {
-          if (signal?.aborted) throw error;
+          if (signal?.aborted) throw signal.reason ?? error;
           throw new InboundFileError(
             'inbound-file-download-failed',
             `Unable to stream inbound file ${index + 1}: ${error?.message ?? String(error)}`,
