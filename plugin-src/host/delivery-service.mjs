@@ -333,6 +333,16 @@ export class DeliveryService {
     };
   }
 
+  /**
+   * 只读诊断：当前已注册的渠道适配器数量。0 = 渠道都还没挂载——宿主事件
+   * （startup/crash）的订阅查表遍历的就是这张表，启动极早期「查表为空」与
+   * 「渠道还没挂载」是同一件事，调用方据此区分「还没到查的时候」和
+   * 「真的没人订阅」。只读计数，不改变任何注册/注销行为。
+   */
+  registeredChannelCount() {
+    return this.#adapters.size;
+  }
+
   async listTargets(botId) {
     const id = botIdOf(botId);
     const adapter = await this.#adapterFor(id);

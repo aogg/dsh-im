@@ -38,6 +38,14 @@ const MAX_FAMILY_DEPTH = 64;
 const STARTUP_UPTIME_LIMIT_SECONDS = 120;
 /** Grace delay so the IM channels are connected before the notice goes out. */
 const STARTUP_NOTICE_DELAY_MS = 20_000;
+/** 宿主事件等待渠道挂载的重查间隔：渠道还在连接时查表必空，逐次短查。 */
+const HOST_EVENT_CHANNEL_POLL_MS = 5_000;
+/**
+ * 宿主事件等待渠道挂载的总预算（含启动通知历史上「先等 20s 再查一次」的
+ * 等待额度）：现场实测飞书渠道在插件 apply 后约 31s 才 registerAdapter，
+ * 90s 覆盖慢连接并留有余量。预算耗尽即按真实空表收尾，绝不无限轮询。
+ */
+const HOST_EVENT_CHANNEL_WAIT_BUDGET_MS = 90_000;
 /**
  * Hard ceiling for collecting provider buttons for one notice (§4.2). The
  * value is a design number, overridable through
@@ -708,6 +716,74 @@ function fanOutChannels(targets) {
     .filter((channel) => typeof channel === 'string' && channel))];
 }
 
+/** 已注册渠道数的只读探测：服务没有该方法（旧版本服务/测试替身）时返回 null（未知）。 */
+function registeredChannelCountOf(deliveryService) {
+  if (typeof deliveryService?.registeredChannelCount !== 'function') return null;
+  const count = deliveryService.registeredChannelCount();
+  return typeof count === 'number' && Number.isFinite(count) && count >= 0 ? count : null;
+}
+
+/** unref'd 一次性等待：unref 之后定时器不再阻止宿主进程退出。 */
+function unrefSleep(setTimer, ms, unrefTimer) {
+  return new Promise((resolveWait) => {
+    const timer = setTimer(resolveWait, ms);
+    if (unrefTimer && typeof timer?.unref === 'function') timer.unref();
+  });
+}
+
+/**
+ * 宿主事件接收目标解析（startup/crash 共用），含「等渠道挂载」的有界轮询。
+ *
+ * 为什么不能把「查表为空」直接当成「无人订阅」：宿主插件的 apply 先于渠道
+ * 适配器挂载（渠道要等 `createProduction()` 完成后才 registerAdapter），而
+ * 订阅查表遍历的正是进程内已注册的适配器——启动极早期的空表只说明「渠道
+ * 还没到」，不能证明「没人勾选 startup/crash」。历史上只重查一次（+20s）
+ * 的实现被慢渠道（实测 31s 挂载）撞穿，通知被静默丢弃。
+ *
+ * 因此：目标为空且一个渠道都没注册（registeredChannelCount()=0）时，每
+ * `pollMs` 重查一次，总预算 `budgetMs`；一旦「有渠道注册而目标仍为空」或
+ * 预算耗尽，立即返回真实空表，交给调用方按「无人订阅」的既有语义收尾
+ * （此时 subscribed=0/warn 才真实可信）。服务没有 registeredChannelCount
+ * （旧版本/测试替身）时视为渠道已在位，不等待、行为与旧的即时查表一致。
+ * 计时器全部 unref'd，等待绝不阻塞宿主进程退出。返回 `{ targets, waited,
+ * lookupFailed }`：`waited` 表示是否真的等待过（调用方可据此决定是否再留
+ * 一段渠道稳定时间）；`lookupFailed` = 查表抛错（沿用旧语义：warn 一行、
+ * 不做订阅诊断，由调用方静默放弃）。
+ */
+async function listHostEventTargetsWaitingForChannels(deliveryService, event, {
+  logger,
+  setTimer = setTimeout,
+  unrefTimer = true,
+  pollMs = HOST_EVENT_CHANNEL_POLL_MS,
+  budgetMs = HOST_EVENT_CHANNEL_WAIT_BUDGET_MS,
+} = {}) {
+  let lookupFailed = false;
+  const lookup = async () => {
+    try {
+      return await deliveryService.listStartupNotificationTargets(event);
+    } catch (error) {
+      lookupFailed = true;
+      logger.warn?.(`[dsh-im] ignored ${event} notification lookup failure [${error?.code ?? error?.name}]`);
+      return [];
+    }
+  };
+  let targets = await lookup();
+  let waited = false;
+  // 渠道挂载等待：0 渠道注册 + 空表 = 渠道还没挂载，逐次重查直到渠道就位/
+  // 目标出现/预算耗尽；有渠道注册后的空表就是真实答案，立即退出。
+  if (targets.length === 0 && registeredChannelCountOf(deliveryService) === 0) {
+    const deadline = Date.now() + budgetMs;
+    while (targets.length === 0
+      && registeredChannelCountOf(deliveryService) === 0
+      && Date.now() < deadline) {
+      await unrefSleep(setTimer, pollMs, unrefTimer);
+      waited = true;
+      targets = await lookup();
+    }
+  }
+  return { targets, waited, lookupFailed };
+}
+
 /**
  * 「宿主事件一个接收目标都没有」的可诊断日志。两种情况必须区分开：
  *   (a) 没有任何机器人勾选该事件 —— 正常配置，debug 一行即可；
@@ -734,8 +810,12 @@ async function reportHostEventWithoutTargets(deliveryService, event, logger) {
   }
   const unresolved = Array.isArray(subscribers) ? subscribers : [];
   if (unresolved.length === 0) {
-    // (a) 没有订阅者：正常的「没人勾」，不是故障。
-    logger.debug?.(`${prefix} no recipient subscribed=0 reason=no-subscriber`);
+    // (a) 没有订阅者：正常的「没人勾」，不是故障。channels=N 帮助回答
+    // 「当时到底有没有渠道在位」，空表结论只有在渠道注册后才真实可信。
+    logger.debug?.(
+      `${prefix} no recipient subscribed=0 reason=no-subscriber`
+        + ` channels=${registeredChannelCountOf(deliveryService) ?? '?'}`,
+    );
     return;
   }
   // (b) 有订阅者但谁也发不出去：配置问题，必须能直接回答「为什么没收到」。
@@ -765,13 +845,25 @@ export async function sendHostEventNotice(deliveryService, event, text, {
   actionProviders = null,
   notificationProviders = null,
   notificationProviderConfig = null,
+  waitChannels = false,
+  setTimer = setTimeout,
 } = {}) {
   let targets;
-  try {
-    targets = await deliveryService.listStartupNotificationTargets(event);
-  } catch (error) {
-    logger.warn?.(`[dsh-im] ignored ${event} notification lookup failure [${error?.code ?? error?.name}]`);
-    return 0;
+  if (waitChannels) {
+    // 崩溃对账这类启动极早期的宿主事件：允许有界等渠道挂载后再下「无人订阅」
+    // 的结论（见 listHostEventTargetsWaitingForChannels）；查表抛错沿用旧
+    // 语义——warn 一行后静默放弃，不做订阅诊断。
+    ({ targets, lookupFailed } = await listHostEventTargetsWaitingForChannels(deliveryService, event, {
+      logger, setTimer,
+    }));
+    if (lookupFailed) return 0;
+  } else {
+    try {
+      targets = await deliveryService.listStartupNotificationTargets(event);
+    } catch (error) {
+      logger.warn?.(`[dsh-im] ignored ${event} notification lookup failure [${error?.code ?? error?.name}]`);
+      return 0;
+    }
   }
   // 没有接收目标就没有「这次通知」：不调用提供者（与回合通知一致）。
   if (targets.length === 0) {
@@ -823,9 +915,14 @@ export async function sendHostEventNotice(deliveryService, event, text, {
  * plugin re-mounted into a long-running host is not a boot, and with no
  * subscriber nothing is scheduled at all — no timer, no send. The notice is
  * workspace-independent (delivered even to unbound bots) and best-effort: a
- * failed target is warned about, never thrown. The timer is unref'd so a
- * host shutdown is never delayed by the pending notice. Resolves once the
- * send pass finished; resolves null when nothing was scheduled.
+ * failed target is warned about, never thrown. When the first lookup is empty
+ * while no channel adapter has mounted yet — the plugin applies before the
+ * channels, so an empty table there means "channels still connecting", not
+ * "nobody subscribed" — the lookup polls on a bounded budget
+ * (HOST_EVENT_CHANNEL_WAIT_BUDGET_MS) until a channel mounts, targets appear,
+ * or the budget runs out. All timers are unref'd so a host shutdown is never
+ * delayed by the pending notice. Resolves once the send pass finished;
+ * resolves null when nothing was scheduled.
  */
 export async function scheduleStartupNotice(deliveryService, {
   logger = console,
@@ -841,40 +938,26 @@ export async function scheduleStartupNotice(deliveryService, {
   // A startup belongs to a freshly booted host; a later plugin reload must
   // stay silent, so the uptime gate comes before any lookup.
   if (!(uptime() < STARTUP_UPTIME_LIMIT_SECONDS)) return null;
-  const waitOnce = () => new Promise((resolve) => {
-    const timer = setTimer(resolve, delayMs);
-    if (unrefTimer && typeof timer?.unref === 'function') timer.unref();
+  const waitOnce = (ms = delayMs) => unrefSleep(setTimer, ms, unrefTimer);
+  // 目标为空不再直接当成「没人订阅」：插件 apply 早于渠道挂载，启动极早期
+  // 的空表与「渠道还没挂载」是同一件事（详见
+  // listHostEventTargetsWaitingForChannels）。这里先有界等渠道就位；一旦有
+  // 渠道注册而目标仍为空（或预算耗尽），才落到下面的订阅诊断，此时结论才
+  // 真实可信。只发送一次：拿到目标就走发送路径，不做多次扇出。
+  const { targets, waited, lookupFailed } = await listHostEventTargetsWaitingForChannels(deliveryService, 'startup', {
+    logger, setTimer, unrefTimer,
   });
-  let targets;
-  try {
-    targets = await deliveryService.listStartupNotificationTargets();
-  } catch (error) {
-    logger.warn?.(`[dsh-im] ignored startup notification lookup failure [${error?.code ?? error?.name}]`);
+  if (lookupFailed) return null;
+  if (targets.length === 0) {
+    // 渠道就位（或预算耗尽）后仍一个接收目标都解析不出来：不能再静默返回。
+    // 区分「没人勾选 startup」（正常，debug）与「勾了却解析不到接收目标」
+    // （异常，warn + 订阅者清单）。
+    await reportHostEventWithoutTargets(deliveryService, 'startup', logger);
     return null;
   }
-  // The notification block starts BEFORE the channels mount their adapters, so
-  // an empty first lookup usually means "channels still connecting", not
-  // "nobody subscribed". Wait once — the same unref'd delay the send pass
-  // already uses — and look again; still empty means nobody checked the
-  // startup event and the notice stays silent. One retry, no error paths.
-  let waited = false;
-  if (targets.length === 0) {
-    await waitOnce();
-    waited = true;
-    try {
-      targets = await deliveryService.listStartupNotificationTargets();
-    } catch (error) {
-      logger.warn?.(`[dsh-im] ignored startup notification lookup failure [${error?.code ?? error?.name}]`);
-      return null;
-    }
-    if (targets.length === 0) {
-      // 重查之后仍然一个人都发不到：不能再静默返回。区分「没人勾选 startup」
-      // （正常，debug）与「勾了却解析不到接收目标」（异常，warn + 订阅者清单）。
-      await reportHostEventWithoutTargets(deliveryService, 'startup', logger);
-      return null;
-    }
-  }
   const startup = startupNotice();
+  // 渠道就位后仍留一段稳定时间再发（查表为空等到目标的那条路径除外——等待
+  // 本身已经给了渠道挂载与稳定的时间，行为不回退）。
   if (!waited) await waitOnce();
   // 发送前管线与回合通知同一套规则：宿主事件不带会话/工作区，取消同样不消耗
   // 限流额度（跑在 guard 之前）。
@@ -916,6 +999,9 @@ export async function scheduleStartupNotice(deliveryService, {
   await sendAdditionalNotices(deliveryService, admitted, injection.additions, {
     event: 'startup', logger,
   });
+  // 成功路径补一行 info：历史上成功时零日志，出事时无法回答「到底发没发」。
+  // 记录事件名与发送目标数（扇出结果逐目标的成败已由上面的 warn/debug 覆盖）。
+  logger.info?.(`[dsh-im][事件通知] host event notice sent event=startup targets=${admitted.length}`);
   return admitted.length;
 }
 

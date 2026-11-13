@@ -157,6 +157,13 @@ async function consumeCleanExitMarker(file, { readFileImpl = readFile, unlinkImp
  * crash event, then drop the stale beat so this boot cannot re-report it.
  * No heartbeat, a malformed one, or a marker whose boot id matches the beat
  * all mean "no crash to claim": explicitly silent, no guessing.
+ *
+ * 崩溃通知与启动通知撞同一个竞态（插件 apply 早于渠道适配器挂载，订阅查表
+ * 在极早期必是空表），因此发送前先有界等渠道挂载（waitChannels）。等待可能
+ * 长达 HOST_EVENT_CHANNEL_WAIT_BUDGET_MS：旧心跳一旦认领（删除）就先经
+ * `onCrashClaimed` 钩子把本机心跳跑起来，绝不让这段等待拖住「本机已活着」
+ * 的第一拍落盘——否则本机若在等待窗口内退出，下一次启动就丢掉这次崩溃的
+ * 证据。发送成功/放弃的既有语义不变（best-effort，空表仍按订阅诊断收尾）。
  */
 export async function reconcileHostCrashNotice(deliveryService, {
   logger = console,
@@ -167,6 +174,8 @@ export async function reconcileHostCrashNotice(deliveryService, {
   actionProviders = null,
   notificationProviders = null,
   notificationProviderConfig = null,
+  onCrashClaimed = null,
+  setTimer = setTimeout,
   readFileImpl = readFile,
   unlinkImpl = unlink,
   now = Date.now,
@@ -186,10 +195,14 @@ export async function reconcileHostCrashNotice(deliveryService, {
       logger.warn?.(`[dsh-im] stale heartbeat removal failed [${error?.code ?? error?.name}]`);
     }
   }
+  // 旧心跳已认领：先起本机心跳（幂等），再进入崩溃通知的渠道挂载等待。
+  onCrashClaimed?.();
   // 崩溃通知：纯文本按历史文案发送，同时带上结构化 notice（fatal，飞书渲染
   // ❌[致命] 红色卡片；其它渠道只读 text，内容逐字不变），并把动作提供者注册表
   // 交给收集器（宿主事件跳过 provider resolve，仅用于按钮校验）；通知提供者
   // 注册表照常透传——宿主事件的提供者可以改写/追加/取消这条崩溃通知。
+  // waitChannels：渠道可能还没挂载，目标为空且 0 渠道注册时先有界等渠道，
+  // 同启动通知的竞态修复。
   const crash = crashNotice(now());
   await sendHostEventNotice(deliveryService, 'crash', crash.text, {
     logger,
@@ -198,6 +211,8 @@ export async function reconcileHostCrashNotice(deliveryService, {
     actionProviders,
     notificationProviders,
     notificationProviderConfig,
+    waitChannels: true,
+    setTimer,
   });
   return true;
 }
@@ -352,6 +367,12 @@ export function installHostLifecycle(ctx, deliveryService, {
     actionProviders,
     notificationProviders,
     notificationProviderConfig,
+    // 崩溃通知进入渠道挂载等待之前先跑本机心跳（见 reconcileHostCrashNotice
+    // 上方说明）：等待的 90s 预算不能延迟「本机活着」的第一拍。下面的
+    // .then(startHeartbeat) 仍是 no-crash 路径的启动点；startHeartbeat 内部
+    // 有 disposed/heartbeat 双重幂等保护，重复调用安全。
+    onCrashClaimed: startHeartbeat,
+    setTimer,
     readFileImpl,
     unlinkImpl,
   }).then(
