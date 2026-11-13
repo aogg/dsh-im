@@ -795,21 +795,22 @@ export class HarnessReplyTracker {
         }
         // Model resolution or pre-step hooks can fail after the inbox claim
         // but before user/message. Only a proved claim may close this wait.
-        if (event.type === 'turn/end') {
-          // A4：等待期看到别的 turn 以用户停止类原因收尾（aborted/stopped/
-          // cancelled；'interrupted' 是 steer/续转语义，绝不能算进来，否则会
-          // 误伤排队消息的续转流程）。记录最新一条作为保守判定的证据。
-          const reasonKind = event.data?.reason?.kind ?? event.data?.reason;
-          if (['aborted', 'stopped', 'cancelled', 'canceled'].includes(reasonKind)) {
-            this.#foreignStop = {
-              turn: Number.isSafeInteger(event.data?.turn) ? event.data.turn : null,
-              reason: reasonKind,
-              seq,
-            };
-          }
-          if (failedTurn === null || failedTurn !== event.data?.turn) continue;
-          this.#targetTurn = failedTurn;
+        // 非 turn/end 事件必须显式 continue：等待期不落入下方 targetTurn
+        // 通用处理（turn/start 只更新 openTurn，其余事件与本次等待无关）。
+        if (event.type !== 'turn/end') continue;
+        // A4：等待期看到别的 turn 以用户停止类原因收尾（aborted/stopped/
+        // cancelled；'interrupted' 是 steer/续转语义，绝不能算进来，否则会
+        // 误伤排队消息的续转流程）。记录最新一条作为保守判定的证据。
+        const reasonKind = event.data?.reason?.kind ?? event.data?.reason;
+        if (['aborted', 'stopped', 'cancelled', 'canceled'].includes(reasonKind)) {
+          this.#foreignStop = {
+            turn: Number.isSafeInteger(event.data?.turn) ? event.data.turn : null,
+            reason: reasonKind,
+            seq,
+          };
         }
+        if (failedTurn === null || failedTurn !== event.data?.turn) continue;
+        this.#targetTurn = failedTurn;
       }
       if (seq <= this.#lastSeq) continue;
       this.#lastSeq = seq;
@@ -2118,13 +2119,20 @@ export class HarnessClient {
     const armAskWatchdog = () => {
       askWatchdogTimer = setTimeout(() => {
         // 保守触发条件（全部满足才硬杀）：
-        // ① 提交链路尚未确认完成；或
+        // ① 提交链路尚未确认完成，且不在提交超时的入库确认（confirm）流程中
+        //    ——confirm 的每一步（rpc 30s 上限 + 固定 sleep）都有界，其语义是
+        //    「先回查持久账本再定性」，看门狗提前硬杀会把「已入队待核实」
+        //    误报成提交失败（既有用例锁定的行为）；或
         // ② 首轮响应未认领（tracker.turn===null）且自提交以来没有任何持久
         //    事件（含排队前序消息的事件——排队等待是合法状态，A4 另行处理）
         //    且回复轮询循环自身已停滞超过一个静默窗（循环活着时 stall 分支
         //    会自行处理无进展窗口，看门狗不抢占）。
-        const submitStalled = diagnostic.submissionState !== 'accepted';
-        const replyStalled = tracker.turn === null
+        const submitStalled = diagnostic.submissionState !== 'accepted'
+          && !promptSubmitConfirmInProgress;
+        // replyStalled 只在提交已确认完成后才参与判定：提交前/确认期间
+        // loopBeatAt===null 是正常状态（回复轮询循环还没启动），不是失能。
+        const replyStalled = diagnostic.submissionState === 'accepted'
+          && tracker.turn === null
           && tracker.lastSeq === baselineSeq
           && (askWatchdogLoopBeatAt === null
             || Date.now() - askWatchdogLoopBeatAt
@@ -2139,6 +2147,9 @@ export class HarnessClient {
     const askWatchdogTouchLoop = () => {
       askWatchdogLoopBeatAt = Date.now();
     };
+    // 提交超时后的入库确认（#confirmPromptSubmit）进行中：每步有界，交给
+    // confirm 自己按原语义回查定性，看门狗不抢占。
+    let promptSubmitConfirmInProgress = false;
     const stopAskWatchdog = () => {
       if (askWatchdogTimer !== null) {
         clearTimeout(askWatchdogTimer);
@@ -2383,12 +2394,15 @@ export class HarnessClient {
         } catch (error) {
           if (!isPromptSubmitTimeout(error) || signal?.aborted) throw error;
           let confirmed = false;
+          promptSubmitConfirmInProgress = true;
           try {
             confirmed = await this.#confirmPromptSubmit(sessionId, promptRpcId, { signal });
           } catch (confirmError) {
             // 确认途中被取消时恢复调用方的取消语义（与图片暂存路径一致）。
             if (signal?.aborted) throw signal.reason ?? confirmError;
             throw error;
+          } finally {
+            promptSubmitConfirmInProgress = false;
           }
           if (!confirmed) throw error;
           diagnostic.submissionState = 'accepted';

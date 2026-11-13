@@ -280,11 +280,20 @@ export async function askInWorkspaceSession({
         continue;
       }
       if (error?.code !== WORKSPACE_SESSION_STALE) {
-        // F3 死绑定清理：只有「本次调用新写入的绑定」在最终失败时才清除，
-        // 让下一条消息重建会话；既有会话仅本次 ask 失败则保留绑定（历史
-        // 上下文仍有价值），只记宿主日志。stale 的 continue 不进这里——
-        // 切换方可能刚写入新绑定，绝不能误清。
-        if (bindingWrittenHere && typeof state?.clearSession === 'function') {
+        // F3 死绑定清理：只清「本次新写入 且 提交前就失败（not-submitted，
+        // 会话没有任何提交痕迹）且非回复超时」的绑定，让下一条消息重建；
+        // harness-reply-timeout 意味着提交已接受、deferred 兜底可能稍后按
+        // 绑定投递结果（deferred coordinator 的 bound 检查按绑定放行），清了
+        // 绑定会让后台结果无人认领；已提交（accepted/unknown）同样保留。
+        // 宁保守勿误清：清错了会让超时后的恢复投递永远找不到会话。既有
+        // 会话仅本次失败同样保留绑定，只记宿主日志。stale 的 continue 不进
+        // 这里——切换方可能刚写入新绑定，绝不能误清。alternate adapter 的
+        // not-submitted 是默认假设（未提交证据不足），同样不清理。
+        if (bindingWrittenHere
+          && evidence.submissionState === 'not-submitted'
+          && evidence.stage !== 'operation'
+          && error?.code !== 'harness-reply-timeout'
+          && typeof state?.clearSession === 'function') {
           try {
             await state.clearSession(key);
             console.warn(`[dsh-im] session-binding cleared [${JSON.stringify({

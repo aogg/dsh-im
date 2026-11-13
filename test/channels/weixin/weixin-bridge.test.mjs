@@ -999,7 +999,8 @@ test('Weixin explains model image rejection and records only safe structured dia
   assert.match(status.lastMessageError.referenceId, /^MF-[A-F0-9]{8}$/);
   assert.equal(Number.isFinite(status.lastMessageError.at), true);
   assert.equal(status.lastMessageError.details.stage, 'operation');
-  assert.equal(status.lastMessageError.details.submissionState, 'unknown');
+  // A2：alternate adapter 不再被预置 submissionState='unknown'，保持 not-submitted。
+  assert.equal(status.lastMessageError.details.submissionState, 'not-submitted');
   assert.doesNotMatch(JSON.stringify(status.lastMessageError), /private|provider-token|providerDetail/);
 });
 

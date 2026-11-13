@@ -1060,7 +1060,9 @@ test('Telegram processing failure drops its placeholder and sends the failure as
       assert.equal(sent[0].text, '正在处理…');
       assert.equal(sent[1].replyToMessageId, 44);
       assert.equal(sent[1].messageThreadId, 55);
-      assert.match(sent[1].text, /任务结果尚未确认.*不要立即重复提交/);
+      // A2：alternate adapter（无更细 ask 诊断）不再被预置为「已尝试提交」，
+      // not-submitted 保守口径下失败回执如实说明提交尚未发生。
+      assert.match(sent[1].text, /消息在提交前处理失败，尚未提交执行/);
       assert.match(sent[1].text, /错误码：INTERNAL_UNKNOWN；参考号：MF-[A-F0-9]{8}/);
       assert.equal(Object.hasOwn(sent[1], 'richMessage'), false);
       assert.equal(deleted.length, 1);
