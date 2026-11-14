@@ -2558,3 +2558,241 @@ test('订阅诊断自己失败时只降级成一条 warn，通知流程照旧 fa
   }), null);
   assert.match(debugLines.join('\n'), /reason=diagnostic-unavailable/u);
 });
+
+// ── 宿主事件「等渠道挂载」的有界轮询（启动查表竞态回归，见 6b2b2014） ─────────
+//
+// workspace-notifier.mjs 的 HOST_EVENT_CHANNEL_POLL_MS=5_000 与
+// HOST_EVENT_CHANNEL_WAIT_BUDGET_MS=90_000 是模块私有常量，用例按字面值钉住契约。
+
+/** 手动驱动的假 timer：注册只记录不自行触发，由 nextTimer/drain 显式推进。 */
+function manualTimers() {
+  const pending = [];
+  const delays = [];
+  let unrefCount = 0;
+  const setTimer = (fn, ms) => {
+    delays.push(ms);
+    pending.push(fn);
+    return { unref() { unrefCount += 1; } };
+  };
+  const spin = () => new Promise((resolveSpin) => setImmediate(resolveSpin));
+  // 触发下一个已注册计时器，并让被唤醒的 await 链跑到下一次注册（或整条链结束）。
+  const nextTimer = async () => {
+    for (let spins = 0; spins < 100 && pending.length === 0; spins += 1) await spin();
+    const fire = pending.shift();
+    if (fire === undefined) return false;
+    fire();
+    await spin();
+    return true;
+  };
+  // 发送链收尾后不应再注册任何计时器：把残余异步链跑到静止状态。
+  const drain = async () => {
+    for (let spins = 0; spins < 100 && pending.length > 0; spins += 1) await nextTimer();
+  };
+  // 等到第一个计时器出现但不触发它：让被测代码先把 deadline 等按当前时钟落定。
+  const settle = async () => {
+    for (let spins = 0; spins < 100 && pending.length === 0; spins += 1) await spin();
+  };
+  return {
+    setTimer, delays, nextTimer, drain, settle,
+    unrefCount: () => unrefCount,
+    pendingCount: () => pending.length,
+  };
+}
+
+function pollingTarget() {
+  return {
+    channel: 'telegram', botId: 'bot_one', targetId: 'tgt_one',
+    target: { targetId: 'tgt_one', kind: 'chat', route: { chatId: '100' } },
+  };
+}
+
+test('启动通知在渠道未挂载时有界轮询，渠道挂载并解析出目标后恰好发送一次', async () => {
+  let channelCount = 0;
+  let table = [];
+  const sends = [];
+  const infos = [];
+  const lookupCounts = [];
+  const service = {
+    registeredChannelCount: () => channelCount,
+    listStartupNotificationTargets: async () => {
+      lookupCounts.push(channelCount);
+      return table;
+    },
+    sendWorkspaceNotice: async (botId, target, text) => {
+      sends.push({ botId, targetId: target.targetId, text });
+      return { sent: true };
+    },
+  };
+  const timers = manualTimers();
+  const pending = scheduleStartupNotice(service, {
+    logger: { warn() {}, debug() {}, info: (line) => infos.push(line) },
+    uptime: () => 3,
+    setTimer: timers.setTimer,
+  });
+  // 渠道数为 0：查表必空只说明「渠道还没挂载」，轮询等待而不是下结论。
+  assert.equal(await timers.nextTimer(), true, '首查为空且 0 渠道时应注册轮询计时器');
+  assert.equal(sends.length, 0,
+    `渠道未挂载（registeredChannelCount=${channelCount}）时不应发送，sends.length=${sends.length}`);
+  assert.equal(timers.delays.at(-1), 5_000,
+    `轮询间隔应为 5s，delays=${JSON.stringify(timers.delays)}`);
+  // 渠道挂载、订阅表解析出目标：下一次轮询拿到目标并进入发送路径。
+  channelCount = 1;
+  table = [pollingTarget()];
+  assert.equal(await timers.nextTimer(), true, '目标出现前应继续注册下一轮轮询计时器');
+  const delivered = await pending;
+  assert.equal(delivered, 1, `渠道挂载后应发送 1 个目标，delivered=${delivered}`);
+  assert.equal(sends.length, 1, `只发送一次，sends.length=${sends.length}`);
+  assert.equal(sends[0].targetId, 'tgt_one', `应发给解析出的目标，targetId=${sends[0]?.targetId}`);
+  assert.match(sends[0].text, /^🚀 DSH 已启动\n时间：/u);
+  assert.deepEqual(timers.delays, [5_000, 5_000],
+    `waited 语义下不应再叠 20s 稳定窗，只有两次 5s 轮询，delays=${JSON.stringify(timers.delays)}`);
+  assert.deepEqual(lookupCounts, [0, 0, 1], `逐轮查表轨迹应为 [0,0,1]，实际 ${JSON.stringify(lookupCounts)}`);
+  await timers.drain();
+  assert.equal(timers.pendingCount(), 0, `发送后不应再轮询，残余计时器 ${timers.pendingCount()} 个`);
+  assert.equal(timers.unrefCount(), timers.delays.length,
+    `每个等待计时器都应 unref（${timers.unrefCount()}/${timers.delays.length}）`);
+  assert.match(infos.join('\n'), /\[dsh-im\]\[事件通知\] host event notice sent event=startup targets=1/u,
+    `成功路径应有 info 日志，infos=${JSON.stringify(infos)}`);
+});
+
+test('首查即有目标时仍保留 20s 稳定窗且只发送一次', async () => {
+  const sends = [];
+  const service = {
+    registeredChannelCount: () => 1,
+    listStartupNotificationTargets: async () => [pollingTarget()],
+    sendWorkspaceNotice: async (botId, target, text) => {
+      sends.push({ botId, targetId: target.targetId, text });
+      return { sent: true };
+    },
+  };
+  const timers = manualTimers();
+  const pending = scheduleStartupNotice(service, {
+    logger: { warn() {}, debug() {}, info() {} },
+    uptime: () => 3,
+    setTimer: timers.setTimer,
+  });
+  // 先 settle（只等注册、不触发）：窗口期内不应有任何发送。
+  await timers.settle();
+  assert.equal(sends.length, 0, `稳定窗结束前不应发送，sends.length=${sends.length}`);
+  assert.deepEqual(timers.delays, [20_000],
+    `稳定窗沿用 STARTUP_NOTICE_DELAY_MS=20s，delays=${JSON.stringify(timers.delays)}`);
+  await timers.nextTimer();
+  const delivered = await pending;
+  assert.equal(delivered, 1, `稳定窗后应发送 1 个目标，delivered=${delivered}`);
+  assert.equal(sends.length, 1, `只发送一次，sends.length=${sends.length}`);
+  await timers.drain();
+  assert.equal(timers.pendingCount(), 0, `发送后无残余计时器，残余 ${timers.pendingCount()} 个`);
+});
+
+test('渠道已挂载而目标为空时不轮询，直接落订阅诊断且 debug 带 channels=N', async () => {
+  const debugs = [];
+  const warnings = [];
+  const noPoll = (fn, ms) => { throw new Error(`渠道已注册时不得轮询（ms=${ms}）`); };
+  // startup：2 个渠道已注册、目标仍为空 = 真实无人订阅。
+  const startup = {
+    registeredChannelCount: () => 2,
+    listStartupNotificationTargets: async () => [],
+    listNotificationSubscribers: async () => [],
+  };
+  const result = await scheduleStartupNotice(startup, {
+    logger: { warn: (line) => warnings.push(line), debug: (line) => debugs.push(line), info() {} },
+    uptime: () => 3,
+    setTimer: noPoll,
+  });
+  assert.equal(result, null, `渠道已挂载且空表应直接返回 null，result=${result}`);
+  assert.match(debugs.join('\n'), /event=startup .*subscribed=0 reason=no-subscriber channels=2/u,
+    `subscribed=0 的 debug 行要带 channels=N，debug=${JSON.stringify(debugs)}`);
+  assert.deepEqual(warnings, [], `无人订阅是正常配置不 warn，warnings=${JSON.stringify(warnings)}`);
+});
+
+test('崩溃通知（waitChannels）渠道已挂载而目标为空时不轮询，debug 带 channels=N', async () => {
+  const crashDebugs = [];
+  const noPoll = (fn, ms) => { throw new Error(`渠道已注册时不得轮询（ms=${ms}）`); };
+  const crash = {
+    registeredChannelCount: () => 3,
+    listStartupNotificationTargets: async () => [],
+    listNotificationSubscribers: async () => [],
+    sendWorkspaceNotice: async () => ({ sent: true }),
+  };
+  const delivered = await sendHostEventNotice(crash, 'crash', crashNoticeText(), {
+    logger: { warn() {}, debug: (line) => crashDebugs.push(line) },
+    waitChannels: true,
+    setTimer: noPoll,
+  });
+  assert.equal(delivered, 0, `崩溃通知无人订阅应返回 0，delivered=${delivered}`);
+  assert.match(crashDebugs.join('\n'), /event=crash .*subscribed=0 reason=no-subscriber channels=3/u,
+    `崩溃诊断同样带 channels=N，debug=${JSON.stringify(crashDebugs)}`);
+});
+
+test('轮询预算耗尽（90s）后放弃且不再轮询，落既有订阅诊断', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'] });
+  const sends = [];
+  const debugs = [];
+  const service = {
+    registeredChannelCount: () => 0,
+    listStartupNotificationTargets: async () => [],
+    listNotificationSubscribers: async () => [],
+    sendWorkspaceNotice: async (botId, target, text) => {
+      sends.push({ botId, targetId: target.targetId, text });
+      return { sent: true };
+    },
+  };
+  const timers = manualTimers();
+  const pending = scheduleStartupNotice(service, {
+    logger: { warn() {}, debug: (line) => debugs.push(line), info() {} },
+    uptime: () => 3,
+    setTimer: timers.setTimer,
+  });
+  // 先让首查完成（deadline 按未推进的时钟落定），再逐轮把假时钟推进一个
+  // 轮询间隔（5s）并触发对应计时器，直到预算（90s）耗尽。
+  await timers.settle();
+  for (let guard = 0; guard < 30; guard += 1) {
+    t.mock.timers.tick(5_000);
+    if (!(await timers.nextTimer())) break;
+  }
+  const result = await pending;
+  assert.equal(result, null, `预算耗尽应放弃并返回 null，result=${result}`);
+  assert.deepEqual(timers.delays, Array(18).fill(5_000),
+    `90s 预算内每 5s 一查、共 18 轮后停止，delays=${JSON.stringify(timers.delays)}`);
+  assert.equal(sends.length, 0, `预算耗尽后不应发送，sends.length=${sends.length}`);
+  assert.match(debugs.join('\n'), /event=startup .*subscribed=0 reason=no-subscriber channels=0/u,
+    `放弃后落既有订阅诊断（channels=0），debug=${JSON.stringify(debugs)}`);
+});
+
+test('替身没有 registeredChannelCount 时不轮询：startup 空表照旧直接落诊断', async () => {
+  const noPoll = (fn, ms) => { throw new Error(`旧版语义不得轮询（ms=${ms}）`); };
+  // 空表 → 不等待，直接落订阅诊断；渠道数未知记 channels=?。
+  const debugs = [];
+  const legacyEmpty = {
+    listStartupNotificationTargets: async () => [],
+    listNotificationSubscribers: async () => [],
+  };
+  const result = await scheduleStartupNotice(legacyEmpty, {
+    logger: { warn() {}, debug: (line) => debugs.push(line), info() {} },
+    uptime: () => 3,
+    setTimer: noPoll,
+  });
+  assert.equal(result, null, `旧替身空表应返回 null，result=${result}`);
+  assert.match(debugs.join('\n'), /subscribed=0 reason=no-subscriber channels=\?/u,
+    `渠道数未知时 debug 记 channels=?，debug=${JSON.stringify(debugs)}`);
+});
+
+test('替身没有 registeredChannelCount 时不轮询：crash + waitChannels 照旧直接发送', async () => {
+  const noPoll = (fn, ms) => { throw new Error(`旧版语义不得轮询（ms=${ms}）`); };
+  const sends = [];
+  const legacy = {
+    listStartupNotificationTargets: async () => [pollingTarget()],
+    sendWorkspaceNotice: async (botId, target, text) => {
+      sends.push({ botId, targetId: target.targetId, text });
+      return { sent: true };
+    },
+  };
+  const delivered = await sendHostEventNotice(legacy, 'crash', crashNoticeText(), {
+    logger: { warn() {}, debug() {} },
+    waitChannels: true,
+    setTimer: noPoll,
+  });
+  assert.equal(delivered, 1, `旧替身应照常发送 1 条崩溃通知，delivered=${delivered}`);
+  assert.equal(sends.length, 1, `旧替身只发一次，sends.length=${sends.length}`);
+  assert.match(sends[0].text, /^❌\[致命\]/u);
+});

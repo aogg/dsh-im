@@ -1348,3 +1348,32 @@ test('resolveSessionOriginTarget answers null when a session has no IM origin', 
   assert.equal(await service.resolveSessionOriginTarget(''), null);
   assert.equal(await service.resolveSessionOriginTarget(null), null);
 });
+
+test('registeredChannelCount 只读反映已注册渠道适配器数量', () => {
+  const service = createDeliveryService();
+  assert.equal(service.registeredChannelCount(), 0,
+    `初始没有任何适配器，registeredChannelCount()=${service.registeredChannelCount()} 应为 0`);
+  const telegram = memoryAdapter({ channel: 'telegram' });
+  const disposeTelegram = service.registerAdapter(telegram);
+  assert.equal(service.registeredChannelCount(), 1,
+    `注册 1 个渠道后 registeredChannelCount()=${service.registeredChannelCount()} 应为 1`);
+  const slack = memoryAdapter({ channel: 'slack' });
+  const disposeSlack = service.registerAdapter(slack);
+  assert.equal(service.registeredChannelCount(), 2,
+    `第 2 个渠道注册后 registeredChannelCount()=${service.registeredChannelCount()} 应为 2`);
+  // 同渠道重复注册是整体替换，不是叠加。
+  const replacement = memoryAdapter({ channel: 'telegram', botId: 'bot_two' });
+  const disposeReplacement = service.registerAdapter(replacement);
+  assert.equal(service.registeredChannelCount(), 2,
+    `同渠道替换后 registeredChannelCount()=${service.registeredChannelCount()} 仍应为 2`);
+  assert.equal(disposeTelegram(), false,
+    `被替换的旧 telegram 句柄应失效返回 false，dispose()=${disposeTelegram()}`);
+  assert.equal(disposeReplacement(), true,
+    `现任 telegram 句柄注销应返回 true，dispose()=${disposeReplacement()}`);
+  assert.equal(service.registeredChannelCount(), 1,
+    `注销一个渠道后 registeredChannelCount()=${service.registeredChannelCount()} 应为 1`);
+  assert.equal(disposeSlack(), true,
+    `slack 句柄注销应返回 true，dispose()=${disposeSlack()}`);
+  assert.equal(service.registeredChannelCount(), 0,
+    `全部注销后 registeredChannelCount()=${service.registeredChannelCount()} 应回到 0`);
+});

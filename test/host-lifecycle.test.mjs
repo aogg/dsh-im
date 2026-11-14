@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 
 import {
+  EXIT_NOTICE_DEADLINE_MS,
   hostLifecyclePaths,
   installHostExitNotice,
   installHostLifecycle,
@@ -64,7 +65,7 @@ test('heartbeat writes its boot id periodically and dispose stops it', async (t)
   assert.equal(stopped.updatedAt, writes, 'dispose 之后心跳不再写入');
 });
 
-async function crashFixture(t, { heartbeat, marker } = {}) {
+async function crashFixture(t, { heartbeat, marker, service: serviceOverride = null, reconcileOptions = {} } = {}) {
   const directory = await tempDir();
   t.after(() => rm(directory, { recursive: true, force: true }));
   const paths = hostLifecyclePaths({ dshHome: directory });
@@ -77,12 +78,13 @@ async function crashFixture(t, { heartbeat, marker } = {}) {
     await writeFile(paths.cleanExitFile, `${JSON.stringify(marker, null, 2)}\n`);
   }
   const sends = [];
-  const service = noticeService({ sends });
+  const service = serviceOverride ?? noticeService({ sends });
   const reported = await reconcileHostCrashNotice(service, {
     logger: quietLogger,
     heartbeatFile: paths.heartbeatFile,
     cleanExitFile: paths.cleanExitFile,
     bootId: BOOT_ID,
+    ...reconcileOptions,
   });
   let heartbeatLeft = null;
   try {
@@ -96,7 +98,7 @@ async function crashFixture(t, { heartbeat, marker } = {}) {
   } catch {
     markerLeft = null;
   }
-  return { reported, sends, heartbeatLeft, markerLeft };
+  return { reported, sends, heartbeatLeft, markerLeft, paths };
 }
 
 test('crash reconciliation reports a stale heartbeat without a clean marker', async (t) => {
@@ -365,4 +367,182 @@ test('real cordis: installHostLifecycle lands the heartbeat on disk and the tear
   assert.equal(processLike.listenerCount('SIGINT'), 0, 'teardown 摘除 SIGINT 处理器');
   assert.equal(typeof shutdownNoticeText(), 'string');
   assert.match(crashNoticeText(), /^❌\[致命\]/u);
+});
+
+// ── 崩溃通知的渠道挂载等待（启动查表竞态回归，见 6b2b2014） ──────────────────
+
+test('旧心跳认领后、崩溃通知查表前调用 onCrashClaimed', async (t) => {
+  const directory = await tempDir();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const paths = hostLifecyclePaths({ dshHome: directory });
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  await mkdir(dirname(paths.heartbeatFile), { recursive: true });
+  await writeFile(paths.heartbeatFile, `${JSON.stringify({
+    version: 1, bootId: OLD_BOOT_ID, pid: 111, startedAt: 1, updatedAt: 2,
+  }, null, 2)}\n`);
+  const order = [];
+  const sends = [];
+  const service = {
+    listStartupNotificationTargets: async (event) => {
+      order.push(`lookup:${event}`);
+      return [{
+        channel: 'telegram', botId: 'bot_one', targetId: 'tgt_one',
+        target: { targetId: 'tgt_one', kind: 'chat', route: { chatId: '100' } },
+      }];
+    },
+    sendWorkspaceNotice: async (botId, target, text) => {
+      sends.push({ botId, targetId: target.targetId, text });
+      return { sent: true };
+    },
+  };
+  const reported = await reconcileHostCrashNotice(service, {
+    logger: quietLogger,
+    heartbeatFile: paths.heartbeatFile,
+    cleanExitFile: paths.cleanExitFile,
+    bootId: BOOT_ID,
+    onCrashClaimed: () => order.push('claimed'),
+    // 替身没有 registeredChannelCount：等待逻辑按「渠道已在位」处理；
+    // 任何计时器注册都说明行为回退，直接让用例失败。
+    setTimer: (fn, ms) => { throw new Error(`崩溃通知路径不应注册计时器（ms=${ms}）`); },
+  });
+  assert.equal(reported, true, `旧心跳无干净标记应上报崩溃，reported=${reported}`);
+  assert.deepEqual(order, ['claimed', 'lookup:crash'],
+    `onCrashClaimed 必须先于崩溃通知查表，order=${JSON.stringify(order)}`);
+  assert.equal(sends.length, 1, `崩溃通知应照常发送 1 条，sends.length=${sends.length}`);
+  assert.match(sends[0].text, /^❌\[致命\]/u);
+});
+
+test('no-crash 对账（干净标记/无心跳）不触发 onCrashClaimed 也不发送', async (t) => {
+  let claimedCalls = 0;
+  const clean = await crashFixture(t, {
+    heartbeat: { version: 1, bootId: OLD_BOOT_ID, pid: 111, startedAt: 1, updatedAt: 2 },
+    marker: { version: 1, bootId: OLD_BOOT_ID, pid: 111, signal: 'SIGTERM', at: 3 },
+    reconcileOptions: { onCrashClaimed: () => { claimedCalls += 1; } },
+  });
+  assert.equal(clean.reported, false, `干净退出不算崩溃，reported=${clean.reported}`);
+  assert.equal(claimedCalls, 0, `no-crash 路径不应认领，claimedCalls=${claimedCalls}`);
+  assert.equal(clean.sends.length, 0, `no-crash 不发通知，sends.length=${clean.sends.length}`);
+
+  const absent = await crashFixture(t, {
+    reconcileOptions: { onCrashClaimed: () => { claimedCalls += 1; } },
+  });
+  assert.equal(absent.reported, false, `没有心跳就没有可认领的崩溃，reported=${absent.reported}`);
+  assert.equal(claimedCalls, 0, `无心跳路径同样不认领，claimedCalls=${claimedCalls}`);
+  assert.equal(absent.sends.length, 0, `无心跳不发通知，sends.length=${absent.sends.length}`);
+});
+
+test('shutdown 退出通知不走渠道等待：无轮询，计时器只有退出天花板', async (t) => {
+  const target = {
+    channel: 'telegram', botId: 'bot_one', targetId: 'tgt_one',
+    target: { targetId: 'tgt_one', kind: 'chat', route: { chatId: '100' } },
+  };
+
+  // 场景一：有订阅者 → 照常发送；计时器记录里只允许 deadlineMs 的退出天花板，
+  // 出现任何 5s 轮询都说明 shutdown 被误接进 waitChannels。
+  const directoryOne = await tempDir();
+  t.after(() => rm(directoryOne, { recursive: true, force: true }));
+  const pathsOne = hostLifecyclePaths({ dshHome: directoryOne });
+  const sends = [];
+  const subscribedService = {
+    registeredChannelCount: () => 0, // 渠道未挂载：误入等待路径会开始轮询
+    listStartupNotificationTargets: async () => [target],
+    sendWorkspaceNotice: async (botId, subscribedTarget, text) => {
+      sends.push({ botId, targetId: subscribedTarget.targetId, text });
+      return { sent: true };
+    },
+  };
+  const subscribedDelays = [];
+  const processLike = fakeProcess();
+  const exitNotice = installHostExitNotice(null, subscribedService, {
+    logger: quietLogger,
+    cleanExitFile: pathsOne.cleanExitFile,
+    bootId: BOOT_ID,
+    deadlineMs: EXIT_NOTICE_DEADLINE_MS,
+    processLike,
+    setTimer: (fn, ms) => { subscribedDelays.push(ms); return { unref() {} }; },
+  });
+  processLike.emit('SIGTERM');
+  for (let i = 0; i < 200 && processLike.recorded.exits.length === 0; i += 1) {
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 10));
+  }
+  exitNotice.dispose();
+  assert.equal(processLike.recorded.exits.length, 1,
+    `发送完成后处理器自行退出，exits=${JSON.stringify(processLike.recorded.exits)}`);
+  assert.equal(sends.length, 1, `shutdown 通知应发送 1 条，sends.length=${sends.length}`);
+  assert.match(sends[0].text, /^🛑\[停止\]/u);
+  assert.deepEqual(subscribedDelays, [EXIT_NOTICE_DEADLINE_MS],
+    `shutdown 只允许退出天花板计时器，delays=${JSON.stringify(subscribedDelays)}`);
+
+  // 场景二：无订阅者（且渠道未挂载）→ 不轮询，直接落订阅诊断后照常退出。
+  const directoryTwo = await tempDir();
+  t.after(() => rm(directoryTwo, { recursive: true, force: true }));
+  const pathsTwo = hostLifecyclePaths({ dshHome: directoryTwo });
+  const debugs = [];
+  const idleService = {
+    registeredChannelCount: () => 0,
+    listStartupNotificationTargets: async () => [],
+    listNotificationSubscribers: async () => [],
+    sendWorkspaceNotice: async () => ({ sent: true }),
+  };
+  const idleDelays = [];
+  const idleProcess = fakeProcess();
+  const idleNotice = installHostExitNotice(null, idleService, {
+    logger: { warn() {}, info() {}, debug: (line) => debugs.push(line) },
+    cleanExitFile: pathsTwo.cleanExitFile,
+    bootId: BOOT_ID,
+    deadlineMs: EXIT_NOTICE_DEADLINE_MS,
+    processLike: idleProcess,
+    setTimer: (fn, ms) => { idleDelays.push(ms); return { unref() {} }; },
+  });
+  idleProcess.emit('SIGINT');
+  for (let i = 0; i < 200 && idleProcess.recorded.exits.length === 0; i += 1) {
+    await new Promise((resolveTimer) => setTimeout(resolveTimer, 10));
+  }
+  idleNotice.dispose();
+  assert.equal(idleProcess.recorded.exits.length, 1,
+    `无订阅者也要照常退出，exits=${JSON.stringify(idleProcess.recorded.exits)}`);
+  assert.deepEqual(idleDelays, [EXIT_NOTICE_DEADLINE_MS],
+    `无订阅者路径同样不得轮询，delays=${JSON.stringify(idleDelays)}`);
+  assert.match(debugs.join('\n'), /event=shutdown .*subscribed=0 reason=no-subscriber channels=0/u,
+    `subscribed=0 诊断要带渠道数，debug=${JSON.stringify(debugs)}`);
+});
+
+test('崩溃通知等待渠道期间本机心跳已先行落盘（onCrashClaimed=startHeartbeat）', async (t) => {
+  const directory = await tempDir();
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const paths = hostLifecyclePaths({ dshHome: directory });
+  const { mkdir, writeFile } = await import('node:fs/promises');
+  await mkdir(dirname(paths.heartbeatFile), { recursive: true });
+  await writeFile(paths.heartbeatFile, `${JSON.stringify({
+    version: 1, bootId: OLD_BOOT_ID, pid: 111, startedAt: 1, updatedAt: 2,
+  }, null, 2)}\n`);
+  const sends = [];
+  // 渠道一直不挂载：0 渠道 + 空表 → 崩溃通知进入轮询等待，reconciliation 长时间不落定。
+  const service = {
+    registeredChannelCount: () => 0,
+    listStartupNotificationTargets: async () => [],
+    listNotificationSubscribers: async () => [],
+    sendWorkspaceNotice: async (botId, target, text) => {
+      sends.push({ botId, targetId: target.targetId, text });
+      return { sent: true };
+    },
+  };
+  const lifecycle = installHostLifecycle({ effect: () => () => {} }, service, {
+    logger: quietLogger,
+    config: { dshHome: directory },
+    bootId: BOOT_ID,
+    heartbeatIntervalMs: 3_600_000,
+    processLike: fakeProcess(),
+  });
+  // 旧心跳认领（unlink）后 startHeartbeat 立即经 onCrashClaimed 跑起来，
+  // 不等 90s 预算：bounded 等心跳引用出现。
+  for (let i = 0; i < 200 && !lifecycle.heartbeatRef(); i += 1) {
+    await new Promise((resolveWait) => setTimeout(resolveWait, 10));
+  }
+  assert.ok(lifecycle.heartbeatRef(), '等待窗口内心跳必须已启动（不等对账落定）');
+  assert.equal(sends.length, 0, `崩溃通知仍在等待渠道，不应已发送，sends.length=${sends.length}`);
+  const beat = await waitForFile(paths.heartbeatFile);
+  assert.equal(beat.bootId, BOOT_ID, `首拍必须属于本次 boot，beat=${JSON.stringify(beat)}`);
+  lifecycle.exitNotice.dispose();
+  lifecycle.heartbeatRef()?.dispose();
 });
