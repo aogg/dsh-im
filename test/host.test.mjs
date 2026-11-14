@@ -288,7 +288,10 @@ test('Host waits for modern Harness Controllers', async () => {
       },
     };
     await plugin.apply(ctx, {});
-    assert.deepEqual(injections[0], expected);
+    // 98b1afad 起技能注册改为 apply 顶层 reflect 直连、失败再 inject(['skills'])
+    // 兜底：桩 ctx 无 reflect 时这次兜底注入排在控制器等待之前。控制器等待
+    // 仍必须是除 skills 兜底外的最早注入，不能被其他服务先挡住。
+    assert.deepEqual(injections.filter((deps) => !deps.includes('skills'))[0], expected);
     assert.deepEqual(calls, CHANNELS.map(([channel]) => channel));
   }
 });
