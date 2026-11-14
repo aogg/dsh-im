@@ -33,7 +33,11 @@ import { createNotificationGuard } from './notification-guards.mjs';
 import { installSessionTitlePrefix } from './session-title-prefix.mjs';
 import { installBotSessionRegistry } from './bot-session-registry.mjs';
 import { installBotSessionsRpc } from './bot-sessions-rpc.mjs';
-import { installCompletionSummarySkill } from './completion-summary-skill.mjs';
+import {
+  ensureCompletionSummarySkillFile,
+  installCompletionSummarySkill,
+  recordBreadcrumbFields,
+} from './completion-summary-skill.mjs';
 import { installPromptsRpc } from './prompts-rpc.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
 import { createNotificationActionProviders } from './notification-action-providers.mjs';
@@ -221,6 +225,9 @@ export function createImHostPlugin(internals = {}) {
         }));
       }
       // 会话完成总结技能（runtime、仅模型可见）：注册进宿主 SkillRegistry。
+      // 5.8.33 起技能交付以「用户技能根文件」为主通道（见上方
+      // ensureCompletionSummarySkillFile），这里保留 runtime 注册：注册虽在本
+      // 环境下 scope 不可见，但同 scope 内会话仍能看到，且对宿主无害。
       // 实测 activateChannels 里的 ctx.inject(['skills'], …) 挂接未生效（回调未执行
       // 或注册进了局部作用域）：重启后宿主技能目录没有 im-completion-summary，也
       // 没有任何注册成功/失败日志。照 dsh-resume-on-restart 的生产模式（在 apply
@@ -233,9 +240,26 @@ export function createImHostPlugin(internals = {}) {
       // 观测加固：进程 stdout 是容器管道、不可读，注册成败改为落面包屑 JSON
       // 文件（integrations/dsh-im/completion-summary-skill.json，dshHome 解析
       // 与下面 bot-sessions.json 同口径），phase 区分直连/兜底/定时三条路径。
+      const resolvedDshHome = resolve(config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh'));
       const summarySkillBreadcrumbPath = join(
-        resolve(config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')),
+        resolvedDshHome,
         'integrations', 'dsh-im', 'completion-summary-skill.json',
+      );
+      // 技能交付主通道（5.8.33 起）：写成「用户技能根文件」而不是 runtime 注册。
+      // 实测本环境里 ctx.skills.register 落在某个 scope 层——注册返回成功、面包屑
+      // registered:true，但全局 skills.list() 看不到本技能；文件通道走的是
+      // @deepseek-ai/dsh-skill-filesystem 的目录扫描（用户根 <dshHome>/skills，
+      // source=user-dsh、rank 400，目录包 <根>/<name>/SKILL.md，watcher 热发现），
+      // 完全不过上述 scope。写入幂等（内容一致不写盘）且原子（临时文件 + rename），
+      // 失败只降级，不影响激活。结果合并进面包屑的 skillFile 字段备查。
+      const summarySkillFile = ensureCompletionSummarySkillFile({
+        dshHome: resolvedDshHome,
+        logger,
+      });
+      recordBreadcrumbFields(
+        summarySkillBreadcrumbPath,
+        { skillFile: summarySkillFile.action },
+        { logger },
       );
       // 重入保护（apply 内简单布尔）：任一路径 registered:true 后，inject 兜底
       // 与定时重试都不再重复注册。

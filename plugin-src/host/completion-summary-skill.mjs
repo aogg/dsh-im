@@ -7,12 +7,23 @@
  * 技能目录里可见。注册走宿主 SkillRegistry 的 runtime provider（dsh-skill），
  * source 必须是 'runtime'，否则技能正文在 get() 加载时的 validateDefinition
  * 会直接报错。
+ *
+ * 5.8.33 起技能交付主通道改为「文件系统技能根」：把同一个定义写成用户技能根
+ * 里的目录包 `<dshHome>/skills/im-completion-summary/SKILL.md`。宿主
+ * @deepseek-ai/dsh-skill-filesystem provider 读该根（source=user-dsh，rank 400），
+ * 目录包只认 `<根>/<name>/SKILL.md`，并且带 watcher 热发现——写盘即进技能目录，
+ * 不需要重启。之所以换通道：runtime register 在本环境下 registered:true 但
+ * 全局 list() 看不到（注册落进了 scope 层），而文件通道走的是 provider 目录
+ * 扫描，不过 scope。runtime 注册保留（scope 内会话仍可见，无害）。
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 export const COMPLETION_SUMMARY_SKILL_NAME = 'im-completion-summary';
+
+/** 用户技能根里本技能目录包的入口文件名（dsh-skill-filesystem 只认 SKILL.md）。 */
+export const COMPLETION_SUMMARY_SKILL_FILE_NAME = 'SKILL.md';
 
 const SKILL_CONTENT = [
   '# IM 完成总结投递（dsh-im 会话专用）',
@@ -54,6 +65,140 @@ export const COMPLETION_SUMMARY_SKILL = Object.freeze({
   content: SKILL_CONTENT,
 });
 
+// ---- 文件系统技能交付（用户技能根）----
+// dsh-skill-filesystem 的 frontmatter 契约（逐字节对齐，键名写错整份技能被
+// 「ignored: frontmatter requires name and description」跳过）：
+//   name           必填，匹配 /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+//   description    必填，非空字符串
+//   whenToUse      可选字符串
+//   user-invocable 布尔；false = 界面隐藏、仅模型可见（与 runtime 定义同语义）
+// 旧键（disableModelInvocation / modelInvocable / userInvocable）会让 provider
+// 直接抛错拒收，所以只能写连字符小写形式。
+
+/**
+ * 把标量编码成 YAML 双引号字符串。
+ *
+ * JSON 的双引号转义是 YAML 双引号标量的合法子集（\" \\ \n \t \uXXXX 含义一致），
+ * 所以 JSON.stringify 既能把中文原样保留，又能安全处理冒号、括号、引号、换行
+ * 等会破坏裸标量的字符——description/whenToUse 都是带中文标点与 <标记> 的长句，
+ * 裸写必然踩 YAML 坑。
+ */
+function yamlQuoted(value) {
+  return JSON.stringify(value);
+}
+
+/**
+ * 生成技能文件全文（frontmatter + 正文）。
+ *
+ * 单一事实来源：frontmatter 三个字段与正文全部取自 COMPLETION_SUMMARY_SKILL，
+ * 文件版与 runtime 版永远同源，不会漂移。
+ */
+export function completionSummarySkillFileContent() {
+  return [
+    '---',
+    `name: ${COMPLETION_SUMMARY_SKILL.name}`,
+    `description: ${yamlQuoted(COMPLETION_SUMMARY_SKILL.description)}`,
+    `whenToUse: ${yamlQuoted(COMPLETION_SUMMARY_SKILL.whenToUse)}`,
+    'user-invocable: false',
+    '---',
+    '',
+    COMPLETION_SUMMARY_SKILL.content,
+    '',
+  ].join('\n');
+}
+
+/** 用户技能根里本技能目录包的绝对路径：`<dshHome>/skills/<name>/SKILL.md`。 */
+export function completionSummarySkillFilePath(dshHome) {
+  return join(dshHome, 'skills', COMPLETION_SUMMARY_SKILL_NAME, COMPLETION_SUMMARY_SKILL_FILE_NAME);
+}
+
+/**
+ * 确保用户技能根里的技能文件存在且内容最新（幂等、原子）。
+ *
+ * - 内容完全一致 → `{ ok:true, action:'unchanged' }`，不写盘（watcher 不触发）。
+ * - 否则 mkdir -p 后写临时文件再 rename（同目录，原子替换，watcher 不会看到半截文件）。
+ * - 任何异常都只降级：落 warn 日志并返回 `{ ok:false, action:'failed', error }`，
+ *   绝不打断插件激活——技能文件只是交付通道，失手还有 runtime 注册兜底。
+ *
+ * @param options.dshHome - DSH 主目录（技能根取其下的 skills/）；缺失即判失败。
+ * @param options.logger - 日志器；缺省落 console。
+ */
+export function ensureCompletionSummarySkillFile({ dshHome, logger } = {}) {
+  const log = logger ?? console;
+  if (typeof dshHome !== 'string' || dshHome.length === 0) {
+    // 没有 dshHome 就没有可写的技能根：属配置缺失，必须留痕而不是猜路径。
+    log.warn?.('[dsh-im] completion summary skill file skipped: dshHome unavailable');
+    return { ok: false, action: 'failed', error: 'dshHome unavailable' };
+  }
+  const target = completionSummarySkillFilePath(dshHome);
+  const content = completionSummarySkillFileContent();
+  try {
+    let existing = null;
+    try {
+      existing = readFileSync(target, 'utf8');
+    } catch (error) {
+      // 「文件还不存在」是首次部署的正常路径；其余读错（权限、目录占位）必须
+      // 向上抛给外层 catch 记日志，不能当成「需要写」继续往下走。
+      if (error?.code !== 'ENOENT') throw error;
+      existing = null;
+    }
+    if (existing === content) {
+      log.info?.(`[dsh-im] completion summary skill file unchanged at ${target}`);
+      return { ok: true, action: 'unchanged' };
+    }
+    mkdirSync(dirname(target), { recursive: true });
+    const tempPath = `${target}.tmp-${process.pid}-${Date.now()}`;
+    try {
+      writeFileSync(tempPath, content, 'utf8');
+      renameSync(tempPath, target);
+    } catch (writeError) {
+      // 写/改名失败要清掉可能残留的临时文件，避免技能根里堆垃圾；清理本身
+      // 失败也要留痕（不吞），然后抛出原始错误由外层统一记日志。
+      try {
+        rmSync(tempPath, { force: true });
+      } catch (cleanupError) {
+        log.warn?.(`[dsh-im] failed to remove temp skill file ${tempPath}: ${String(cleanupError?.message ?? cleanupError)}`);
+      }
+      throw writeError;
+    }
+    log.info?.(`[dsh-im] completion summary skill file written to ${target}`);
+    return { ok: true, action: 'written' };
+  } catch (error) {
+    const message = String(error?.message ?? error);
+    log.warn?.(`[dsh-im] completion summary skill file failed at ${target}: ${message}`, error);
+    return { ok: false, action: 'failed', error: message };
+  }
+}
+
+/**
+ * 把若干字段合并进面包屑 JSON（读现有 → 合并 → 写回），用于「技能文件交付结果」
+ * 这类与注册尝试正交的观测字段：它们由另一处代码写入，不能被注册记录的覆盖写
+ * 冲掉（反之亦然——注册也走下面的 merge 写，见 createBreadcrumbWriter）。
+ *
+ * 读盘失败（文件不存在 / 内容损坏）时以最小对象覆盖写，只保住本次 patch。
+ * 写失败只降级记 warn：面包屑是纯观测通道，不能影响激活流程。
+ */
+export function recordBreadcrumbFields(breadcrumbPath, patch, { logger } = {}) {
+  const log = logger ?? console;
+  if (typeof breadcrumbPath !== 'string' || breadcrumbPath.length === 0) return;
+  try {
+    let base = {};
+    try {
+      const parsed = JSON.parse(readFileSync(breadcrumbPath, 'utf8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) base = parsed;
+    } catch (error) {
+      // 首次写（ENOENT）或盘上内容坏了：以空对象起，只写最小对象。
+      base = {};
+      log.info?.(`[dsh-im] breadcrumb ${breadcrumbPath} merged from empty base: ${String(error?.message ?? error)}`);
+    }
+    const record = { at: new Date().toISOString(), ...base, ...patch };
+    mkdirSync(dirname(breadcrumbPath), { recursive: true });
+    writeFileSync(breadcrumbPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+  } catch (error) {
+    log.warn?.(`[dsh-im] breadcrumb ${breadcrumbPath} write failed: ${String(error?.message ?? error)}`, error);
+  }
+}
+
 // ---- 注册面包屑（纯观测通道）----
 // 进程 stdout 是容器管道、不可读，注册成败必须落成文件才能事后排查。每次注册
 // 尝试都把下面这个单对象 JSON 覆盖写到 breadcrumbPath：
@@ -63,6 +208,9 @@ export const COMPLETION_SUMMARY_SKILL = Object.freeze({
 // skills.list()，把 listContainsSelf 与 listNames（前 30 个技能名）回写进同一
 // 文件（保留其余字段，仅更新 at 与这两个观测字段）。usedRoot 标记本次注册用的
 // 注册表是否取自 ctx.root（由调用方判定并传入）。
+// 5.8.33 起同一文件还带 skillFile 字段（written/unchanged/failed，用户技能根文件
+// 交付的结果，由 recordBreadcrumbFields 合并写入）；两处写都做「读盘合并」，
+// 谁也不会冲掉谁的字段。
 // 面包屑的任何读写失败一律静默降级（本任务明确要求）：它是纯观测通道，绝不
 // 允许影响技能注册本身；也不落日志——stdout 本就不可读，这正是本文件存在的
 // 原因。breadcrumbPath 未传时全部为空操作，既有调用方零影响。
@@ -107,8 +255,9 @@ function listSkillNamesIn(entries) {
 }
 
 /**
- * 创建面包屑写入器：write 覆盖写整条记录；update 在保留原字段的前提下只更新
- * 给定键（合并基准优先用本进程刚写过的内存副本，其次读盘上现有内容）。
+ * 创建面包屑写入器：write 覆盖写整条记录（保留盘上不属于本次 record 的额外
+ * 字段）；update 在保留原字段的前提下只更新给定键（合并基准优先用本进程刚写
+ * 过的内存副本，其次读盘上现有内容）。
  */
 function createBreadcrumbWriter(breadcrumbPath) {
   if (typeof breadcrumbPath !== 'string' || breadcrumbPath.length === 0) {
@@ -120,8 +269,19 @@ function createBreadcrumbWriter(breadcrumbPath) {
     // 且 stdout 不可读所以也不落日志。
     try {
       mkdirSync(dirname(breadcrumbPath), { recursive: true });
-      writeFileSync(breadcrumbPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
-      last = record;
+      // 同一个文件同时承载「注册尝试记录」与「技能文件交付结果」（skillFile 由
+      // recordBreadcrumbFields 合并写入）。整条覆盖会把对方的字段冲掉，所以先
+      // 读盘合并：本次 record 的键永远胜出，盘上多出来的观测字段保留。
+      let base = {};
+      try {
+        const parsed = JSON.parse(readFileSync(breadcrumbPath, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) base = parsed;
+      } catch {
+        base = {}; // 首写 / 盘上内容损坏：以本次 record 为准
+      }
+      const merged = { ...base, ...record };
+      writeFileSync(breadcrumbPath, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
+      last = merged;
     } catch { /* 观测通道失败静默降级，见上 */ }
   };
   const update = (patch) => {
