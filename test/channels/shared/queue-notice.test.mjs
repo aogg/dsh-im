@@ -193,7 +193,8 @@ test('new receipts are translated in the shipped English and Russian dictionarie
     '排队消息已开始执行', '这条排队消息已开始执行，本轮回复会出现在当前对话中。',
     '已停止当前任务，本条已开始执行', '任务已结束，本条会按排队顺序开始执行。',
     '这条排队消息仍在队列中，轮到它时会自动开始。', '排队消息已取消', '排队消息已过期',
-    '排队消息状态已变化。', '你没有权限操作这条排队消息。', '这条排队消息已不存在。',
+    '排队消息状态已变化。', '你没有权限操作这条排队消息。',
+    '机器人重启后这条排队消息已丢失，请重新发送。',
     '这条排队消息已开始执行，无法再插话。', '这条排队消息已在处理中，请稍候。',
     '当前任务正在等待你的回答或审批，请先处理后再操作。',
     '插话失败，本条会继续排队；请稍后重试。',
@@ -469,7 +470,7 @@ test('terminal, running, missing and already-processing entries answer with thei
   const missing = pressFixture({ routeEntry: false });
   const missingResult = await missing.handle();
   assert.deepEqual(missingResult, { handled: true, outcome: 'missing' });
-  assert.deepEqual(missing.notified, ['这条排队消息已不存在。']);
+  assert.deepEqual(missing.notified, ['机器人重启后这条排队消息已丢失，请重新发送。']);
   assert.equal(missing.registry.get(missing.issued.nonce).status, ACTION_CARD_STATUS.STALE);
 
   const steering = pressFixture({ status: QUEUE_ENTRY_STATUS.STEERING });

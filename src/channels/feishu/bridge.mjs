@@ -2568,7 +2568,11 @@ export class FeishuHarnessBridge {
       }
     };
     if (!route) {
-      await notify(t('这条排队消息已不存在。'));
+      // nonce→路由映射在内存（#queueCardRoutes），排队条目也在内存
+      // （queue-registry）：机器人重启后两者都清空。诚实告知「内容已丢、
+      // 需重新发送」，不假装消息还在别处（排队条目跨重启持久化+恢复执行
+      // 暂不做：隔夜排队自动执行有风险，产品决策未定）。
+      await notify(t('机器人重启后这条排队消息已丢失，请重新发送。'));
       return {};
     }
     await handleQueueCardPress({

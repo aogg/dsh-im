@@ -79,7 +79,7 @@ test('running step card renders stop/prompt controls below the status line only 
   assert.equal(elements.at(-2).tag, 'hr', 'a separator sits between the status line and the pair');
   assert.deepEqual(
     elements.at(-1).columns.map((column) => column.elements[0].text.content),
-    ['⏹ 停止任务', '✍️ 强制提交提示词'],
+    ['⏹ 停止任务', '✍️ 插话输入'],
   );
   assert.match(JSON.stringify(elements.at(-3)), /_运行中_/, 'the status line stays above the controls');
   for (const status of ['completed', 'stopped', 'aborted', 'sealed']) {

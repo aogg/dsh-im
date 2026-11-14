@@ -11632,14 +11632,17 @@ function stepCardForm(card) {
     ?? null;
 }
 
-function stepPromptSubmitEvent(messageId, promptText, operatorOpenId = 'ou_user') {
+function stepPromptSubmitEvent(messageId, promptText, operatorOpenId = 'ou_user', chatId = null) {
   return {
     operator: { open_id: operatorOpenId },
     action: {
       value: { action: 'step_prompt_submit', source: 'form' },
       form_value: { step_prompt_text: promptText },
     },
-    context: { open_message_id: messageId },
+    context: {
+      open_message_id: messageId,
+      ...(chatId ? { open_chat_id: chatId } : {}),
+    },
   };
 }
 
@@ -11841,8 +11844,8 @@ test('step push streaming_card mode: the prompt form opens, survives refreshes, 
   assert.ok(stepCardForm(latestStepCard(interactiveCreates, patches)) !== null,
     'the form stays open after an empty submit');
   // 提交：等价 /steer，提交后恢复按钮形态。
-  await bridge.onCardAction(stepPromptSubmitEvent(liveCardId, ' 强制提交的提示词 '));
-  assert.deepEqual(calls.steer.map((call) => call.text), ['强制提交的提示词'],
+  await bridge.onCardAction(stepPromptSubmitEvent(liveCardId, ' 插话的提示词 '));
+  assert.deepEqual(calls.steer.map((call) => call.text), ['插话的提示词'],
     'the trimmed text reaches steerActiveTurn through the /steer chain');
   assert.ok(text.includes('已提交补充指令，Agent 会在下一步读取。'), 'the steer copy answers the submit');
   await eventually(
@@ -11925,6 +11928,134 @@ test('step push streaming_card mode: spilled chunks stay inert, only the live ch
   await bridge.waitForIdle();
   const sealed = JSON.stringify(patches.at(-1)?.content ?? {});
   assert.ok(!sealed.includes('step_prompt'), 'the seal removes the controls');
+});
+
+// ── 过程卡 × 重启后的旧卡路由（固定 B1 行为）────────────────────────────────
+// step_prompt / step_prompt_submit（form 提交）都走通用卡动作路径：messageId
+// 不在 #cardKeys 时先经 #reconstructCardRoute 反查会话绑定/watch 重建路由
+// （123915bd 起不再以配置了 accessPolicy 为前提），重建成功即沿同一链路到达
+// #sendSteer→steerMessage；重建失败时被允许的操作者得到明确回执；过程卡注册
+// 表也被重启清空时如实告知任务已结束，绝不假装插话成功。
+
+test('step push streaming_card mode: a prompt submit on a card the process no longer routes steers via route reconstruction', async (t) => {
+  const fixture = stateFixture([['p2p:ou_user', 'session-active']]);
+  // 路由重建读持久化快照（重启水合形态）：给内存 fixture 补上映射视图。
+  fixture.state.snapshot = () => ({ sessions: { 'p2p:ou_user': 'session-active' }, watches: {} });
+  const { client, interactiveCreates, patches, text } = stepCardClient();
+  const { stepPushClock } = stepPushClockFixture();
+  const { calls, harness } = activeTurnHarness();
+  const ready = deferred();
+  const finish = deferred();
+  harness.ask = async (_sessionId, _text, options) => {
+    await options.onUpdate({ type: 'tool', name: 'bash', arguments: '{"command":"sleep"}' });
+    ready.resolve();
+    await finish.promise;
+    return '最终答案';
+  };
+  const bridge = new FeishuHarnessBridge({
+    client,
+    channel: stepPushChannel({}),
+    harness,
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+    stepPush: true,
+    stepPushMode: 'streaming_card',
+    stepPushClock,
+  });
+  t.after(() => finish.resolve());
+
+  const turn = bridge.accept(event('om_step_ctl_6', '跑长任务'));
+  await ready.promise;
+  await eventually(
+    () => stepCardHasAction(latestStepCard(interactiveCreates, patches), 'step_stop'),
+    'the running card grows the stop control',
+  );
+  await stepCardSettle();
+  // 重启/淘汰形态：这个 messageId 不在本进程 #cardKeys 里，事件自带
+  // operator + open_chat_id；路由经会话绑定反查重建后照常走完整 /steer 链。
+  await bridge.onCardAction(stepPromptSubmitEvent('om_pre_restart_card', '插话内容', 'ou_user', 'oc_chat'));
+  assert.deepEqual(calls.steer.map((call) => call.text), ['插话内容'],
+    'the reconstructed route carries the prompt submit into steerActiveTurn');
+  assert.ok(text.includes('已提交补充指令，Agent 会在下一步读取。'), 'the steer copy answers the submit');
+  finish.resolve();
+  await turn;
+  await bridge.waitForIdle();
+});
+
+test('step push streaming_card mode: a prompt submit on a post-restart card answers with the honest no-task receipt', async () => {
+  // 真实重启形态：#stepCards 与 #cardKeys 都已清空，只有会话绑定还在。
+  // 路由重建成功并分发到 #handleStepCardPromptSubmit，但过程卡注册表为空，
+  // 此时如实回复「任务已结束」，不执行插话、不假装成功。
+  const fixture = stateFixture([['p2p:ou_user', 'session-active']]);
+  fixture.state.snapshot = () => ({ sessions: { 'p2p:ou_user': 'session-active' }, watches: {} });
+  const sent = [];
+  const onSend = (outgoing) => sent.push(outgoing);
+  const { calls, harness } = activeTurnHarness();
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(onSend, null, async (request) => {
+      onSend({
+        chatId: request.data.receive_id,
+        msgType: request.data.msg_type,
+        content: request.data.msg_type === 'interactive'
+          ? JSON.parse(request.data.content)
+          : request.data.content,
+      });
+      return { code: 0, data: { message_id: 'om_reply_1' } };
+    }),
+    channel: {},
+    harness,
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+  });
+
+  await bridge.onCardAction(stepPromptSubmitEvent('om_pre_restart_card', '插话内容', 'ou_user', 'oc_chat'));
+  await bridge.waitForIdle();
+  assert.deepEqual(calls.steer, [], 'no steer may run without a live process card');
+  const texts = sent.filter((item) => item.msgType !== 'interactive')
+    .map((item) => JSON.parse(item.content).text);
+  assert.ok(
+    texts.includes('任务已结束，没有正在运行的任务，无法补充指令。请直接发送消息开始新任务。'),
+    `the post-restart submit must answer honestly, got: ${JSON.stringify(texts)}`,
+  );
+});
+
+test('step push streaming_card mode: a prompt submit on an unroutable card gets the explicit stale-menu receipt', async () => {
+  // 无任何会话绑定/watch：无法证明卡的归属 → 统一回执口径给被允许的操作者
+  // 明确指引，而不是静默；插话绝不执行。
+  const fixture = stateFixture([]);
+  fixture.state.snapshot = () => ({ sessions: {}, watches: {} });
+  const sent = [];
+  const onSend = (outgoing) => sent.push(outgoing);
+  const { calls, harness } = activeTurnHarness();
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(onSend, null, async (request) => {
+      onSend({
+        chatId: request.data.receive_id,
+        msgType: request.data.msg_type,
+        content: request.data.msg_type === 'interactive'
+          ? JSON.parse(request.data.content)
+          : request.data.content,
+      });
+      return { code: 0, data: { message_id: 'om_reply_2' } };
+    }),
+    channel: {},
+    harness,
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']),
+  });
+
+  await bridge.onCardAction(stepPromptSubmitEvent('om_stray_card', '插话内容', 'ou_user', 'oc_stray'));
+  await bridge.waitForIdle();
+  assert.deepEqual(calls.steer, [], 'an unroutable card must not steer');
+  const texts = sent.filter((item) => item.msgType !== 'interactive')
+    .map((item) => JSON.parse(item.content).text);
+  assert.ok(
+    texts.includes('这个菜单已过期，请回复 /m 重新打开。'),
+    `an unroutable prompt submit must answer explicitly, got: ${JSON.stringify(texts)}`,
+  );
 });
 
 test('step push streaming_card mode without the step push flag keeps the main streaming path', async () => {

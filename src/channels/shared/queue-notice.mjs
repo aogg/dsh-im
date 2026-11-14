@@ -255,7 +255,10 @@ export async function handleQueueCardPress({
   }
   if (!entry) {
     settleClaim(ACTION_CARD_STATUS.STALE);
-    await notify(t('这条排队消息已不存在。'));
+    // 排队条目在内存（queue-registry）：机器人重启即丢失。诚实告知「内容已丢、
+    // 需重新发送」，不假装消息还在别处（排队条目跨重启持久化+恢复执行暂不做：
+    // 隔夜排队自动执行有风险，产品决策未定）。
+    await notify(t('机器人重启后这条排队消息已丢失，请重新发送。'));
     return { handled: true, outcome: 'missing' };
   }
   if (isTerminalStatus(entry.status)) {

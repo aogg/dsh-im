@@ -1547,10 +1547,10 @@ export function stepStreamCard(rawBlocks, { status = 'running', stepCardPanels, 
     elements.push({ tag: 'markdown', content: `_${stepStatusText(status)}_` });
   }
   if (running && controls?.kind === 'actions') {
-    // 活动过程卡的交互区：状态行之下并排「停止」与「强制提交提示词」。
+    // 活动过程卡的交互区：状态行之下并排「停止」与「插话输入」。
     elements.push(
       { tag: 'hr' },
-      buttonPair(t('⏹ 停止任务'), 'step_stop', t('✍️ 强制提交提示词'), 'step_prompt'),
+      buttonPair(t('⏹ 停止任务'), 'step_stop', t('✍️ 插话输入'), 'step_prompt'),
     );
   } else if (running && controls?.kind === 'prompt') {
     // 输入框形态：form（输入 + 提交）与取消按钮；提交/取消都走卡片回调。
@@ -1614,7 +1614,7 @@ function stepPromptFormElement() {
       {
         tag: 'input',
         name: 'step_prompt_text',
-        placeholder: { tag: 'plain_text', content: t('输入要强制提交的提示词') },
+        placeholder: { tag: 'plain_text', content: t('输入要插话的内容') },
       },
       {
         tag: 'button',

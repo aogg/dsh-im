@@ -30,7 +30,8 @@ export default {
   '排队消息已过期': 'Queued message expired',
   '排队消息状态已变化。': 'The queued message state has changed.',
   '你没有权限操作这条排队消息。': 'You do not have permission to operate this queued message.',
-  '这条排队消息已不存在。': 'This queued message no longer exists.',
+  '机器人重启后这条排队消息已丢失，请重新发送。':
+    'The bot restarted and this queued message was lost; please send it again.',
   '这条排队消息已开始执行，无法再插话。':
     'This queued message has already started and can no longer be injected.',
   '这条排队消息已在处理中，请稍候。':

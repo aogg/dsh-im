@@ -4,6 +4,26 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/).
 
+## [5.8.28] - 2026-11-14
+
+### Changed / 变更
+
+- **活动过程卡按钮「✍️ 强制提交提示词」更名「✍️ 插话输入」**：按钮名里的「强制提交」让用户以为会把输入强行打断当前任务，实际行为等价 `/steer` 插话（运行回合的补充指令），与排队卡的「插话发送」同属一个概念，统一改用「插话」口径。`feishu-cards.mjs` 的按钮文案与输入框占位（「输入要强制提交的提示词」→「输入要插话的内容」）同步更名，en/ru 字典按既有 guidance 术语定稿（en 按钮 '✍️ Send as guidance'、占位 'Enter the guidance to inject'；ru 按钮 '✍️ Отправить как уточнение'、占位 'Введите уточнение для отправки'），旧两条键删除；卡片与桥接用例的断言同步更新。
+  **The live process-card button "✍️ 强制提交提示词" (force-submit a prompt) is renamed "✍️ 插话输入" (send as guidance)**: "force-submit" suggested the input would interrupt the running task, but the action is exactly a `/steer` guidance injection — the same concept as the queue card's 「插话发送」, so the button now uses the guidance wording. `feishu-cards.mjs` renames the button and the input placeholder (「输入要强制提交的提示词」→「输入要插话的内容」); the en/ru dictionaries settle on the existing guidance terminology (en button '✍️ Send as guidance', placeholder 'Enter the guidance to inject'; ru button '✍️ Отправить как уточнение', placeholder 'Введите уточнение для отправки') and drop the two old keys; the card and bridge test assertions follow.
+
+### Fixed / 修复
+
+- **重启后按压旧排队卡不再误导：诚实告知「排队内容已因重启丢失，请重新发送」**：nonce→路由映射（`#queueCardRoutes`）与排队条目（queue-registry）都是纯内存状态，机器人重启后全部清空；此前按压重启前的排队卡只回「这条排队消息已不存在。」——暗示消息还在别处，实际排队内容已经丢了。现在飞书桥层 `#handleQueueCardPress` 的 route=null 早退分支、共享按压管线 `handleQueueCardPress`（queue-notice.mjs，七渠道共用）的 entry=null missing 分支、以及共享 `TextHarnessBridge` 同形态的 route=null 早退分支，统一改为诚实文案「机器人重启后这条排队消息已丢失，请重新发送。」并说明重启即丢的事实；旧文案键从 en/ru 字典删除、新文案进全部字典。排队条目跨重启持久化+恢复执行明确不做（隔夜排队自动执行有风险，产品决策未定），仅在两处改动留注释标注该方向。
+  **Pressing a pre-restart queue card no longer misleads: the receipt honestly says the queued content was lost by the restart and must be sent again**: the nonce→route map (`#queueCardRoutes`) and the queue entries (queue-registry) are memory-only, so a bot restart wipes both; pressing a pre-restart queue card used to answer 「这条排队消息已不存在。」 ("this queued message no longer exists") — implying the message lives elsewhere while the queued content is actually gone. The Feishu bridge's route=null early exit in `#handleQueueCardPress`, the shared press pipeline's entry=null missing branch in `handleQueueCardPress` (queue-notice.mjs, shared by seven channels), and the same-shaped route=null early exit in the shared `TextHarnessBridge` now all answer honestly: 「机器人重启后这条排队消息已丢失，请重新发送。」 ("The bot restarted and this queued message was lost; please send it again."); the old key is removed from the en/ru dictionaries and the new copy enters every dictionary. Persisting queue entries across restarts plus resumed execution stays explicitly out of scope (overnight auto-execution is risky; product decision pending) — a short comment at both call sites marks that direction.
+
+- **重启后活动过程卡的「插话输入」提交链路核验并固定（B1）**：123915bd 已把 `#reconstructCardRoute` 的 accessPolicy 前提去掉并反查 watches；核验确认 form 提交（`step_prompt_submit`）与按钮（`step_prompt`）都走通用卡动作路径——路由重建成功时完整到达 `#sendSteer→steerMessage`，重建失败时被允许的操作者得到「这个菜单已过期，请回复 /m 重新打开。」的明确回执，路由重建成功但过程卡注册表已被重启清空时如实回复「任务已结束，没有正在运行的任务…」，无绕过重建/绕过回执的缺口。补三条固定行为的回归用例：路由丢失（重启/淘汰形态）的提交经会话绑定反查重建后照常插话；重启后（注册表已空）提交如实回复且绝不执行插话；无任何绑定可证明归属时提交得明确回执且不插话。
+  **The post-restart "插话输入" submit path on live process cards is verified and pinned (B1)**: 123915bd already dropped the accessPolicy precondition from `#reconstructCardRoute` and added the watches reverse lookup; verification confirms the form submit (`step_prompt_submit`) and the button (`step_prompt`) both ride the generic card-action path — a reconstructed route reaches `#sendSteer→steerMessage` fully, a failed reconstruction answers allowed operators with the explicit "这个菜单已过期…" receipt, and a reconstructed route whose process-card registry the restart wiped answers honestly that the task has ended, with no path bypassing reconstruction or the receipt. Three regression tests pin the behaviour: a submit on a routed-lost card steers via the binding reverse lookup; a post-restart submit (registry empty) answers honestly and never steers; a submit with no provable attribution gets the explicit receipt and never steers.
+
+### Packaging / 产物
+
+- `package.json` / `package-lock.json` 版本 5.8.26 → 5.8.28（5.8.27 已被并行的首条提示词存档变更占用）；`npm run build` 重建 `lib/` 入库；新增与更名用例随 `node --test` 定向通过，i18n-coverage 通过，未引入 e2e。
+  `package.json` / `package-lock.json` move from 5.8.26 to 5.8.28 (5.8.27 is taken by the parallel first-prompt archive change); `npm run build` rebuilds the committed `lib/`; the new and renamed cases pass in targeted `node --test` runs, i18n-coverage passes, with no e2e.
+
 ## [5.8.26] - 2026-11-14
 
 ### Fixed / 修复
