@@ -848,7 +848,10 @@ export async function sendHostEventNotice(deliveryService, event, text, {
   waitChannels = false,
   setTimer = setTimeout,
 } = {}) {
+  // lookupFailed 必须在本作用域声明：ESM 严格模式下解构赋值给未声明标识符
+  // 会直接 ReferenceError，让崩溃对账路径（waitChannels=true）整个炸掉。
   let targets;
+  let lookupFailed = false;
   if (waitChannels) {
     // 崩溃对账这类启动极早期的宿主事件：允许有界等渠道挂载后再下「无人订阅」
     // 的结论（见 listHostEventTargetsWaitingForChannels）；查表抛错沿用旧
