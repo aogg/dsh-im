@@ -220,6 +220,28 @@ export function createImHostPlugin(internals = {}) {
           listAssistantOptionProviders: () => assistantOptionProviders.list(),
         }));
       }
+      // 会话完成总结技能（runtime、仅模型可见）：注册进宿主 SkillRegistry。
+      // 实测 activateChannels 里的 ctx.inject(['skills'], …) 挂接未生效（回调未执行
+      // 或注册进了局部作用域）：重启后宿主技能目录没有 im-completion-summary，也
+      // 没有任何注册成功/失败日志。照 dsh-resume-on-restart 的生产模式（在 apply
+      // 顶层 ctx 上直接 ctx.reflect.get('skills') 后 skills.register，注册成功日志
+      // 可见、技能进入全局技能目录），这里在 apply 的最早可用顶层 ctx（provide
+      // 之后、渠道激活之前）先直连注册；skills 服务此刻未就绪（安装器返回
+      // ok:false）且 inject 可用时再兜底 inject(['skills']) 一次。两条路径都把
+      // 返回的 dispose 挂回 effect 清理（直连路径立即挂，兜底路径在回调内挂），
+      // 且直连成功就不再兜底，保证全程只注册一次。
+      const startSummarySkill = (skillCtx) => {
+        const result = installCompletionSummarySkill(skillCtx, { logger });
+        if (typeof result?.dispose === 'function' && typeof skillCtx?.effect === 'function') {
+          skillCtx.effect(result.dispose, 'dsh-im-host: completion summary skill');
+        }
+        return result;
+      };
+      const summarySkill = startSummarySkill(ctx);
+      if (summarySkill?.ok !== true && typeof ctx?.inject === 'function') {
+        logger.info?.('[dsh-im] skills service not ready at apply, defer skill "im-completion-summary" registration to ctx.inject(["skills"])');
+        ctx.inject(['skills'], startSummarySkill);
+      }
       // The notification infrastructure must never wait behind the channel
       // startup join: activateChannels reaches the ctx.on block only after
       // every channel start settles, so a single channel that never settles —
@@ -378,22 +400,6 @@ export function createImHostPlugin(internals = {}) {
     } else {
       installOutboundArtifactTool(ctx);
       installGroupHistoryTools(ctx);
-    }
-    // 会话完成总结技能（runtime、仅模型可见）：注册进宿主 SkillRegistry。
-    // skills 服务与上面的工具服务同一批就绪，走同一套 inject 注入形态；服务
-    // 缺失或同名重复注册时安装器内部降级为 warn 日志，不打断渠道激活。注册
-    // 返回的 disposer 不随本插件 ctx 自动失效，由安装器返回的 dispose 挂回
-    // 宿主 effect，卸载时显式清理（同 dsh-resume-on-restart 的挂法）。
-    const startSummarySkill = (skillCtx) => {
-      const result = installCompletionSummarySkill(skillCtx, { logger });
-      if (typeof result?.dispose === 'function' && typeof skillCtx?.effect === 'function') {
-        skillCtx.effect(result.dispose, 'dsh-im-host: completion summary skill');
-      }
-    };
-    if (typeof ctx?.inject === 'function') {
-      ctx.inject(['skills'], startSummarySkill);
-    } else {
-      startSummarySkill(ctx);
     }
     try {
       startInjectedContext(ctx, { logger });
