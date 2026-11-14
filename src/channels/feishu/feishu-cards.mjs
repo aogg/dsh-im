@@ -21,6 +21,7 @@ import {
   ASSISTANT_OPTION_PICK_ACTION,
 } from '../shared/assistant-options.mjs';
 import { imPlanningStatusRows } from '../shared/im-status.mjs';
+import { sessionRuntimeState } from '../shared/session-runtime-state.mjs';
 import { SESSION_CHANNEL_LABELS } from '../shared/session-channel-labels.mjs';
 import { workspaceLabels } from '../shared/workspace-labels.mjs';
 import { chunkMarkdownParts } from '../shared/markdown-chunks.mjs';
@@ -218,18 +219,32 @@ function runningWorkspaceLabel(session) {
   return segments.length > 0 ? segments[segments.length - 1] : t('未归入工作区');
 }
 
+/**
+ * 行内运行态标签：三态判定走共享 helper（提问中 / 运行中 / 异常·疑似超时）。
+ * updatedAt 缺失时 helper 降级为原二态行为，老数据源不会误报异常。
+ */
 function runningStateLabel(session) {
-  return session?.asking === true ? t('提问中') : t('运行中');
+  const state = sessionRuntimeState(session);
+  if (state === 'asking') return t('提问中');
+  if (state === 'stale') return t('⚠️ 异常·疑似超时');
+  return t('运行中');
+}
+
+/** 运行态图标：提问 ❓ / 正常 🟢 / 异常 ⚠️，与状态标签同一 helper 口径。 */
+function runningStateIcon(session) {
+  const state = sessionRuntimeState(session);
+  if (state === 'asking') return '❓';
+  if (state === 'stale') return '⚠️';
+  return '🟢';
 }
 
 /**
  * 一行运行中会话：机器人 · 工作区 · 标题 · 状态。本机器人创建的会话用
- * 🟢/❓ 提示可切换；其他机器人的会话加 🔒 只读标记，点击只解释归属、不执行绑定。
+ * ❓/🟢/⚠️ 按真实运行态提示可切换；其他机器人的会话加 🔒 只读标记，点击只
+ * 解释归属、不执行绑定。
  */
 function runningRowLabel(session) {
-  const icon = session?.mine === true
-    ? (session?.asking === true ? '❓' : '🟢')
-    : '🔒';
+  const icon = session?.mine === true ? runningStateIcon(session) : '🔒';
   return `${icon} ${[
     runningBotLabel(session),
     runningWorkspaceLabel(session),

@@ -22,6 +22,7 @@
 import { t } from './i18n.mjs';
 import { formatQueueElapsed } from './queue-notice.mjs';
 import { queueTextPreview } from './queue-registry.mjs';
+import { sessionRuntimeState } from './session-runtime-state.mjs';
 
 /** The overall state of one conversation, in priority order. */
 export const IM_PLANNING_PHASE = Object.freeze({
@@ -64,6 +65,10 @@ function shortenedSessionId(sessionId) {
  * @param {string|null} [input.queuedPreview] Preview of the earliest waiting message.
  * @param {boolean} [input.running] Whether a turn of this conversation is executing.
  * @param {number|null} [input.runningSince] Epoch ms the running turn started.
+ * @param {number|null} [input.runningUpdatedAt] Epoch ms the running Session was
+ *   last active. Feeds the shared stale judgment: a running turn whose Session
+ *   went silent beyond the threshold is reported as 异常·疑似超时 instead of a
+ *   plain 运行中. Missing values degrade to the legacy running row.
  * @param {string|null} [input.runningPreview] Prompt summary of the running message.
  * @param {string|null} [input.runningTitle] Session title of the running task.
  * @param {string|null} [input.sessionId] Bound Harness Session of the conversation.
@@ -79,6 +84,7 @@ export function buildImPlanningStatus({
   queuedPreview = null,
   running = false,
   runningSince = null,
+  runningUpdatedAt = null,
   runningPreview = null,
   runningTitle = null,
   sessionId = null,
@@ -100,6 +106,16 @@ export function buildImPlanningStatus({
   const isRunning = running === true;
   const clock = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
   const elapsedMs = isRunning && since !== null ? Math.max(0, clock - since) : null;
+  // 绑定会话的真实运行态：stale（静默超过阈值）时行文案如实报异常，绝不把
+  // 卡死会话继续笼统标成「运行中」。判定与图标/标签共用一个 helper 口径。
+  const runtimeState = sessionRuntimeState({
+    running: isRunning,
+    updatedAt: runningUpdatedAt,
+    now: clock,
+  });
+  const silentText = runtimeState === 'stale'
+    ? formatQueueElapsed(runningUpdatedAt, clock)
+    : null;
   const tasks = isRunning
     ? [Object.freeze({
       sessionId: shortenedSessionId(sessionId),
@@ -108,6 +124,8 @@ export function buildImPlanningStatus({
       runningSince: since,
       elapsedMs,
       elapsedText: since === null ? null : formatQueueElapsed(since, clock),
+      state: runtimeState,
+      silentText,
     })]
     : [];
   const phase = waitingCount > 0
@@ -192,6 +210,22 @@ export function imPlanningStatusRows(status) {
     rows.push({ id: 'running', text: t('▶️ 运行中任务：无') });
   } else {
     for (const task of tasks) {
+      if (task.state === 'stale') {
+        // 异常（疑似超时）：给出静默时长，让用户知道这个「运行中」已经多久
+        // 没有任何活动；silentText 为空（读不到活动时间）时退回不带时长的提示。
+        rows.push({
+          id: 'running',
+          text: task.silentText
+            ? t('⚠️ 运行中任务：{task}（异常·疑似超时，已静默 {silent}）', {
+              task: imPlanningTaskLabel(task),
+              silent: task.silentText,
+            })
+            : t('⚠️ 运行中任务：{task}（异常·疑似超时）', {
+              task: imPlanningTaskLabel(task),
+            }),
+        });
+        continue;
+      }
       rows.push({
         id: 'running',
         text: task.elapsedText

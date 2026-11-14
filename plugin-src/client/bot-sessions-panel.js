@@ -39,6 +39,26 @@ const CHANNEL_META = Object.freeze({
 
 const DATE_FORMAT_LOCALE = Object.freeze({ zh: 'zh-CN', en: 'en-US', ru: 'ru-RU' });
 
+/**
+ * 行内运行态标签口径（与 Host 的 sessionRuntimeState 三态一致）：提问中 /
+ * 运行中 / 异常。Host 侧已在每行带 `state`；旧版载荷没有该字段时按
+ * asking/running 二态降级，不臆造异常。
+ */
+function sessionStateLabel(session) {
+  const state = typeof session?.state === 'string' && session.state
+    ? session.state
+    : (session?.asking ? 'asking' : 'running');
+  if (state === 'asking') return localizeText('提问中');
+  if (state === 'stale') return localizeText('异常·疑似超时');
+  return localizeText('运行中');
+}
+
+function sessionStateOf(session) {
+  return typeof session?.state === 'string' && session.state
+    ? session.state
+    : (session?.asking ? 'asking' : 'running');
+}
+
 function formatTime(value) {
   if (!Number.isFinite(value)) return null;
   try {
@@ -155,10 +175,12 @@ function SessionRow({ session, openSession }) {
     session.running
       ? h('span', {
           className: 'dim-botSessionState',
-          ...(session.asking ? { 'data-asking': 'true' } : {}),
+          ...(sessionStateOf(session) !== 'running'
+            ? { [`data-${sessionStateOf(session)}`]: 'true' }
+            : {}),
         },
-          session.asking ? h(StateWarningDot) : h(StateSpinnerIcon),
-          h('span', null, localizeText(session.asking ? '提问中' : '运行中')))
+          sessionStateOf(session) === 'running' ? h(StateSpinnerIcon) : h(StateWarningDot),
+          h('span', null, sessionStateLabel(session)))
       : null);
 }
 

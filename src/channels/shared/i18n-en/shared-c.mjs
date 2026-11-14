@@ -243,6 +243,10 @@ export default {
   '▶️ 运行中任务：{task}（已运行 {elapsed}）':
     '▶️ Running task: {task} ({elapsed} elapsed)',
   '▶️ 运行中任务：{task}': '▶️ Running task: {task}',
+  '⚠️ 运行中任务：{task}（异常·疑似超时，已静默 {silent}）':
+    '⚠️ Running task: {task} (stale·likely timed out, silent for {silent})',
+  '⚠️ 运行中任务：{task}（异常·疑似超时）':
+    '⚠️ Running task: {task} (stale·likely timed out)',
   '❓ 等待回答：{count} 个（提问 {questions} · 审批 {approvals}）':
     '❓ Waiting for you: {count} (questions {questions} · approvals {approvals})',
   '📤 待推送结果：{count} 条': '📤 Results pending delivery: {count}',

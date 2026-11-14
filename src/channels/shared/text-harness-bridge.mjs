@@ -355,7 +355,7 @@ export class TextHarnessBridge {
    * (or whose state has no deferred store) simply reports zero background
    * results — nothing here throws into the command.
    */
-  async #imPlanningStatus(key, { sessionId = null, running = false } = {}) {
+  async #imPlanningStatus(key, { sessionId = null, running = false, runningUpdatedAt = null } = {}) {
     const snapshot = typeof this.#busyMessages.queueSnapshot === 'function'
       ? this.#busyMessages.queueSnapshot(key)
       : null;
@@ -376,6 +376,11 @@ export class TextHarnessBridge {
       queuedPreview: snapshot?.preview ?? null,
       running: running === true,
       runningSince: snapshot?.runningSince ?? null,
+      // /status 传入的绑定会话活动时间：stale 判定的静默起点，缺失时规划块
+      // 降级为原「运行中」行文，不误报异常。
+      runningUpdatedAt: typeof runningUpdatedAt === 'number' && Number.isFinite(runningUpdatedAt)
+        ? runningUpdatedAt
+        : null,
       runningPreview: snapshot?.runningPreview ?? null,
       sessionId,
       questions: this.#pendingInteractions.has(key) ? 1 : 0,

@@ -1,5 +1,7 @@
 import { t } from './i18n.mjs';
 import { imPlanningStatusLines } from './im-status.mjs';
+import { formatQueueElapsed } from './queue-notice.mjs';
+import { sessionRuntimeState } from './session-runtime-state.mjs';
 
 /** Long enough to tell sessions apart in a chat, short enough to read. */
 const SESSION_ID_DISPLAY_LENGTH = 12;
@@ -55,6 +57,16 @@ async function readModel(session, options) {
 async function readRunning(session, options) {
   if (typeof session?.isRunning !== 'function') return false;
   return (await session.isRunning(options)) === true;
+}
+
+/**
+ * 绑定会话的最近活动时间（epoch ms）：stale 判定的静默起点。只有 Harness 客户端
+ * 带 sessionUpdatedAt 时才可读；读不到返回 null，让判定降级为原二态行为，
+ * 绝不自造时间，也绝不因此把 /status 变成失败。
+ */
+async function readSessionUpdatedAt(harness, sessionId, options) {
+  if (typeof harness?.sessionUpdatedAt !== 'function') return null;
+  return await harness.sessionUpdatedAt(sessionId, options);
 }
 
 /** Give the optional reads their own deadline, without cancelling the turn. */
@@ -123,6 +135,8 @@ export async function runStatusCommand({
   signal,
   fieldTimeoutMs = STATUS_FIELD_TIMEOUT_MS,
   planning = null,
+  // 判定与时长格式化共用的时钟（测试注入）；缺省取当前时间。
+  now = Date.now(),
 } = {}) {
   if (!harness || typeof harness.ensureRunning !== 'function') {
     throw new TypeError('A Harness client with ensureRunning is required');
@@ -153,11 +167,22 @@ export async function runStatusCommand({
       ? harness.workspaceSession(boundSessionId, conversationKey)
       : null))
     : null;
-  const [model, preset, running] = await Promise.all([
+  const [model, preset, running, sessionUpdatedAt] = await Promise.all([
     session ? settledWithin(() => readModel(session, fieldOptions), fieldTimeout) : null,
     settledWithin(() => readPreset(harness, fieldOptions), fieldTimeout),
     session ? settledWithin(() => readRunning(session, fieldOptions), fieldTimeout) : false,
+    boundSessionId
+      ? settledWithin(() => readSessionUpdatedAt(harness, boundSessionId, fieldOptions), fieldTimeout)
+      : null,
   ]);
+  // 绑定会话按共享 helper 判定真实运行态：running 且长时间无活动 → stale
+  // （异常·疑似超时），不再笼统显示运行中。updatedAt 读不到时 helper 自动
+  // 降级为原二态行为，老 Harness 客户端的 /status 输出逐字节不变。
+  const runtimeState = sessionRuntimeState({
+    running: running === true,
+    updatedAt: sessionUpdatedAt,
+    now,
+  });
   if (model) lines.push(t('当前模型：{model}', { model }));
   else if (!session) lines.push(t('当前模型：暂无（创建会话后显示）'));
   if (preset) lines.push(t('Agent Preset（预设）：{preset}', { preset }));
@@ -166,11 +191,20 @@ export async function runStatusCommand({
   // 「运行中任务：有」 line would be a duplicate. Without a snapshot the reply
   // stays exactly as it has always been.
   const planningStatus = typeof planning === 'function'
-    ? await settled(() => planning({ sessionId: boundSessionId, running: running === true }))
+    ? await settled(() => planning({
+      sessionId: boundSessionId,
+      running: running === true,
+      runningUpdatedAt: sessionUpdatedAt,
+      runtimeState,
+    }))
     : planning;
   const planningLines = imPlanningStatusLines(planningStatus);
   if (planningLines.length > 0) lines.push(...planningLines);
-  else if (running === true) lines.push(t('运行中任务：有（发送 /stop 可停止）'));
+  else if (runtimeState === 'stale') {
+    lines.push(t('⚠️ 绑定会话运行异常（疑似超时）：已静默 {silent}（发送 /stop 可停止）', {
+      silent: formatQueueElapsed(sessionUpdatedAt, now),
+    }));
+  } else if (running === true) lines.push(t('运行中任务：有（发送 /stop 可停止）'));
 
-  return { message: lines.join('\n') };
+  return { message: lines.join('\n'), runtimeState };
 }

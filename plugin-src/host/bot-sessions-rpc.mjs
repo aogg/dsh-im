@@ -5,6 +5,7 @@ import {
   SESSION_CHANNEL_LABELS,
   parseSessionChannelTitle,
 } from '../../src/channels/shared/session-channel-labels.mjs';
+import { sessionRuntimeState } from '../../src/channels/shared/session-runtime-state.mjs';
 
 export const BOT_SESSIONS_RPC_CHANNEL = '/dsh-im-bot-sessions';
 export const BOT_SESSIONS_ENDPOINTS = Object.freeze({ list: 'session.list' });
@@ -35,6 +36,20 @@ function channelOfLegacyId(sessionId) {
  * marks the Sessions whose agent is suspended on an unanswered
  * `ask_user_question`; entries for those carry `asking: true`.
  */
+/**
+ * Shared judgment for the panel rows: asking wins; running sessions silent
+ * beyond the shared threshold carry `state: 'stale'`（异常·疑似超时）so the
+ * client never has to re-derive the口径; a missing updatedAt degrades to the
+ * legacy running label.
+ */
+function runtimeStateOf({ running, asking, updatedAt }) {
+  return sessionRuntimeState({
+    running: running === true,
+    asking: asking === true,
+    updatedAt: Number.isFinite(updatedAt) ? updatedAt : null,
+  });
+}
+
 export function botSessionOf(summary, askingIds = []) {
   const sessionId = summary?.sessionId ?? summary?.id;
   if (typeof sessionId !== 'string' || !sessionId) return null;
@@ -44,15 +59,19 @@ export function botSessionOf(summary, askingIds = []) {
   if (!channel) return null;
   const title = parsed?.title
     ?? (typeof rawTitle === 'string' && rawTitle.trim() ? rawTitle.trim() : null);
+  const updatedAt = Number.isFinite(summary?.updatedAt) ? summary.updatedAt : null;
+  const running = summary?.running === true;
+  const asking = typeof askingIds?.has === 'function'
+    ? askingIds.has(sessionId)
+    : Array.isArray(askingIds) && askingIds.includes(sessionId);
   return {
     sessionId,
     channel,
     title,
-    updatedAt: Number.isFinite(summary?.updatedAt) ? summary.updatedAt : null,
-    running: summary?.running === true,
-    asking: typeof askingIds?.has === 'function'
-      ? askingIds.has(sessionId)
-      : Array.isArray(askingIds) && askingIds.includes(sessionId),
+    updatedAt,
+    running,
+    asking,
+    state: runtimeStateOf({ running, asking, updatedAt }),
   };
 }
 
@@ -80,13 +99,16 @@ function sessionTitle(summary) {
 
 function entryOf(summary, channel, asking) {
   const sessionId = summary?.sessionId ?? summary?.id;
+  const updatedAt = Number.isFinite(summary?.updatedAt) ? summary.updatedAt : null;
+  const running = summary?.running === true;
   return {
     sessionId,
     channel,
     title: sessionTitle(summary),
-    updatedAt: Number.isFinite(summary?.updatedAt) ? summary.updatedAt : null,
-    running: summary?.running === true,
+    updatedAt,
+    running,
     asking: typeof asking?.has === 'function' ? asking.has(sessionId) : false,
+    state: runtimeStateOf({ running, asking, updatedAt }),
   };
 }
 

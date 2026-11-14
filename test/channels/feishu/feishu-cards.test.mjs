@@ -1410,6 +1410,36 @@ test('the running sessions card keeps per-page rows with use and foreign actions
   assert.match(JSON.stringify(clamped), /第 2\/2 页 · 共 12 个/u);
 });
 
+// 三态行标：提问 ❓提问中 / 正常 🟢运行中 / 异常 ⚠️异常·疑似超时。stale 判定
+// 依据共享 helper（running 且 updatedAt 静默超过 10 分钟），归属/停止等既有
+// 按钮行为不变。
+test('running rows show the stale suspected-timeout state without losing their actions', () => {
+  const longAgo = Date.now() - 30 * 60_000;
+  const fresh = Date.now() - 60_000;
+  // 真实数据源（runningSessionsFor）只产出 running=true 的行。
+  const sessions = [
+    runningSession('s-run', { running: true, updatedAt: fresh }),
+    runningSession('s-stale', { running: true, updatedAt: longAgo }),
+    runningSession('s-ask', { running: true, asking: true, updatedAt: longAgo }),
+    runningSession('s-old-source', { running: true, updatedAt: null }),
+  ];
+  const card = JSON.parse(runningSessionsCard({ sessions }, { page: 0 }));
+  const rows = buttons(card)
+    .filter((button) => /^use:/.test(button.behaviors[0].value.action ?? ''));
+  assert.equal(rows.length, 4);
+  assert.equal(rows[0].text.content.startsWith('🟢 '), true, 'fresh activity keeps the running state');
+  assert.match(rows[0].text.content, /运行中/u);
+  assert.equal(rows[1].text.content.startsWith('⚠️ '), true, 'silent beyond the threshold turns stale');
+  assert.match(rows[1].text.content, /⚠️ 异常·疑似超时/u);
+  assert.equal(rows[2].text.content.startsWith('❓ '), true, 'asking wins even with an old updatedAt');
+  assert.match(rows[2].text.content, /提问中/u);
+  assert.equal(rows[3].text.content.startsWith('🟢 '), true, 'a missing updatedAt degrades to running');
+  // 异常行的动作不变：仍是本机器人的 use: 绑定动作。
+  assert.deepEqual(rows.map((button) => button.behaviors[0].value.action), [
+    'use:s-run', 'use:s-stale', 'use:s-ask', 'use:s-old-source',
+  ]);
+});
+
 test('the running sessions card degrades and stays empty without rows', () => {
   const unavailable = JSON.parse(runningSessionsCard({ sessions: [], unavailable: true }));
   assert.match(JSON.stringify(unavailable), /暂时读不到运行中会话/u);

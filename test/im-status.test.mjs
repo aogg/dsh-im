@@ -263,6 +263,122 @@ test('status command appends a planning block built from a caller snapshot', asy
     'the planning block replaces the bare running line');
 });
 
+// 绑定会话的真实运行态：running 且长时间静默 → 任务行如实报「异常·疑似超时」
+// 并给出静默时长，不再笼统显示「运行中」；updatedAt 缺失时降级为原行文。
+test('a running turn whose session went silent reports the stale suspected-timeout state', () => {
+  const status = buildImPlanningStatus({
+    now: NOW,
+    running: true,
+    runningSince: NOW - 120_000,
+    runningUpdatedAt: NOW - 30 * 60_000,
+    sessionId: 'session-stale-1',
+  });
+  assert.deepEqual(status.tasks, [{
+    sessionId: 'session-stal…',
+    title: null,
+    preview: null,
+    runningSince: NOW - 120_000,
+    elapsedMs: 120_000,
+    elapsedText: '2 分 0 秒',
+    state: 'stale',
+    silentText: '30 分 0 秒',
+  }]);
+  const lines = imPlanningStatusLines(status);
+  assert.ok(lines.includes('⚠️ 运行中任务：session-stal…（异常·疑似超时，已静默 30 分 0 秒）'));
+  assert.equal(lines.some((line) => line.includes('已运行')), false,
+    'a stale session must not be described as plainly running');
+});
+
+test('a stale session without a readable activity time degrades to the plain hint', () => {
+  const status = buildImPlanningStatus({
+    now: NOW,
+    running: true,
+    runningUpdatedAt: null,
+    sessionId: 'session-stale-2',
+  });
+  assert.equal(status.tasks[0].state, 'running', 'missing updatedAt never invents staleness');
+  assert.equal(status.tasks[0].silentText, null);
+  assert.ok(imPlanningStatusLines(status).includes('▶️ 运行中任务：session-stal…'));
+});
+
+test('status command reports the stale bound session and its silence duration', async () => {
+  const harness = {
+    async ensureRunning() {},
+    currentWorkspace: () => '/home/wings/project',
+    workspaceSession: () => ({
+      async isRunning() { return true; },
+    }),
+    async sessionUpdatedAt() { return NOW - 45 * 60_000; },
+    async agentPresetSettings() {
+      return { agentPreset: null, agentPresetCatalog: { items: [] } };
+    },
+  };
+  const result = await runStatusCommand({
+    descriptor: { label: 'Telegram' },
+    harness,
+    state: { sessionFor: () => 'session-abcdef1234567890' },
+    conversationKey: 'direct:chat-a',
+    now: NOW,
+  });
+  assert.equal(result.runtimeState, 'stale');
+  assert.match(result.message, /⚠️ 绑定会话运行异常（疑似超时）：已静默 45 分 0 秒（发送 \/stop 可停止）/u);
+  assert.doesNotMatch(result.message, /运行中任务：有/u);
+});
+
+test('status command hands the session activity time to the planning callback', async () => {
+  let received = null;
+  const harness = {
+    async ensureRunning() {},
+    currentWorkspace: () => '/home/wings/project',
+    workspaceSession: () => ({
+      async isRunning() { return true; },
+    }),
+    async sessionUpdatedAt() { return NOW - 45 * 60_000; },
+    async agentPresetSettings() {
+      return { agentPreset: null, agentPresetCatalog: { items: [] } };
+    },
+  };
+  const result = await runStatusCommand({
+    descriptor: { label: 'Telegram' },
+    harness,
+    state: { sessionFor: () => 'session-abcdef1234567890' },
+    conversationKey: 'direct:chat-a',
+    planning: ({ runningUpdatedAt, runtimeState }) => {
+      received = { runningUpdatedAt, runtimeState };
+      return buildImPlanningStatus({
+        now: NOW,
+        running: true,
+        runningUpdatedAt,
+        sessionId: 'session-abcdef1234567890',
+      });
+    },
+  });
+  assert.deepEqual(received, { runningUpdatedAt: NOW - 45 * 60_000, runtimeState: 'stale' });
+  assert.ok(result.message.includes('⚠️ 运行中任务：session-abcd…（异常·疑似超时，已静默 45 分 0 秒）'));
+});
+
+test('a harness without sessionUpdatedAt keeps the legacy /status wording byte for byte', async () => {
+  const harness = {
+    async ensureRunning() {},
+    currentWorkspace: () => '/home/wings/project',
+    workspaceSession: () => ({
+      async isRunning() { return true; },
+    }),
+    async agentPresetSettings() {
+      return { agentPreset: null, agentPresetCatalog: { items: [] } };
+    },
+  };
+  const result = await runStatusCommand({
+    descriptor: { label: 'Telegram' },
+    harness,
+    state: { sessionFor: () => 'session-abcdef1234567890' },
+    conversationKey: 'direct:chat-a',
+  });
+  assert.equal(result.runtimeState, 'running');
+  assert.match(result.message, /运行中任务：有（发送 \/stop 可停止）/u);
+  assert.doesNotMatch(result.message, /异常/u);
+});
+
 test('a planning provider that fails is ignored and the legacy reply is kept intact', async () => {
   const harness = {
     async ensureRunning() {},

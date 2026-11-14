@@ -20,18 +20,18 @@ function summary(sessionId, title, extra = {}) {
 test('a bot Session is recognised by the title prefix dsh-im writes', () => {
   assert.deepEqual(
     botSessionOf(summary('s1', '微信 · 整理周报')),
-    { sessionId: 's1', channel: 'weixin', title: '整理周报', updatedAt: 1_700_000_000_000, running: false, asking: false },
+    { sessionId: 's1', channel: 'weixin', title: '整理周报', updatedAt: 1_700_000_000_000, running: false, asking: false, state: 'idle' },
   );
   assert.deepEqual(
     botSessionOf(summary('s2', 'Feishu · weekly report')),
-    { sessionId: 's2', channel: 'feishu', title: 'weekly report', updatedAt: 1_700_000_000_000, running: false, asking: false },
+    { sessionId: 's2', channel: 'feishu', title: 'weekly report', updatedAt: 1_700_000_000_000, running: false, asking: false, state: 'idle' },
   );
 });
 
 test('Sessions without a bot title fall back to the legacy channel id', () => {
   assert.deepEqual(
     botSessionOf(summary('telegram-1234', undefined)),
-    { sessionId: 'telegram-1234', channel: 'telegram', title: null, updatedAt: 1_700_000_000_000, running: false, asking: false },
+    { sessionId: 'telegram-1234', channel: 'telegram', title: null, updatedAt: 1_700_000_000_000, running: false, asking: false, state: 'idle' },
   );
   assert.equal(botSessionOf(summary('plain-session', 'Plan the release')), null);
   assert.equal(botSessionOf(summary('plain-session', undefined)), null);
@@ -39,6 +39,34 @@ test('Sessions without a bot title fall back to the legacy channel id', () => {
 
 test('running work is reported so the list can mark it', () => {
   assert.equal(botSessionOf(summary('s3', '微信 · 任务', { running: true })).running, true);
+});
+
+// 三态判定：running 且静默超过阈值 → stale（异常·疑似超时）；asking 优先；
+// updatedAt 缺失降级为 running，不误报异常。
+test('a running session silent beyond the threshold is marked stale', () => {
+  // 判定的时钟是真实 Date.now()（botSessionOf 不注入 now），fixture 取相对时间。
+  const now = Date.now();
+  const stale = botSessionOf(summary('s6', '微信 · 卡住了', {
+    running: true,
+    updatedAt: now - 30 * 60_000,
+  }));
+  assert.equal(stale.state, 'stale');
+  const fresh = botSessionOf(summary('s7', '微信 · 正常', {
+    running: true,
+    updatedAt: now - 60_000,
+  }));
+  assert.equal(fresh.state, 'running');
+  const askingWins = botSessionOf(summary('s8', '微信 · 提问中', {
+    running: true,
+    updatedAt: now - 30 * 60_000,
+  }), new Set(['s8']));
+  assert.equal(askingWins.state, 'asking');
+  const degraded = botSessionOf(summary('s9', '微信 · 无活动时间', {
+    running: true,
+    updatedAt: null,
+  }));
+  assert.equal(degraded.state, 'running');
+  assert.equal(botSessionOf(summary('s10', '微信 · 空闲', { updatedAt: now })).state, 'idle');
 });
 
 test('a Session suspended on an unanswered question is marked asking', () => {
@@ -126,6 +154,7 @@ test('a fork without the title prefix is recovered through the registry archive'
       title: '重新运行的任务',
       updatedAt: 1_700_000_000_000,
       running: false,
+      state: 'idle',
       asking: false,
     },
   );
@@ -144,6 +173,7 @@ test('a fork without the title prefix is recovered through the registry archive'
       updatedAt: 1_700_000_000_000,
       running: true,
       asking: true,
+      state: 'asking',
     },
   );
 });

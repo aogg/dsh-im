@@ -239,6 +239,89 @@ test('a session waiting for an answer carries the asking badge on the Running ta
   );
 });
 
+// Host 在每行带 state（共享 helper 判定）：stale 行显示「异常·疑似超时」标签
+// 和警告点，不显示 spinner；旧载荷没有 state 时仍按二态降级。
+test('a stale session shows the suspected-timeout badge on the Running tab', async (t) => {
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(RunningSessionsPanel, {
+      rpcCall: async () => ({
+        ok: true,
+        value: {
+          groups: [
+            {
+              workspaceId: 'w1', title: '报表', path: '/code/reports',
+              sessions: [
+                {
+                  sessionId: 's-stale', channel: 'weixin', title: '卡住了',
+                  updatedAt: Date.now() - 30 * 60_000,
+                  running: true, asking: false, state: 'stale',
+                },
+                {
+                  sessionId: 's-run', channel: 'qq', title: '正常',
+                  updatedAt: Date.now() - 60_000,
+                  running: true, asking: false, state: 'running',
+                },
+              ],
+            },
+          ],
+          sessionCount: 2,
+        },
+      }),
+    }));
+    await flush();
+  });
+  t.after(() => renderer.unmount());
+
+  assert.match(textOf(renderer.toJSON()), /异常·疑似超时/);
+  assert.match(textOf(renderer.toJSON()), /运行中/);
+
+  const runningBlock = runningBlockOf(renderer);
+  const states = runningBlock.findAll((node) => node.type === 'span'
+    && node.props.className === 'dim-botSessionState');
+  // 运行区块按最近活动排序：新鲜的会话在前，stale 的排后。
+  assert.deepEqual(states.map((node) => [node.props.className, node.props['data-stale'] ?? null]), [
+    ['dim-botSessionState', null],
+    ['dim-botSessionState', 'true'],
+  ]);
+  const staleState = states.find((node) => node.props['data-stale'] === 'true');
+  const staleDot = staleState.find((node) => node.type === 'span'
+    && node.props.className === 'dim-botSessionStateDot');
+  assert.equal(staleDot.props['data-state'], 'warning');
+  assert.equal(
+    staleState.findAll((node) => node.type === 'svg').length,
+    0,
+    'a stale session shows the warning dot, never the spinner',
+  );
+  assert.match(textOf(staleState), /异常·疑似超时/);
+});
+
+test('a payload without the state field keeps the legacy asking/running labels', async (t) => {
+  let renderer;
+  await act(async () => {
+    renderer = create(React.createElement(RunningSessionsPanel, {
+      rpcCall: async () => ({
+        ok: true,
+        value: {
+          groups: [
+            {
+              workspaceId: 'w1', title: null, path: null,
+              sessions: [
+                { sessionId: 's-legacy', channel: 'qq', title: '旧载荷', running: true, asking: true },
+              ],
+            },
+          ],
+          sessionCount: 1,
+        },
+      }),
+    }));
+    await flush();
+  });
+  t.after(() => renderer.unmount());
+  assert.match(textOf(renderer.toJSON()), /提问中/);
+  assert.doesNotMatch(textOf(renderer.toJSON()), /异常/u);
+});
+
 test('zero running sessions keeps the block with a quiet line', async (t) => {
   let renderer;
   await act(async () => {

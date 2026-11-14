@@ -1414,6 +1414,23 @@ export class HarnessClient {
     return value.items.find((item) => item.sessionId === sessionId)?.running ?? false;
   }
 
+  /**
+   * 会话最近活动时间（epoch ms）：session.list 摘要时间投影（header/projections
+   * 的 lastActivityAt/updatedAt/createdAt，与列表排序同一来源）。「运行中但长
+   * 时间无活动」的异常判定以此为静默起点；读不到（旧 Host、摘要缺失）返回
+   * null，调用方按缺失降级，绝不自造时间。
+   */
+  async sessionUpdatedAt(sessionId, options = {}) {
+    if (typeof sessionId !== 'string' || !sessionId) throw new TypeError('sessionId is required');
+    await this.ensureRunning(options);
+    const value = await this.rpc('session.list', {}, 30_000, options);
+    if (!value || typeof value !== 'object' || !Array.isArray(value.items)) {
+      throw new Error('Harness returned an invalid response for session.list');
+    }
+    const item = value.items.find((entry) => entry?.sessionId === sessionId);
+    return item ? sessionTimeMs(item) : null;
+  }
+
   async adoptWorkspaceSession(value, options = {}) {
     // Modern Hosts separate observing an existing Session from creating one.
     // Keep the legacy transport contract for Hosts without this adapter seam.

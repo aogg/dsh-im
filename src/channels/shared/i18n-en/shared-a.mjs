@@ -230,6 +230,8 @@ export default {
   'Agent Preset（预设）：{preset}': 'Agent Preset: {preset}',
   '运行中任务：有（发送 /stop 可停止）':
     'Running task: yes (send /stop to stop it)',
+  '⚠️ 绑定会话运行异常（疑似超时）：已静默 {silent}（发送 /stop 可停止）':
+    '⚠️ Bound session looks stuck (likely timed out): silent for {silent} (send /stop to stop it)',
   '{label}机器人凭据缺失，请移除后重新接入。':
     '{label} bot credentials are missing. Remove the bot and connect it again.',
   '{label}连接未就绪，插件会自动重试。':

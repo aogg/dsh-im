@@ -3715,12 +3715,13 @@ export class FeishuHarnessBridge {
       // 的会话身份反查对话键重建路由（能证明卡属于本机器人的哪个对话才合成），
       // 重建成功且按同一套统一策略放行时，让动作继续走与已登记卡完全相同的
       // 分发路径；重建失败时给被策略允许的操作者明确回执，未授权者维持静默。
+      // 重建不再以配置了 accessPolicy 为前提：无策略的部署同样用会话绑定/watch
+      // 反查（例如话题里 watch-only 会话的完成卡被路由淘汰后），按钮要能恢复
+      // 工作，而不是只剩一条「菜单已过期」提示。
       const chatId = nonEmptyString(event?.context?.open_chat_id)
         ?? nonEmptyString(event?.open_chat_id)
         ?? nonEmptyString(event?.chat_id);
-      const reconstructed = this.#accessPolicy
-        ? this.#reconstructCardRoute(messageId, operatorOpenId, chatId)
-        : null;
+      const reconstructed = this.#reconstructCardRoute(messageId, operatorOpenId, chatId);
       if (reconstructed) {
         const reconstructedType = reconstructed.key.startsWith('p2p:') ? 'direct' : 'group';
         const reconstructedAccess = evaluateInboundAccess(this.#accessPolicy, {
@@ -3755,11 +3756,11 @@ export class FeishuHarnessBridge {
           return Promise.resolve();
         }
       } else {
-        // 无法证明这张卡属于本机器人的哪个对话：维持既有 fail-closed 边界
-        // （未登记的陌生卡不产生任何回复或副作用，路由本身才是统一策略的
-        // 受信会话范围），但不再无痕——warn 日志带 messageId/action/操作者，
-        // 排查「点了没反应」时先看这里。真正的旧卡场景由上面的重建分支
-        // 兜住：只要会话绑定里还有这个对话，切换就会完整执行并回执。
+        // 无法证明这张卡属于本机器人的哪个对话：维持 fail-closed 边界的其余
+        // 部分（不执行任何动作、不泄露菜单/会话信息），但统一口径不再对被
+        // 策略允许的操作者静默——「点了没反应」至少要换来一条明确指引。
+        // 会话类型按群聊天记忆 best-effort 判定：未知的聊天 id 在 allowlist
+        // 部署下多半不在群名单里，保持静默（陌生卡不回应的安全边界不变）。
         this.#logger.warn?.('[dsh-feishu] 卡片动作丢弃：本进程未登记该卡 [unknown card action dropped]', {
           event: 'card_action_unknown_card',
           messageId,
@@ -3776,6 +3777,22 @@ export class FeishuHarnessBridge {
           if (chatId) {
             this.#send(chatId, t('这个菜单已过期，请回复 /m 重新打开。'), { replyTo: messageId }).catch(() => undefined);
           }
+          return Promise.resolve();
+        }
+        if (!chatId) return Promise.resolve();
+        // 未知归属的卡统一按群场景 best-effort 评估：allowlist 部署下不在群
+        // 名单里的操作者依旧静默；被允许的操作者至少得到明确指引。
+        const strayAccess = evaluateInboundAccess(this.#accessPolicy, {
+          conversationType: 'group',
+          senderIds: operatorOpenId,
+          isCommand: !isInteractionResponse,
+        });
+        if (strayAccess.allowed) {
+          this.#send(chatId, t('这个菜单已过期，请回复 /m 重新打开。'), { replyTo: messageId })
+            .catch(() => undefined);
+        } else if (strayAccess.reason === 'command-not-allowed') {
+          this.#send(chatId, t(COMMAND_PERMISSION_DENIED_MESSAGE), { replyTo: messageId })
+            .catch(() => undefined);
         }
         return Promise.resolve();
       }
@@ -4835,29 +4852,34 @@ export class FeishuHarnessBridge {
    * 旧菜单卡的路由重建兜底：卡片路由持久化只覆盖部署后发出的卡，部署前发出
    * 的旧卡在 state.json 里没有可水合的路由，重启/重连后按压会查不到路由。
    * 这里用事件自带的会话身份（operator open_id / open_chat_id）在本机器人
-   * 已登记的会话绑定里反查对话键——私聊键 `p2p:<openId>[:…]`、群键
-   * `group:<chatId>[:…]`——只有能证明「这张卡属于本机器人的哪个对话」才合成
-   * 最小路由（key + chatId）；后续仍要与已登记卡一样经过统一访问策略，不能
-   * 因为路由是合成的就跳过任何校验。会话绑定按 chatId 清理（`/new`、换绑）
-   * 后查不到键，返回 null，让调用方走明确指引分支。
+   * 已登记的会话绑定与 watch 关注里反查对话键——私聊键 `p2p:<openId>[:…]`、
+   * 群键 `group:<chatId>[:…]`——只有能证明「这张卡属于本机器人的哪个对话」才
+   * 合成最小路由（key + chatId）；后续仍要与已登记卡一样经过统一访问策略，
+   * 不能因为路由是合成的就跳过任何校验。watch 一并纳入是因为话题里的完成卡
+   * 常来自 watch-only 的会话（/watch 只读关注、不产生会话绑定），路由淘汰或
+   * 重启后只有 watch 条目能证明这张卡属于哪个话题。会话绑定按 chatId 清理
+   * （`/new`、换绑）后查不到键，返回 null，让调用方走明确指引分支。
    * @returns {{key: string, chatId: string} | null}
    */
   #reconstructCardRoute(messageId, operatorOpenId, chatId) {
     if (!messageId || !operatorOpenId || !chatId) return null;
-    const sessions = this.#state?.snapshot?.()?.sessions;
-    const keys = sessions && typeof sessions === 'object' && !Array.isArray(sessions)
-      ? Object.keys(sessions)
-      : [];
-    // 群对话按卡所在聊天反查（事件里的 open_chat_id 可靠）。
-    const groupKey = keys.find((candidate) => (
-      candidate === `group:${chatId}` || candidate.startsWith(`group:${chatId}:`)
-    ));
-    if (groupKey) return { key: groupKey, chatId };
-    // 私聊按操作者反查：按旧卡的人就是私聊对端本人。
-    const directKey = keys.find((candidate) => (
-      candidate === `p2p:${operatorOpenId}` || candidate.startsWith(`p2p:${operatorOpenId}:`)
-    ));
-    if (directKey) return { key: directKey, chatId };
+    const snapshot = this.#state?.snapshot?.();
+    const keySets = [snapshot?.sessions, snapshot?.watches];
+    const groupPattern = `group:${chatId}`;
+    const directPattern = `p2p:${operatorOpenId}`;
+    for (const keys of keySets) {
+      if (!keys || typeof keys !== 'object' || Array.isArray(keys)) continue;
+      // 群对话按卡所在聊天反查（事件里的 open_chat_id 可靠）。
+      const groupKey = Object.keys(keys).find((candidate) => (
+        candidate === groupPattern || candidate.startsWith(`${groupPattern}:`)
+      ));
+      if (groupKey) return { key: groupKey, chatId };
+      // 私聊按操作者反查：按旧卡的人就是私聊对端本人。
+      const directKey = Object.keys(keys).find((candidate) => (
+        candidate === directPattern || candidate.startsWith(`${directPattern}:`)
+      ));
+      if (directKey) return { key: directKey, chatId };
+    }
     return null;
   }
 
@@ -5397,6 +5419,7 @@ export class FeishuHarnessBridge {
       );
     }
     let runningTitle = null;
+    let runningUpdatedAt = null;
     let otherRunning = 0;
     if (typeof this.#runningSessionsFor === 'function') {
       const overview = await this.#fetchRunningSessions(signal ?? this.#cardDataSignal());
@@ -5405,6 +5428,9 @@ export class FeishuHarnessBridge {
       if (typeof sessionId === 'string' && sessionId) {
         const bound = mine.find((session) => session.sessionId === sessionId) ?? null;
         runningTitle = nonEmptyString(bound?.title);
+        // 绑定会话的最近活动时间：运行中区块已带 updatedAt（跨机器人 overview），
+        // 这里直接复用，stale 判定不额外发 RPC；缺失时降级为原运行中文案。
+        runningUpdatedAt = Number.isFinite(bound?.updatedAt) ? bound.updatedAt : null;
         otherRunning = mine.filter((session) => session.sessionId !== sessionId).length;
       } else {
         otherRunning = mine.length;
@@ -5415,6 +5441,7 @@ export class FeishuHarnessBridge {
       queuedPreview: queue?.preview ?? null,
       running,
       runningSince: queue?.runningSince ?? null,
+      runningUpdatedAt,
       runningPreview: queue?.runningPreview ?? null,
       runningTitle,
       sessionId,

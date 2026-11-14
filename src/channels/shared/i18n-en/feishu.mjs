@@ -225,6 +225,8 @@ export default {
   '暂时读不到运行中会话': 'Running sessions are temporarily unavailable.',
   '暂无运行中的会话': 'No sessions are running right now.',
   '提问中': 'Awaiting answer',
+  // feishu/feishu-cards.mjs — running-session rows, stale (suspected timeout) state
+  '⚠️ 异常·疑似超时': '⚠️ Stale·likely timed out',
   '未知机器人': 'Unknown bot',
   '未归入工作区': 'No workspace',
   '查看全部（共 {count} 个）': 'View all ({count})',
