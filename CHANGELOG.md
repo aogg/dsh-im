@@ -4,6 +4,18 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/).
 
+## [5.8.29] - 2026-11-14
+
+### Added / 新增
+
+- **通知卡里的「你问的是…」从此跨宿主重启存活：会话首条提示词磁盘存档，取不到存档时按触发来源给自解释兜底文案**：completed/failed/timeout 通知与提问卡回显的会话首条提示词此前只存在内存 Map 里，宿主进程重启后全部丢失、只能显示「—」。现在新增 `plugin-src/host/first-prompt-store.mjs`：首条提示词按会话存档到 `$DSH_HOME/integrations/dsh-im/notification-first-prompts.json`（`version:1`，脏标记 + 500ms debounce 合并原子写，上限 2000 条先入先出淘汰，文件缺失/损坏/版本不符一律降级为空档案、只各 warn 一条，绝不阻断通知主链路）；`workspace-notifier.mjs` 启动时把存档回填进内存 Map（首条采集的 has 守卫语义保留，存档只承载展示信息），completed/failed/timeout 通知与提问卡取不到存档时按本回合触发来源给自解释兜底文案（goal → 无用户输入：goal 自动续跑；schedule → 无用户输入：定时触发；user-question-reply → 无用户输入：提问回答；agent-message → 无用户输入：会话消息唤醒；user 无文本 → 首条输入无文本内容；未知 → 保持「—」）；`index.mjs` 的 notifier 存档路径与 `installBotSessionRegistry` 的 `bot-sessions.json` 同口径（`config.dshHome` 优先，其次 `env DSH_HOME`，最后 `~/.dsh`）。
+  **The "you asked…" echo in notice cards now survives host restarts: conversation first prompts get an on-disk archive, with self-explanatory fallback copy when no archive exists**: the first prompt echoed by completed/failed/timeout notices and question cards used to live only in an in-memory Map, so every host restart lost them and the cards fell back to 「—」. A new `plugin-src/host/first-prompt-store.mjs` archives first prompts per conversation under `$DSH_HOME/integrations/dsh-im/notification-first-prompts.json` (`version:1`, dirty-flag + 500 ms debounce merged atomic writes, 2000-entry FIFO cap; a missing/corrupt/version-mismatched file degrades to an empty archive with a single warn each, never blocking the notification path); `workspace-notifier.mjs` hydrates the archive back into the in-memory Map at startup (the first-capture has-guard semantics are kept — the archive only carries display info), and completed/failed/timeout notices and question cards that find no archive fall back to self-explanatory copy based on the turn's trigger origin (goal → no user input: continued automatically by a goal; schedule → no user input: triggered on schedule; user-question-reply → no user input: a question answer; agent-message → no user input: woken by a conversation message; user with no text → the first input had no text content; unknown → keep 「—」); `index.mjs` now passes the notifier archive path with the same convention as `installBotSessionRegistry`'s `bot-sessions.json` (`config.dshHome` first, then `env DSH_HOME`, then `~/.dsh`).
+
+### Packaging / 产物
+
+- 发布包 5.8.29（5.8.27/5.8.28 已被并行发布线占用后顺延）；仓库 `package.json` 版本文件由并行发布线统一管理，本段功能随 5.8.29 tgz 发布。
+  Release package 5.8.29 (5.8.27/5.8.28 were taken by parallel release lines); the repository `package.json` version file is managed by the parallel release line, and this feature ships in the 5.8.29 tgz.
+
 ## [5.8.28] - 2026-11-14
 
 ### Changed / 变更

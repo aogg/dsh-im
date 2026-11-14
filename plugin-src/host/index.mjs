@@ -254,6 +254,12 @@ export function createImHostPlugin(internals = {}) {
             // （config.notificationProviders.resolveTimeoutMs）。
             notificationProviders,
             notificationProviderConfig: config.notificationProviders ?? null,
+            // 首条提示词存档路径与 installBotSessionRegistry 的 bot-sessions.json 同口径
+            // （config.dshHome 优先，其次 env DSH_HOME，最后 ~/.dsh）。
+            firstPromptFile: join(
+              resolve(config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')),
+              'integrations', 'dsh-im', 'notification-first-prompts.json',
+            ),
           });
           // The Host question waterfall reaches the notifier through the
           // service, which is created before the channels and stays the same

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { basename, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
+import { homedir } from 'node:os';
 
 import {
   AssistantTextAccumulator,
@@ -18,6 +19,7 @@ import {
   DEFAULT_NOTIFICATION_RESOLVE_TIMEOUT_MS,
   runNotificationProviders,
 } from './notification-injection.mjs';
+import { createFirstPromptStore, FIRST_PROMPT_STORE_LIMIT } from './first-prompt-store.mjs';
 
 const MAX_PROMPT_LENGTH = 120;
 /**
@@ -28,8 +30,12 @@ const MAX_PROMPT_LENGTH = 120;
  */
 const MAX_NOTICE_BODY_CHARS = 100_000;
 const NOTICE_BODY_CEILING_MARKER = `……（正文超过 ${MAX_NOTICE_BODY_CHARS} 字上限，其余部分未收录）`;
-/** Session id → first prompt, process-local; a restart simply shows 「—」. */
-const MAX_FIRST_PROMPTS = 500;
+/**
+ * Session id → first prompt. 内存 Map 与磁盘存档（first-prompt-store）同一
+ * 上限，按插入序先入先出淘汰；存档让首条提示词跨宿主重启存活，重启后只剩
+ * triggerKind 兜底文案一条退路。
+ */
+const MAX_FIRST_PROMPTS = FIRST_PROMPT_STORE_LIMIT;
 /** Session id → direct parent Session id, bounded the same way as firstPrompts. */
 const MAX_SESSION_PARENTS = 1_000;
 /** Upper bound for one parent-chain walk when resolving a session family key. */
@@ -103,6 +109,36 @@ function promptTextOf(event) {
   if (event?.data?.source?.kind !== 'user') return null;
   const text = textFromHarnessContent(event?.data?.content)?.trim();
   return text ? text : null;
+}
+
+/** user/message append 事件的来源 kind（回合 triggerKind 的记录口径）。 */
+function sourceKindOf(event) {
+  const kind = event?.data?.source?.kind;
+  return typeof kind === 'string' && kind ? kind : null;
+}
+
+/**
+ * 取不到 firstPrompt 存档时的自解释兜底文案：goal/schedule 等来源驱动的回合
+ * 根本没有「首条提示词」，与其让接收者看到无信息的「—」，不如声明本回合由
+ * 什么触发。`triggerKind` 是本回合第一条 user/message append 事件的
+ * source.kind（见 processEvent 的 user/message 分支）；完全未知（回合内没有
+ * 该类事件）时返回 null，继续走「—」的既有缺省渲染。通知文本与「首条提示
+ * 词：」行一样不经 t()，中文按字面量原样输出，无需 i18n 词条。
+ */
+function firstPromptFallback(triggerKind) {
+  switch (triggerKind) {
+    case 'goal': return '无用户输入：goal 自动续跑';
+    case 'schedule': return '无用户输入：定时触发';
+    case 'user-question-reply': return '无用户输入：提问回答';
+    case 'agent-message': return '无用户输入：会话消息唤醒';
+    case 'user': return '首条输入无文本内容';
+    default: return triggerKind ? '无用户输入' : null;
+  }
+}
+
+/** 通知字段的 firstPrompt 取值链：存档优先，其次 triggerKind 兜底，最后 null（→「—」）。 */
+function firstPromptOf(firstPrompts, sessionId, triggerKind) {
+  return firstPrompts.get(sessionId) ?? firstPromptFallback(triggerKind);
 }
 
 /** Shared local-time renderer for every notification body (`时间：` lines). */
@@ -1012,10 +1048,25 @@ export function createWorkspaceNotifier({
   deliveryService, logger = console, inputScope, workspaceEntries = null, guard = null,
   actionProviders = null, notificationActions = null,
   notificationProviders = null, notificationProviderConfig = null,
+  firstPromptFile = null,
 }) {
   const turns = new Map();
   const sent = new Set();
   const firstPrompts = new Map();
+  // 首条提示词磁盘存档（可选注入）：生产路径由 installWorkspaceNotifier 传
+  // 入 `$DSH_HOME/integrations/dsh-im/` 下的存档文件；不传（既有单测/纯内存
+  // 用法）时零文件副作用，行为与纯内存版一致。创建时 best-effort 回填内存
+  // Map：文件缺失/损坏/版本不符都当空档案，绝不影响通知链路；回填后
+  // rememberFirstPrompt 的「只记第一条」守卫（has 检查）跨重启仍然成立，
+  // 中途消息覆盖不了存档里的首条提示词。
+  const firstPromptStore = firstPromptFile
+    ? createFirstPromptStore({ file: firstPromptFile, logger, snapshot: () => firstPrompts })
+    : null;
+  if (firstPromptStore) {
+    for (const [archivedSession, archivedPrompt] of firstPromptStore.load()) {
+      firstPrompts.set(archivedSession, archivedPrompt);
+    }
+  }
   // 会话血缘（父/子/孙）：Session id → 直接父 Session id（null = 已知根）。
   // 只活在本进程里，上限 MAX_SESSION_PARENTS，先入先出淘汰（同 firstPrompts）。
   const sessionParents = new Map();
@@ -1058,6 +1109,10 @@ export function createWorkspaceNotifier({
       if (oldest === undefined) break;
       firstPrompts.delete(oldest);
     }
+    // 真正新记了一条才标脏 + 排程写：debounce 窗口内的多次记录合并为一次
+    // 全量原子落盘（快照读取器指向内存 Map，写盘时取当下值）。没有存档时
+    // 是 no-op，通知行为不变。
+    firstPromptStore?.markDirty();
   };
 
   // ---- 会话血缘（父/子/孙）----
@@ -1211,7 +1266,7 @@ export function createWorkspaceNotifier({
         label,
         title,
         sessionId: state.sessionId,
-        firstPrompt: firstPrompts.get(sessionId) ?? null,
+        firstPrompt: firstPromptOf(firstPrompts, sessionId, state.triggerKind),
         prompt: state.prompt,
         startedAt: state.startedAt,
         minutes,
@@ -1445,6 +1500,11 @@ export function createWorkspaceNotifier({
         workspace: sessionWorkspace(session),
         startedAt: Date.now(),
         prompt: null,
+        // 本回合第一条 user/message append 事件的来源 kind（无论 kind 是否
+        // 'user'、无论有无文本都记）：取不到 firstPrompt 存档时按它给自解释
+        // 兜底文案（firstPromptFallback），goal/schedule 等来源驱动的回合
+        // 不再显示无信息的「—」。
+        triggerKind: null,
         assistant: new AssistantTextAccumulator(),
         // 超时通知的性能字段（进程内事件累计，turn/end 随 state 一起消失）：
         // model 是最近一次 request/header 的调用配置（正在跑哪个模型），
@@ -1503,6 +1563,9 @@ export function createWorkspaceNotifier({
     if (event.type === 'user/message') {
       if (event.surfaceOp !== 'append') return;
       if (state.origin === 'unknown') state.origin = origin;
+      // 回合触发来源只认本回合第一条 append（后续消息不覆盖）：非 user 来源
+      // 与无文本消息也都要记，它们正是兜底文案的判定依据。
+      if (state.triggerKind === null) state.triggerKind = sourceKindOf(event);
       rememberFirstPrompt(sessionId, event);
       const prompt = promptTextOf(event);
       if (prompt) state.prompt = clip(prompt, MAX_PROMPT_LENGTH);
@@ -1538,7 +1601,7 @@ export function createWorkspaceNotifier({
       label,
       title,
       sessionId: state.sessionId,
-      firstPrompt: firstPrompts.get(state.sessionId) ?? null,
+      firstPrompt: firstPromptOf(firstPrompts, state.sessionId, state.triggerKind),
       prompt: state.prompt,
       startedAt: state.startedAt,
     };
@@ -1605,16 +1668,17 @@ export function createWorkspaceNotifier({
       }
       // 提问通知补齐与完成通知同口径的两类信息：工作区（与 completed 的
       // workspaceLabel 同一个函数、同一份 entries）与该会话第一条用户提示词
-      // （firstPrompts，本进程内存；重启后为空，由展示层兜底显示「—」）。
-      // 全部是只读内存取值，不抛错；interaction 为非对象时原样透传，投递
-      // 链路任何一步都不因这里的取值而失败。
+      // （firstPrompts，磁盘存档回填的内存 Map；仍取不到时按本回合的
+      // triggerKind 给自解释兜底文案，再没有才落到「—」）。全部是只读内存
+      // 取值，不抛错；interaction 为非对象时原样透传，投递链路任何一步都不
+      // 因这里的取值而失败。
       const enriched = interaction && typeof interaction === 'object'
         ? {
           ...interaction,
           questionNotice: {
             workspaceLabel: workspaceLabel(workspace, workspaceEntriesNow()),
             firstPrompt: typeof sessionId === 'string' && sessionId
-              ? firstPrompts.get(sessionId) ?? null
+              ? firstPromptOf(firstPrompts, sessionId, turns.get(sessionId)?.triggerKind)
               : null,
           },
         }
@@ -1636,6 +1700,10 @@ export function createWorkspaceNotifier({
       familyFired.clear();
       familyInflight.clear();
       sessionParents.clear();
+      // 首条提示词存档收尾：立即写掉 debounce 窗口内还没落盘的改动（返回其
+      // Promise，宿主若等待 effect 清理则写盘先于退出完成）。没有存档时保持
+      // 原有的同步收尾不变（返回 undefined）。
+      return firstPromptStore ? firstPromptStore.close() : undefined;
     },
     inputOrigin,
   });
@@ -1651,6 +1719,7 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
   notificationActions = null,
   notificationProviders = null,
   notificationProviderConfig = null,
+  firstPromptFile = null,
 } = {}) {
   if (typeof ctx?.on !== 'function') throw new TypeError('Workspace notifications require Host session events');
   // The rate/merge guard is shared with the host lifecycle (startup, shutdown,
@@ -1676,6 +1745,15 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
     // 发送前注入：进程内单例注册表（host 插件创建）+ 插件 config 的时限覆盖。
     notificationProviders,
     notificationProviderConfig,
+    // 首条提示词的跨进程存档：沿用本插件的档案目录惯例
+    // `<dshHome>/integrations/dsh-im/`（同 bot-sessions.json）。dshHome 解析
+    // 与 index.mjs 同口径，取 DSH_HOME 环境变量，缺省 ~/.dsh；调用方可用
+    // firstPromptFile 覆盖。存档只承载展示信息，加载/写入失败一律降级，
+    // 绝不影响通知链路。
+    firstPromptFile: firstPromptFile ?? join(
+      resolve(process.env.DSH_HOME ?? join(homedir(), '.dsh')),
+      'integrations', 'dsh-im', 'notification-first-prompts.json',
+    ),
   });
   const disposeEvent = ctx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session);
@@ -1688,8 +1766,12 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
     if (disposed) return;
     disposed = true;
     disposeEvent?.();
-    notifier.close();
+    // notifier.close() 现在可能携带首条提示词存档的最终落盘 Promise：返回它，
+    // 宿主若等待 effect 清理就能把 debounce 窗口内的改动写完再退出（无存档
+    // 时是 undefined，与历史行为一致）。guard 的释放不依赖它，先行执行。
+    const closing = notifier.close();
     if (guard === null) ownedGuard.dispose();
+    return closing;
   };
   if (typeof ctx.effect === 'function') {
     ctx.effect(() => close, 'dsh-im: Workspace notifier');
