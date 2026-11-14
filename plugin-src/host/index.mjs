@@ -240,11 +240,33 @@ export function createImHostPlugin(internals = {}) {
       // 重入保护（apply 内简单布尔）：任一路径 registered:true 后，inject 兜底
       // 与定时重试都不再重复注册。
       let summarySkillRegistered = false;
+      // 注册表来源：优先根上下文。dsh-skill 的 register() 用 this.ctx 的 scope
+      // 决定技能落在哪一层（scopeOf(ctx) 未定义 → 全局层；有 scope → 该层），
+      // 而 list() 只合并「全局层 + 读者自己的 scope 链」。5.8.31 的面包屑证明
+      // registered:true 但 listContainsSelf:false，剩下的两种可能正好对应这两点：
+      // ①注册进了非全局层；②list() 的实例不是全局视图。这里先把注册固定到
+      // ctx.root 的注册表上（scope 未定义 → 全局层），并用面包屑的 usedRoot /
+      // listNames 做决定性观测。
+      // usedRoot 判定口径：只有 root 存在、root !== ctx、且 root 的注册表真能
+      // register 时记 true；root === ctx（或取不到根注册表）时退回 ctx 自己的
+      // 反射层并记 false——此时「用根」与「用自己」是同一个对象，记 true 反而
+      // 会误导排查。
+      const resolveSkillRegistry = (skillCtx) => {
+        const skillRoot = skillCtx?.root;
+        const rootSkills = (skillRoot ?? skillCtx)?.reflect?.get?.('skills');
+        if (skillRoot && skillRoot !== skillCtx && typeof rootSkills?.register === 'function') {
+          return { registry: rootSkills, usedRoot: true };
+        }
+        return { registry: skillCtx?.reflect?.get?.('skills'), usedRoot: false };
+      };
       const startSummarySkill = (skillCtx, phase = 'apply-direct') => {
+        const { registry, usedRoot } = resolveSkillRegistry(skillCtx);
         const result = installCompletionSummarySkill(skillCtx, {
           logger,
           breadcrumbPath: summarySkillBreadcrumbPath,
           phase,
+          registry,
+          usedRoot,
         });
         if (result?.registered === true) summarySkillRegistered = true;
         if (typeof result?.dispose === 'function' && typeof skillCtx?.effect === 'function') {

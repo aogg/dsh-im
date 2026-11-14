@@ -57,11 +57,12 @@ export const COMPLETION_SUMMARY_SKILL = Object.freeze({
 // ---- 注册面包屑（纯观测通道）----
 // 进程 stdout 是容器管道、不可读，注册成败必须落成文件才能事后排查。每次注册
 // 尝试都把下面这个单对象 JSON 覆盖写到 breadcrumbPath：
-//   { at, phase, ok, registered, error, listContainsSelf }
+//   { at, phase, ok, registered, error, usedRoot, listContainsSelf, listNames }
 // phase 区分注册路径：'apply-direct'（apply 顶层直连）、'inject-deferred'
 // （inject 回调兜底）、'timer-retry'（定时兜底重试）。注册成功后异步补查
-// skills.list()，把 listContainsSelf 回写进同一文件（保留其余字段，仅更新
-// at 与 listContainsSelf）。
+// skills.list()，把 listContainsSelf 与 listNames（前 30 个技能名）回写进同一
+// 文件（保留其余字段，仅更新 at 与这两个观测字段）。usedRoot 标记本次注册用的
+// 注册表是否取自 ctx.root（由调用方判定并传入）。
 // 面包屑的任何读写失败一律静默降级（本任务明确要求）：它是纯观测通道，绝不
 // 允许影响技能注册本身；也不落日志——stdout 本就不可读，这正是本文件存在的
 // 原因。breadcrumbPath 未传时全部为空操作，既有调用方零影响。
@@ -80,6 +81,29 @@ function listContainsSelfIn(entries) {
     entry?.name === COMPLETION_SUMMARY_SKILL_NAME
     || entry?.id === COMPLETION_SUMMARY_SKILL_NAME
   ));
+}
+
+/**
+ * 取 skills.list() 返回里的技能名清单（前 30 个）。
+ *
+ * 5.8.31 的排查结论只剩两种可能：注册进了非全局层，或我们 list() 的那个实例
+ * 不是全局视图。要判定就必须知道「这个实例到底看得见哪些技能」，所以把目录
+ * 名清单一起落盘：若是作用域层问题，listNames 里会缺全局层技能；若是实例视图
+ * 问题，listNames 会是一份明显不是全局目录的短清单。
+ * 形状无法识别（不是数组、也没有 { skills: [...] }）时返回 null（未知，而非空清单）。
+ */
+function listSkillNamesIn(entries) {
+  const list = Array.isArray(entries)
+    ? entries
+    : (Array.isArray(entries?.skills) ? entries.skills : null);
+  if (!Array.isArray(list)) return null;
+  const names = [];
+  for (const entry of list) {
+    const entryName = entry?.name ?? entry?.id;
+    if (typeof entryName === 'string' && entryName.length > 0) names.push(entryName);
+    if (names.length >= 30) break;
+  }
+  return names;
 }
 
 /**
@@ -126,18 +150,31 @@ function createBreadcrumbWriter(breadcrumbPath) {
  * @param ctx - the plugin context carrying `reflect`（宿主服务反射层）。
  * @param options.logger - 日志器；缺省落到 console。
  * @param options.breadcrumbPath - 可选注册面包屑 JSON 文件路径（观测）：每次
- *   尝试覆盖写一条 `{ at, phase, ok, registered, error, listContainsSelf }`，
- *   注册成功后异步回查 skills.list() 补写 listContainsSelf；读写失败静默降级，
- *   绝不影响注册。
+ *   尝试覆盖写一条 `{ at, phase, ok, registered, error, usedRoot, listContainsSelf,
+ *   listNames }`，注册成功后异步回查 skills.list() 补写 listContainsSelf 与
+ *   listNames（前 30 个技能名）；读写失败静默降级，绝不影响注册。
  * @param options.phase - 可选面包屑 phase 标记：'apply-direct'（apply 顶层
  *   直连，默认）、'inject-deferred'（inject 回调兜底）、'timer-retry'（定时重试）。
- * @returns `{ ok, registered, dispose }`：dispose 为清理函数（服务缺失或注册
+ * @param options.registry - 可选 skills 服务对象（由调用方选定，例如优先取
+ *   ctx.root 的注册表）；不传则沿用 ctx.reflect.get('skills')。
+ * @param options.usedRoot - 面包屑字段：registry 是否取自 ctx.root 的注册表。
+ *   由调用方判定并传入（root 与 ctx 相同时调用方记 false）；缺省 false。
+ * @returns `{ ok, registered, dispose, usedRoot }`：dispose 为清理函数（服务缺失或注册
  *   失败时为 null），调用方在卸载时执行一次即可。
  */
-export function installCompletionSummarySkill(ctx, { logger, breadcrumbPath, phase = 'apply-direct' } = {}) {
+export function installCompletionSummarySkill(ctx, {
+  logger,
+  breadcrumbPath,
+  phase = 'apply-direct',
+  registry,
+  usedRoot = false,
+} = {}) {
   const log = logger ?? console;
   const breadcrumb = createBreadcrumbWriter(breadcrumbPath);
-  const skills = ctx?.reflect?.get?.('skills');
+  // 注册表来源：调用方显式传 registry 时用它（调用方可能取的是 ctx.root 的
+  // 注册表，见 index.mjs 的 usedRoot 判定），否则退回 ctx 自己的反射层。
+  const skills = registry ?? ctx?.reflect?.get?.('skills');
+  const registryFromRoot = usedRoot === true;
   if (typeof skills?.register !== 'function') {
     breadcrumb.write({
       at: new Date().toISOString(),
@@ -145,10 +182,12 @@ export function installCompletionSummarySkill(ctx, { logger, breadcrumbPath, pha
       ok: false,
       registered: false,
       error: 'skills service unavailable',
+      usedRoot: registryFromRoot,
       listContainsSelf: null,
+      listNames: null,
     });
     log.warn?.(`[dsh-im] skills service unavailable at activate, skip skill "${COMPLETION_SUMMARY_SKILL_NAME}" registration`);
-    return { ok: false, registered: false, dispose: null };
+    return { ok: false, registered: false, dispose: null, usedRoot: registryFromRoot };
   }
   let disposer = null;
   try {
@@ -163,10 +202,12 @@ export function installCompletionSummarySkill(ctx, { logger, breadcrumbPath, pha
       ok: false,
       registered: false,
       error: String(error?.message ?? error),
+      usedRoot: registryFromRoot,
       listContainsSelf: null,
+      listNames: null,
     });
     log.warn?.(`[dsh-im] skill "${COMPLETION_SUMMARY_SKILL_NAME}" register failed:`, error);
-    return { ok: false, registered: false, dispose: null };
+    return { ok: false, registered: false, dispose: null, usedRoot: registryFromRoot };
   }
   breadcrumb.write({
     at: new Date().toISOString(),
@@ -174,19 +215,25 @@ export function installCompletionSummarySkill(ctx, { logger, breadcrumbPath, pha
     ok: true,
     registered: true,
     error: null,
+    usedRoot: registryFromRoot,
     listContainsSelf: null,
+    listNames: null,
   });
   log.info?.('[dsh-im] skill "im-completion-summary" registered (model-only)');
   if (typeof skills.list === 'function') {
     // 注册成功后异步回查技能目录（list 是 async）：确认 runtime provider 注册
-    // 真的进入了宿主目录（listContainsSelf）。刻意不 await——不能阻塞本函数
-    // 返回注册结果；回查失败按任务要求静默吞掉，面包屑保持 listContainsSelf=null。
+    // 真的进入了宿主目录（listContainsSelf），并把该实例看得见的目录名清单
+    // （listNames）一并落盘——「已注册但不可见」时靠这两个字段判定是作用域层
+    // 问题还是 list() 实例视图问题。刻意不 await（不能阻塞本函数返回注册结果）；
+    // 回查失败按任务要求静默吞掉（本文件是纯观测通道），面包屑保持
+    // listContainsSelf/listNames = null。
     Promise.resolve()
       .then(() => skills.list())
       .then((entries) => {
         breadcrumb.update({
           at: new Date().toISOString(),
           listContainsSelf: listContainsSelfIn(entries),
+          listNames: listSkillNamesIn(entries),
         });
       })
       .catch(() => { /* 观测回查失败保持 null，不改盘不改状态 */ });
@@ -194,6 +241,7 @@ export function installCompletionSummarySkill(ctx, { logger, breadcrumbPath, pha
   return {
     ok: true,
     registered: true,
+    usedRoot: registryFromRoot,
     dispose: () => {
       // 卸载期清理失败只降级：registry 可能在宿主先一步卸载时已经清空同名条目。
       try { disposer?.(); } catch { /* teardown-only, already removed */ }
