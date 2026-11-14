@@ -69,6 +69,7 @@ import {
   DeliveryTargetSettingsPage,
 } from './delivery-settings.js';
 import { BotSessionsPanel, RunningSessionsPanel, BOT_SESSIONS_RPC_CHANNEL } from './bot-sessions-panel.js';
+import { BotPromptsPanel, PROMPTS_RPC_CHANNEL } from './bot-prompts-panel.js';
 import { createSessionOpener } from './session-jump.js';
 import {
   GLOBAL_SETTINGS_RPC_CHANNEL,
@@ -124,6 +125,7 @@ const VIEWS = Object.freeze([
   Object.freeze({ key: 'bots', label: '机器人' }),
   Object.freeze({ key: 'sessions', label: '会话列表' }),
   Object.freeze({ key: 'running', label: '运行中' }),
+  Object.freeze({ key: 'prompts', label: '提示词' }),
 ]);
 
 function WeixinLogo() {
@@ -245,6 +247,7 @@ export function IMSettingsTab({
   deliveryRpcCall,
   globalSettingsRpcCall,
   botSessionsRpcCall,
+  promptsRpcCall,
   openBotSession,
   workspaceDirectoryPicker,
   preferredSectionId,
@@ -300,6 +303,7 @@ export function IMSettingsTab({
     deliveryRpcCall,
     globalSettingsRpcCall,
     botSessionsRpcCall,
+    promptsRpcCall,
     imessageRpcCall,
     emailRpcCall,
     matrixRpcCall,
@@ -312,6 +316,7 @@ export function IMSettingsTab({
     discordRpcCall,
     deliveryRpcCall,
     botSessionsRpcCall,
+    promptsRpcCall,
     feishuRpcCall,
     globalSettingsRpcCall,
     imessageRpcCall,
@@ -429,7 +434,13 @@ export function IMSettingsTab({
           role: 'tabpanel',
           'aria-labelledby': 'dim-im-view-running',
         }, h(RunningSessionsPanel, { rpcCall: rpcCalls.botSessionsRpcCall, openSession: openBotSession }))
-        : h('div', {
+        : view === 'prompts'
+          ? h('div', {
+            id: 'dim-im-view-panel-prompts',
+            role: 'tabpanel',
+            'aria-labelledby': 'dim-im-view-prompts',
+          }, h(BotPromptsPanel, { rpcCall: rpcCalls.promptsRpcCall }))
+          : h('div', {
         id: 'dim-im-view-panel-bots',
         className: 'dim-layout',
         role: 'tabpanel',
@@ -612,6 +623,8 @@ export function apply(ctx) {
     managementRpc(ctx.connection, DELIVERY_RPC_CHANNEL, endpoint, payload, signal);
   const botSessionsRpcCall = (endpoint, payload, signal) =>
     managementRpc(ctx.connection, BOT_SESSIONS_RPC_CHANNEL, endpoint, payload, signal);
+  const promptsRpcCall = (endpoint, payload, signal) =>
+    managementRpc(ctx.connection, PROMPTS_RPC_CHANNEL, endpoint, payload, signal);
   const globalSettingsRpcCall = (endpoint, payload, signal) =>
     managementRpc(ctx.connection, Object.values(SIDEBAR_SETTINGS_ENDPOINTS).includes(endpoint)
       ? SIDEBAR_SETTINGS_RPC_CHANNEL : GLOBAL_SETTINGS_RPC_CHANNEL, endpoint, payload, signal);
@@ -640,6 +653,7 @@ export function apply(ctx) {
     updateRpcCall,
     deliveryRpcCall,
     botSessionsRpcCall,
+    promptsRpcCall,
     openBotSession,
     globalSettingsRpcCall,
     workspaceDirectoryPicker,

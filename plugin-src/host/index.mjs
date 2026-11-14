@@ -33,6 +33,8 @@ import { createNotificationGuard } from './notification-guards.mjs';
 import { installSessionTitlePrefix } from './session-title-prefix.mjs';
 import { installBotSessionRegistry } from './bot-session-registry.mjs';
 import { installBotSessionsRpc } from './bot-sessions-rpc.mjs';
+import { installCompletionSummarySkill } from './completion-summary-skill.mjs';
+import { installPromptsRpc } from './prompts-rpc.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
 import { createNotificationActionProviders } from './notification-action-providers.mjs';
 import { createNotificationProviders } from './notification-providers.mjs';
@@ -68,6 +70,7 @@ export function createImHostPlugin(internals = {}) {
   const startInjectedContext = internals.installInjectedContext ?? installInjectedContext;
   const startDelivery = internals.installDeliveryRpc ?? installDeliveryRpc;
   const startBotSessions = internals.installBotSessionsRpc ?? installBotSessionsRpc;
+  const startPrompts = internals.installPromptsRpc ?? installPromptsRpc;
   const startDeliveryHttp = internals.installDeliveryHttp ?? installDeliveryHttp;
   const startSessionSync = internals.installSessionSyncCoordinator
     ?? installSessionSyncCoordinator;
@@ -370,6 +373,22 @@ export function createImHostPlugin(internals = {}) {
       installOutboundArtifactTool(ctx);
       installGroupHistoryTools(ctx);
     }
+    // 会话完成总结技能（runtime、仅模型可见）：注册进宿主 SkillRegistry。
+    // skills 服务与上面的工具服务同一批就绪，走同一套 inject 注入形态；服务
+    // 缺失或同名重复注册时安装器内部降级为 warn 日志，不打断渠道激活。注册
+    // 返回的 disposer 不随本插件 ctx 自动失效，由安装器返回的 dispose 挂回
+    // 宿主 effect，卸载时显式清理（同 dsh-resume-on-restart 的挂法）。
+    const startSummarySkill = (skillCtx) => {
+      const result = installCompletionSummarySkill(skillCtx, { logger });
+      if (typeof result?.dispose === 'function' && typeof skillCtx?.effect === 'function') {
+        skillCtx.effect(result.dispose, 'dsh-im-host: completion summary skill');
+      }
+    };
+    if (typeof ctx?.inject === 'function') {
+      ctx.inject(['skills'], startSummarySkill);
+    } else {
+      startSummarySkill(ctx);
+    }
     try {
       startInjectedContext(ctx, { logger });
     } catch (error) {
@@ -422,6 +441,14 @@ export function createImHostPlugin(internals = {}) {
         startBotSessions(ctx, { authority: config.rpcAuthority, registry: botSessionRegistry });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate bot session listing; continuing with channels', error);
+      }
+      try {
+        // The prompts page shows the completion-summary skill and the model
+        // tools it relies on; it reads the live skill registration plus the
+        // pure tool metadata, so it needs no other service to be up.
+        startPrompts(ctx, { authority: config.rpcAuthority, logger });
+      } catch (error) {
+        logger.error?.('[dsh-im] failed to activate the prompts panel RPC; continuing with channels', error);
       }
     }
     const failures = [];

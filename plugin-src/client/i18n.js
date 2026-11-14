@@ -1414,6 +1414,7 @@ const EN = Object.freeze({
   '未命名会话': 'Untitled session',
   '运行中': 'Running',
   '提问中': 'Awaiting answer',
+  '异常·疑似超时': 'Stale·likely timed out',
   '暂无运行中的会话': 'No running sessions',
   '机器人正在运行的会话，每 5 秒自动刷新；等你回答的会话标注为「提问中」。': 'Bot sessions still in progress, refreshed automatically every 5 seconds; a session waiting for your answer is marked "Awaiting answer".',
   '点击打开会话': 'Click to open the session',
@@ -1421,6 +1422,28 @@ const EN = Object.freeze({
   '{count} 个会话': '{count} sessions',
   '腾讯 Agent 邮箱需要微信扫码授权。点下面的按钮生成授权链接，在打开的页面里用微信扫码登录并确认。': 'The Tencent Agent mailbox authorizes with a WeChat QR code. Generate an authorization link, then scan it with WeChat on the page that opens and confirm.',
   '请求失败': 'The request failed',
+
+  // Prompts tab: the completion-summary skill and the model tools it may call.
+  '提示词': 'Prompts',
+  '会话完成总结技能与模型工具的定义（只读）。': 'Definitions of the completion-summary skill and the model tools it may call (read-only).',
+  '正在读取技能定义…': 'Loading skill definitions…',
+  '无法读取技能定义，请稍后重试。': 'Could not load the skill definitions. Try again later.',
+  '技能定义暂不可用。': 'Skill definitions are unavailable.',
+  '模型可调用工具': 'Model-callable tools',
+  '模型可调用': 'Model-callable',
+  '界面隐藏': 'Hidden from UI',
+  '来源': 'Source',
+  '描述': 'Description',
+  '何时使用': 'When to use',
+  '正文': 'Content',
+  '参数': 'Parameter',
+  '类型': 'Type',
+  '必填': 'Required',
+  '说明': 'Notes',
+  '是': 'Yes',
+  '否': 'No',
+  '无参数': 'No parameters',
+  '可选值：{values}': 'Values: {values}',
 });
 
 export const en = EN;

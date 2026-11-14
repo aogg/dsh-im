@@ -637,6 +637,30 @@ export class OutboundArtifactRegistry {
 export const outboundArtifactRegistry = new OutboundArtifactRegistry();
 
 /**
+ * Pure metadata of the outbound artifact tool — the name, description and
+ * parameter schema exactly as the model sees them. createOutboundArtifactTool
+ * spreads it into the executable definition, and the prompts management RPC
+ * reads it for the settings page, so the two can never drift apart.
+ */
+export function outboundArtifactToolMeta() {
+  return {
+    name: OUTBOUND_ARTIFACT_TOOL,
+    description: 'Register a readable file or generated image for delivery through the current IM conversation after this turn. Requires an active IM delivery consumer; in Web, Desktop, or CLI conversations use the host present tool if available. Existing and newly created files are both valid. Success means queued, not sent; do not claim the user has received the file.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        path: {
+          type: 'string',
+          description: 'Absolute path, or a path relative to the current workspace.',
+        },
+      },
+      required: ['path'],
+    },
+  };
+}
+
+/**
  * Build a two-phase tool: execute stages a file; the authoritative tools/result
  * observer commits only a successful native call or successful Code Mode parent.
  */
@@ -652,19 +676,7 @@ export function createOutboundArtifactTool({ registry = outboundArtifactRegistry
     pending.artifacts.push(artifact);
   };
   const definition = Object.freeze({
-    name: OUTBOUND_ARTIFACT_TOOL,
-    description: 'Register a readable file or generated image for delivery through the current IM conversation after this turn. Requires an active IM delivery consumer; in Web, Desktop, or CLI conversations use the host present tool if available. Existing and newly created files are both valid. Success means queued, not sent; do not claim the user has received the file.',
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        path: {
-          type: 'string',
-          description: 'Absolute path, or a path relative to the current workspace.',
-        },
-      },
-      required: ['path'],
-    },
+    ...outboundArtifactToolMeta(),
     output: {
       schema: {
         type: 'object',

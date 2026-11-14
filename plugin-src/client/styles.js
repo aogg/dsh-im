@@ -791,6 +791,33 @@ const CSS = String.raw`
 .dim-botSessionGroupRunning .dim-botSessionGroupHead { background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 5%, var(--dsw-alias-bg-layer-2, #f7f8fa)); box-shadow: inset 3px 0 0 var(--dsw-alias-state-success-primary, #20a162); }
 .dim-botSessionGroupRunning .dim-botSessionGroupIcon { color: var(--dsw-alias-state-success-primary, #20a162); background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 11%, transparent); }
 .dim-botSessionGroupRunning .dim-botSessionGroupCount { color: var(--dsw-alias-state-success-primary, #20a162); background: color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 12%, transparent); }
+/* Prompts tab: the completion-summary skill card and the model-tool cards
+   (read-only definitions; the page frame reuses the bot-session page styles). */
+.dim-botPromptsPage { min-width: 0; display: grid; gap: 16px; }
+.dim-botPromptsCardHead { padding: 12px 16px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); background: color-mix(in srgb, var(--dim-blue) 4%, var(--dsw-alias-bg-layer-2, #f7f8fa)); box-shadow: inset 3px 0 0 var(--dim-blue); }
+.dim-botPromptsSkillName { display: block; min-width: 0; overflow: hidden; color: var(--dsw-alias-label-primary, #1f2329); font-size: 14px; line-height: 20px; font-weight: 650; }
+.dim-botPromptsSkillName code { font: 13px/20px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.dim-botPromptsBadges { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.dim-botPromptsBadge { display: inline-flex; align-items: center; gap: 4px; padding: 2px 9px; border-radius: 999px; color: var(--dim-blue); background: var(--dim-blue-soft); font-size: 11px; line-height: 17px; font-weight: 600; white-space: nowrap; }
+.dim-botPromptsBadge[data-tone="quiet"] { color: var(--dsw-alias-label-secondary, #646a73); background: var(--dsw-alias-bg-layer-2, #f7f8fa); }
+.dim-botPromptsBadge code { color: inherit; font: 11px/17px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.dim-botPromptsBody { display: grid; gap: 10px; padding: 12px 16px 16px; }
+.dim-botPromptsRow { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 10px; align-items: start; }
+.dim-botPromptsLabel { padding-top: 1px; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 12px; line-height: 20px; white-space: nowrap; }
+.dim-botPromptsText { min-width: 0; margin: 0; color: var(--dsw-alias-label-primary, #1f2329); font-size: 13px; line-height: 20px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dim-botPromptsContent { margin: 0; max-height: 420px; overflow: auto; padding: 10px 12px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 10px; background: var(--dsw-alias-bg-layer-2, #f7f8fa); color: var(--dsw-alias-label-primary, #1f2329); font: 12px/19px ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dim-botPromptsToolsSection { min-width: 0; display: grid; gap: 10px; }
+.dim-botPromptsSectionTitle { margin: 0; color: var(--dsw-alias-label-secondary, #646a73); font-size: 12px; line-height: 18px; font-weight: 650; }
+.dim-botPromptsTools { min-width: 0; display: grid; gap: 12px; }
+.dim-botPromptsTable { width: 100%; border-collapse: collapse; font-size: 12px; line-height: 18px; }
+.dim-botPromptsTable th { padding: 6px 10px; border-bottom: 1px solid var(--dsw-alias-border-l2, #e5e6eb); color: var(--dsw-alias-label-secondary, #646a73); font-weight: 600; text-align: left; white-space: nowrap; }
+.dim-botPromptsTable td { padding: 6px 10px; border-bottom: 1px solid var(--dsw-alias-border-l1, #eef0f3); color: var(--dsw-alias-label-primary, #1f2329); vertical-align: top; overflow-wrap: anywhere; }
+.dim-botPromptsTable tr:last-child td { border-bottom: none; }
+.dim-botPromptsTable code { color: var(--dim-blue); font: 11px/16px ui-monospace, SFMono-Regular, Menlo, monospace; }
+.dim-botPromptsEnum { display: block; margin-top: 2px; color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-botPromptsRequired { color: var(--dsw-alias-state-error-primary, #d54941); font-weight: 600; }
+.dim-botPromptsOptional { color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-botPromptsEmpty { padding: 10px 16px; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 12px; line-height: 18px; }
 .dim-groupHistoryControl { width: 104px; }
 .dim-groupHistoryInput { box-sizing: border-box; width: 100%; appearance: textfield; }
 .dim-groupHistoryInput::-webkit-inner-spin-button, .dim-groupHistoryInput::-webkit-outer-spin-button { margin: 0; appearance: none; }
