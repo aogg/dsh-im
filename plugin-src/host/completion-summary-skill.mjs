@@ -9,6 +9,9 @@
  * 会直接报错。
  */
 
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname } from 'node:path';
+
 export const COMPLETION_SUMMARY_SKILL_NAME = 'im-completion-summary';
 
 const SKILL_CONTENT = [
@@ -51,6 +54,67 @@ export const COMPLETION_SUMMARY_SKILL = Object.freeze({
   content: SKILL_CONTENT,
 });
 
+// ---- 注册面包屑（纯观测通道）----
+// 进程 stdout 是容器管道、不可读，注册成败必须落成文件才能事后排查。每次注册
+// 尝试都把下面这个单对象 JSON 覆盖写到 breadcrumbPath：
+//   { at, phase, ok, registered, error, listContainsSelf }
+// phase 区分注册路径：'apply-direct'（apply 顶层直连）、'inject-deferred'
+// （inject 回调兜底）、'timer-retry'（定时兜底重试）。注册成功后异步补查
+// skills.list()，把 listContainsSelf 回写进同一文件（保留其余字段，仅更新
+// at 与 listContainsSelf）。
+// 面包屑的任何读写失败一律静默降级（本任务明确要求）：它是纯观测通道，绝不
+// 允许影响技能注册本身；也不落日志——stdout 本就不可读，这正是本文件存在的
+// 原因。breadcrumbPath 未传时全部为空操作，既有调用方零影响。
+
+/**
+ * 判定 skills.list() 的返回里是否包含本技能名。
+ * 宿主 dsh-skill 的 list() 返回排序后的技能摘要数组（元素含 name）；这里额外
+ * 兼容 { skills: [...] } 包裹形状。形状无法识别时返回 null（未知，而非误报）。
+ */
+function listContainsSelfIn(entries) {
+  const list = Array.isArray(entries)
+    ? entries
+    : (Array.isArray(entries?.skills) ? entries.skills : null);
+  if (!Array.isArray(list)) return null;
+  return list.some((entry) => (
+    entry?.name === COMPLETION_SUMMARY_SKILL_NAME
+    || entry?.id === COMPLETION_SUMMARY_SKILL_NAME
+  ));
+}
+
+/**
+ * 创建面包屑写入器：write 覆盖写整条记录；update 在保留原字段的前提下只更新
+ * 给定键（合并基准优先用本进程刚写过的内存副本，其次读盘上现有内容）。
+ */
+function createBreadcrumbWriter(breadcrumbPath) {
+  if (typeof breadcrumbPath !== 'string' || breadcrumbPath.length === 0) {
+    return { write: () => {}, update: () => {} };
+  }
+  let last = null;
+  const write = (record) => {
+    // 写失败静默降级：面包屑是纯观测通道，不能影响技能注册（任务明确要求），
+    // 且 stdout 不可读所以也不落日志。
+    try {
+      mkdirSync(dirname(breadcrumbPath), { recursive: true });
+      writeFileSync(breadcrumbPath, `${JSON.stringify(record, null, 2)}\n`, 'utf8');
+      last = record;
+    } catch { /* 观测通道失败静默降级，见上 */ }
+  };
+  const update = (patch) => {
+    let base = last;
+    if (!base || typeof base !== 'object' || Array.isArray(base)) {
+      try {
+        base = JSON.parse(readFileSync(breadcrumbPath, 'utf8'));
+      } catch {
+        base = {}; // 盘上读不到（首写也失败过）就从空对象起，只保住本次 patch
+      }
+    }
+    if (!base || typeof base !== 'object' || Array.isArray(base)) base = {};
+    write({ ...base, ...patch });
+  };
+  return { write, update };
+}
+
 /**
  * Register the completion-summary skill into the host SkillRegistry.
  *
@@ -61,13 +125,28 @@ export const COMPLETION_SUMMARY_SKILL = Object.freeze({
  *
  * @param ctx - the plugin context carrying `reflect`（宿主服务反射层）。
  * @param options.logger - 日志器；缺省落到 console。
+ * @param options.breadcrumbPath - 可选注册面包屑 JSON 文件路径（观测）：每次
+ *   尝试覆盖写一条 `{ at, phase, ok, registered, error, listContainsSelf }`，
+ *   注册成功后异步回查 skills.list() 补写 listContainsSelf；读写失败静默降级，
+ *   绝不影响注册。
+ * @param options.phase - 可选面包屑 phase 标记：'apply-direct'（apply 顶层
+ *   直连，默认）、'inject-deferred'（inject 回调兜底）、'timer-retry'（定时重试）。
  * @returns `{ ok, registered, dispose }`：dispose 为清理函数（服务缺失或注册
  *   失败时为 null），调用方在卸载时执行一次即可。
  */
-export function installCompletionSummarySkill(ctx, { logger } = {}) {
+export function installCompletionSummarySkill(ctx, { logger, breadcrumbPath, phase = 'apply-direct' } = {}) {
   const log = logger ?? console;
+  const breadcrumb = createBreadcrumbWriter(breadcrumbPath);
   const skills = ctx?.reflect?.get?.('skills');
   if (typeof skills?.register !== 'function') {
+    breadcrumb.write({
+      at: new Date().toISOString(),
+      phase,
+      ok: false,
+      registered: false,
+      error: 'skills service unavailable',
+      listContainsSelf: null,
+    });
     log.warn?.(`[dsh-im] skills service unavailable at activate, skip skill "${COMPLETION_SUMMARY_SKILL_NAME}" registration`);
     return { ok: false, registered: false, dispose: null };
   }
@@ -78,10 +157,40 @@ export function installCompletionSummarySkill(ctx, { logger } = {}) {
     // dsh-skill 对同一层里的同名 runtime 技能按 first-wins 处理：宿主自己只
     // 告警不抛错；这里把任何 register 抛错（含 already-registered 类）降级为
     // warn 日志，避免技能注册失败打断渠道激活。失败原因必须留在日志里。
+    breadcrumb.write({
+      at: new Date().toISOString(),
+      phase,
+      ok: false,
+      registered: false,
+      error: String(error?.message ?? error),
+      listContainsSelf: null,
+    });
     log.warn?.(`[dsh-im] skill "${COMPLETION_SUMMARY_SKILL_NAME}" register failed:`, error);
     return { ok: false, registered: false, dispose: null };
   }
+  breadcrumb.write({
+    at: new Date().toISOString(),
+    phase,
+    ok: true,
+    registered: true,
+    error: null,
+    listContainsSelf: null,
+  });
   log.info?.('[dsh-im] skill "im-completion-summary" registered (model-only)');
+  if (typeof skills.list === 'function') {
+    // 注册成功后异步回查技能目录（list 是 async）：确认 runtime provider 注册
+    // 真的进入了宿主目录（listContainsSelf）。刻意不 await——不能阻塞本函数
+    // 返回注册结果；回查失败按任务要求静默吞掉，面包屑保持 listContainsSelf=null。
+    Promise.resolve()
+      .then(() => skills.list())
+      .then((entries) => {
+        breadcrumb.update({
+          at: new Date().toISOString(),
+          listContainsSelf: listContainsSelfIn(entries),
+        });
+      })
+      .catch(() => { /* 观测回查失败保持 null，不改盘不改状态 */ });
+  }
   return {
     ok: true,
     registered: true,

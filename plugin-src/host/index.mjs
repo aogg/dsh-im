@@ -230,17 +230,57 @@ export function createImHostPlugin(internals = {}) {
       // ok:false）且 inject 可用时再兜底 inject(['skills']) 一次。两条路径都把
       // 返回的 dispose 挂回 effect 清理（直连路径立即挂，兜底路径在回调内挂），
       // 且直连成功就不再兜底，保证全程只注册一次。
-      const startSummarySkill = (skillCtx) => {
-        const result = installCompletionSummarySkill(skillCtx, { logger });
+      // 观测加固：进程 stdout 是容器管道、不可读，注册成败改为落面包屑 JSON
+      // 文件（integrations/dsh-im/completion-summary-skill.json，dshHome 解析
+      // 与下面 bot-sessions.json 同口径），phase 区分直连/兜底/定时三条路径。
+      const summarySkillBreadcrumbPath = join(
+        resolve(config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')),
+        'integrations', 'dsh-im', 'completion-summary-skill.json',
+      );
+      // 重入保护（apply 内简单布尔）：任一路径 registered:true 后，inject 兜底
+      // 与定时重试都不再重复注册。
+      let summarySkillRegistered = false;
+      const startSummarySkill = (skillCtx, phase = 'apply-direct') => {
+        const result = installCompletionSummarySkill(skillCtx, {
+          logger,
+          breadcrumbPath: summarySkillBreadcrumbPath,
+          phase,
+        });
+        if (result?.registered === true) summarySkillRegistered = true;
         if (typeof result?.dispose === 'function' && typeof skillCtx?.effect === 'function') {
           skillCtx.effect(result.dispose, 'dsh-im-host: completion summary skill');
         }
         return result;
       };
-      const summarySkill = startSummarySkill(ctx);
-      if (summarySkill?.ok !== true && typeof ctx?.inject === 'function') {
-        logger.info?.('[dsh-im] skills service not ready at apply, defer skill "im-completion-summary" registration to ctx.inject(["skills"])');
-        ctx.inject(['skills'], startSummarySkill);
+      const summarySkill = startSummarySkill(ctx, 'apply-direct');
+      if (summarySkill?.ok !== true) {
+        if (typeof ctx?.inject === 'function') {
+          logger.info?.('[dsh-im] skills service not ready at apply, defer skill "im-completion-summary" registration to ctx.inject(["skills"])');
+          ctx.inject(['skills'], (skillsCtx) => startSummarySkill(skillsCtx, 'inject-deferred'));
+        }
+        // 定时兜底重试：直连失败后约 3 秒、10 秒各再试一次（防宿主 skills 服务
+        // 就绪时序问题），phase 记 'timer-retry'。定时能力优先 ctx.timer.timeout
+        // （timer 服务：timeout(callback, delay) 返回 disposer，内部本身走
+        // effect 随上下文清理）；没有 timer 服务时若 ctx.effect 可用则用裸
+        // setTimeout，并把 clear 挂进 effect 清理，两者都没有就放弃重试。
+        // 每次触发前先查重入布尔：已注册成功（含 inject 兜底先到）就不再重复。
+        for (const retryDelayMs of [3000, 10000]) {
+          const retryOnTimer = () => {
+            if (summarySkillRegistered) return;
+            logger.info?.(`[dsh-im] timer fallback retry for skill "im-completion-summary" registration (+${retryDelayMs}ms)`);
+            startSummarySkill(ctx, 'timer-retry');
+          };
+          let cancelRetryTimer = null;
+          if (typeof ctx?.timer?.timeout === 'function') {
+            cancelRetryTimer = ctx.timer.timeout(retryOnTimer, retryDelayMs);
+          } else if (typeof ctx?.effect === 'function') {
+            const retryHandle = setTimeout(retryOnTimer, retryDelayMs);
+            cancelRetryTimer = () => clearTimeout(retryHandle);
+          }
+          if (cancelRetryTimer && typeof ctx?.effect === 'function') {
+            ctx.effect(cancelRetryTimer, 'dsh-im-host: completion summary skill retry timer');
+          }
+        }
       }
       // The notification infrastructure must never wait behind the channel
       // startup join: activateChannels reaches the ctx.on block only after
