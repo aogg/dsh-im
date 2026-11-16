@@ -77,7 +77,7 @@ test('a missing skills service degrades to ok:false without throwing', () => {
     const logger = fakeLogger();
     let result;
     assert.doesNotThrow(() => { result = installCompletionSummarySkill(ctx, { logger }); });
-    assert.deepEqual(result, { ok: false, registered: false, dispose: null });
+    assert.deepEqual(result, { ok: false, registered: false, dispose: null, usedRoot: false });
     assert.ok(logger.entries.some((entry) => entry.level === 'warn'), 'the skip is logged');
   }
 });
@@ -88,7 +88,7 @@ test('a throwing register degrades to ok:false and logs the original cause', () 
   const ctx = { reflect: { get: () => ({ register: () => { throw failure; } }) } };
   let result;
   assert.doesNotThrow(() => { result = installCompletionSummarySkill(ctx, { logger }); });
-  assert.deepEqual(result, { ok: false, registered: false, dispose: null });
+  assert.deepEqual(result, { ok: false, registered: false, dispose: null, usedRoot: false });
   const warn = logger.entries.find((entry) => entry.level === 'warn');
   assert.ok(warn, 'the failure is logged, not swallowed silently');
   assert.ok(warn.args.includes(failure), 'the logged cause is the original error');
