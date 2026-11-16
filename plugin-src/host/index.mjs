@@ -305,11 +305,16 @@ export function createImHostPlugin(internals = {}) {
           ctx.inject(['skills'], (skillsCtx) => startSummarySkill(skillsCtx, 'inject-deferred'));
         }
         // 定时兜底重试：直连失败后约 3 秒、10 秒各再试一次（防宿主 skills 服务
-        // 就绪时序问题），phase 记 'timer-retry'。定时能力优先 ctx.timer.timeout
-        // （timer 服务：timeout(callback, delay) 返回 disposer，内部本身走
-        // effect 随上下文清理）；没有 timer 服务时若 ctx.effect 可用则用裸
-        // setTimeout，并把 clear 挂进 effect 清理，两者都没有就放弃重试。
+        // 就绪时序问题），phase 记 'timer-retry'。定时能力优先 timer 服务的
+        // timeout(callback, delay)（返回 disposer，内部本身走 effect 随上下文
+        // 清理）；没有 timer 服务时若 ctx.effect 可用则用裸 setTimeout，并把
+        // clear 挂进 effect 清理，两者都没有就放弃重试。
+        // timer 必须经 ctx.reflect.get 探测：直接读 ctx.timer 在没声明 inject
+        // 的上下文（裸宿主夹具、只要 skills 的最小宿主）里会被 Context 代理抛
+        // 「cannot get property "timer" without inject」，把整条 apply 打断，
+        // 下面这条「没有 timer 服务就退化」的兜底也就永远走不到。
         // 每次触发前先查重入布尔：已注册成功（含 inject 兜底先到）就不再重复。
+        const timerService = ctx?.reflect?.get?.('timer');
         for (const retryDelayMs of [3000, 10000]) {
           const retryOnTimer = () => {
             if (summarySkillRegistered) return;
@@ -317,8 +322,8 @@ export function createImHostPlugin(internals = {}) {
             startSummarySkill(ctx, 'timer-retry');
           };
           let cancelRetryTimer = null;
-          if (typeof ctx?.timer?.timeout === 'function') {
-            cancelRetryTimer = ctx.timer.timeout(retryOnTimer, retryDelayMs);
+          if (typeof timerService?.timeout === 'function') {
+            cancelRetryTimer = timerService.timeout(retryOnTimer, retryDelayMs);
           } else if (typeof ctx?.effect === 'function') {
             const retryHandle = setTimeout(retryOnTimer, retryDelayMs);
             cancelRetryTimer = () => clearTimeout(retryHandle);
