@@ -183,13 +183,17 @@ export default {
   '操作处理失败，请稍后重试。': 'Не удалось обработать действие. Попробуйте позже.',
   '只有机器人所有者可以执行这个操作。': 'Это действие может выполнить только владелец бота.',
   '已执行。': 'Выполнено.',
+  // 「复制会话ID」按压后补发裸会话 ID 文本时的 toast 提示。
+  '已发送会话ID': 'ID сессии отправлен.',
   '操作未能完成，请稍后重试。': 'Действие не выполнено. Попробуйте позже.',
   '✅ 操作已完成。': '✅ Действие выполнено.',
   '操作：{actions}': 'Действия: {actions}',
   '也可以直接回复「继续」或「重试」。':
     'Также можно просто ответить «Продолжить» или «Повторить».',
   // workspace-notifier.mjs — built-in notification action button labels (phase 2).
-  // 「继续」 already ships with the feishu area, so it is reused, not repeated.
+  // The completed notice dropped its 「继续」 button; the label itself still
+  // ships with the feishu area, so it is reused, not repeated.
+  '复制会话ID': 'Скопировать ID сессии',
   '打开会话': 'Открыть сессию',
   '状态': 'Статус',
   '重试任务': 'Повторить задачу',

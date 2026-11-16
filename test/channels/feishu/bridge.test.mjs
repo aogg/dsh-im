@@ -15055,6 +15055,47 @@ test('a Feishu notification card press reaches the provider once and patches the
   assert.equal(handled.length, 1);
 });
 
+test('a Feishu 复制会话ID press replies a bare session id text and keeps the keyboard', async () => {
+  const sends = [];
+  const patches = [];
+  const handled = [];
+  const bridge = notificationBridge({ sends, patches, handled });
+  await bridge.sendProactiveCard(FEISHU_NOTICE_TARGET, {
+    text: '✅ 任务完成\nSession ID：session-1',
+    actions: {
+      notificationId: 'notice-feishu-copy',
+      sessionId: 'session-1',
+      buttons: [
+        { id: 'copy-session-id', label: '复制会话ID', style: 'secondary', kind: 'command', once: false, command: 'copy-session-id' },
+        { id: 'status', label: '状态', style: 'secondary', kind: 'command', once: false, command: 'status' },
+      ],
+    },
+  }, {});
+  const content = sends[0].content;
+
+  const encoded = callbackAction(
+    buttonsFromCard(content).find((button) => callbackAction(button)?.endsWith('|copy-session-id')),
+  );
+  assert.ok(encoded, 'the copy button is rendered with an nx1 value');
+  const response = await bridge.onCardAction(cardActionEvent('om_card_1', encoded, 'ou_owner', content));
+
+  // The answer is a plain text message carrying the bare id and nothing else,
+  // plus the toast; the card itself is untouched and stays pressable. Feishu
+  // renders msg_type=text verbatim, so any marker here would be copied too.
+  assert.deepEqual(response, { toast: { type: 'info', content: '已发送会话ID' } });
+  assert.equal(sends.length, 2);
+  assert.equal(sends[1].msgType, 'text');
+  const reply = JSON.parse(sends[1].content).text;
+  assert.equal(reply, 'session-1');
+  assert.equal(patches.length, 0, 'no keyboard retirement on a reply-type press');
+  assert.equal(handled.length, 0, 'no provider is involved');
+
+  // Re-pressable: a second press replies again.
+  await bridge.onCardAction(cardActionEvent('om_card_1', encoded, 'ou_owner', content));
+  assert.equal(sends.length, 3);
+  assert.equal(JSON.parse(sends[2].content).text, 'session-1');
+});
+
 test('a Feishu notification card press from an unallowed sender is ignored before the claim', async () => {
   const sends = [];
   const patches = [];

@@ -24,6 +24,7 @@ import {
   notificationActionFallbackLine,
   normalizeNotificationActions,
   notificationCommandText,
+  notificationSessionIdReplyText,
   notificationPressFailureText,
   parseNotificationActionPress,
 } from '../../../src/channels/shared/notification-actions.mjs';
@@ -295,11 +296,15 @@ test('command buttons only accept keys from the whitelist, never command text', 
       `command rejected: ${JSON.stringify(command)}`,
     );
   }
-  // open-session is the only key with a parameter, and the parameter is never
+  // open-session / copy-session-id carry the parameter, and it is never
   // taken from callback data.
   assert.throws(
     () => normalize([button({ id: 'open', command: 'open-session' })]),
     rejectsCode('action-invalid', /needs a valid sessionId/u),
+  );
+  assert.throws(
+    () => normalize([button({ id: 'copy', label: '复制会话ID', command: 'copy-session-id' })]),
+    rejectsCode('action-invalid', /needs a valid sessionId for copy-session-id/u),
   );
   assert.throws(
     () => normalizeNotificationActions({
@@ -308,6 +313,10 @@ test('command buttons only accept keys from the whitelist, never command text', 
     }),
     rejectsCode('action-invalid', /actions.sessionId is invalid/u),
   );
+  const copy = normalize([button({ id: 'copy', label: '复制会话ID', style: 'secondary', command: 'copy-session-id' })], {
+    sessionId: SESSION_ID,
+  });
+  assert.equal(copy.buttons[0].command, 'copy-session-id', 'a valid sessionId lets the copy button through');
 });
 
 test('style, kind, once, confirm and unknown fields are each rejected', () => {
@@ -453,8 +462,23 @@ test('command keys map to the exact whitelisted command text', () => {
     notificationCommandText({ command: 'open-session' }, { sessionId: 'bad id' }),
     null,
   );
+  assert.equal(
+    notificationCommandText({ command: 'copy-session-id' }, { sessionId: SESSION_ID }),
+    null,
+    'a reply-type button replays no command, not even with a valid id',
+  );
   assert.equal(notificationCommandText({ command: '/status' }), null, 'raw text is not a key');
   assert.equal(notificationCommandText(null), null);
+});
+
+test('the copy-session-id reply text is the bare id alone on its line, or nothing', () => {
+  // No marker of any kind: Feishu delivers plain text (backticks would be
+  // copied verbatim) and Telegram would render them as formatting.
+  assert.equal(notificationSessionIdReplyText(SESSION_ID), SESSION_ID);
+  assert.equal(notificationSessionIdReplyText('bad id'), null);
+  assert.equal(notificationSessionIdReplyText(''), null);
+  assert.equal(notificationSessionIdReplyText(null), null);
+  assert.equal(notificationSessionIdReplyText(undefined), null);
 });
 
 test('the fallback line spells out command buttons and degrades urls to bare links', () => {
@@ -489,6 +513,15 @@ test('the fallback line appears only when something can be expressed as text', (
   // open-session with an unusable session id cannot degrade: nothing is shown.
   assert.equal(
     notificationActionFallbackLine([{ id: 'open', label: '打开会话', kind: 'command', command: 'open-session' }]),
+    null,
+  );
+  // copy-session-id never degrades either, valid id or not: the answer is the
+  // press reply, and the notice body already carries the id for text channels.
+  assert.equal(
+    notificationActionFallbackLine(
+      [{ id: 'copy', label: '复制会话ID', kind: 'command', command: 'copy-session-id' }],
+      { sessionId: SESSION_ID },
+    ),
     null,
   );
   assert.equal(
@@ -765,6 +798,134 @@ test('an open-session press with no usable session id goes stale instead of thro
   });
   assert.deepEqual(stale, { handled: true, status: ACTION_CARD_STATUS.STALE });
   assert.equal(registry.get(entry.nonce).status, ACTION_CARD_STATUS.STALE);
+});
+
+test('a copy-session-id press replies the bare session id and stays re-pressable', async () => {
+  const registry = recordingRegistry();
+  const entry = issueNotificationCard(registry, [
+    button({ id: 'copy', label: '复制会话ID', style: 'secondary', command: 'copy-session-id' }),
+  ]);
+  const replies = [];
+  const answers = [];
+  let runs = 0;
+
+  const result = await handleNotificationPress({
+    press: pressOf(entry, 'copy'),
+    registry,
+    access: ALLOWED_ACCESS,
+    answer: (text) => answers.push(text),
+    runCommand: () => { runs += 1; },
+    reply: (text) => replies.push(text),
+    logger: silentLogger(),
+  });
+
+  assert.deepEqual(result, { handled: true, status: 'dispatched' });
+  assert.deepEqual(replies, [SESSION_ID], 'the bare id alone, no marker and no prose around it');
+  assert.deepEqual(answers, [t('已发送会话ID')]);
+  assert.equal(runs, 0, 'a reply-type button never replays a command');
+  assert.equal(registry.get(entry.nonce).status, ACTION_CARD_STATUS.ACTIVE, 'no claim: the press does not consume the card');
+
+  // Re-pressable like 状态: the second press answers again.
+  const second = await handleNotificationPress({
+    press: pressOf(entry, 'copy'),
+    registry,
+    access: ALLOWED_ACCESS,
+    answer: () => {},
+    reply: (text) => replies.push(text),
+    logger: silentLogger(),
+  });
+  assert.deepEqual(second, { handled: true, status: 'dispatched' });
+  assert.equal(replies.length, 2);
+});
+
+test('a copy-session-id press with no usable session id goes stale instead of replying', async () => {
+  for (const sessionId of [null, 'bad id', '', 'a/b']) {
+    const registry = recordingRegistry();
+    const entry = issueNotificationCard(registry, [
+      button({ id: 'copy', label: '复制会话ID', command: 'copy-session-id' }),
+    ], { sessionId });
+    const answers = [];
+    const replies = [];
+    const edits = [];
+
+    const result = await handleNotificationPress({
+      press: pressOf(entry, 'copy'),
+      registry,
+      access: ALLOWED_ACCESS,
+      answer: (text) => answers.push(text),
+      reply: (text) => replies.push(text),
+      editCard: async (payload) => { edits.push(payload); },
+      logger: silentLogger(),
+    });
+
+    assert.deepEqual(
+      result,
+      { handled: true, status: ACTION_CARD_STATUS.STALE },
+      `sessionId rejected: ${JSON.stringify(sessionId)}`,
+    );
+    assert.deepEqual(replies, [], 'nothing is replied when the id cannot be validated');
+    assert.deepEqual(answers, [actionCardStateText(ACTION_CARD_STATUS.UNKNOWN)]);
+    assert.deepEqual(edits, [{ nonce: entry.nonce, messageId: '4242', retireKeyboard: true }]);
+  }
+});
+
+test('a copy-session-id press without a working reply primitive fails honestly', async () => {
+  const registry = recordingRegistry();
+  const entry = issueNotificationCard(registry, [
+    button({ id: 'copy', label: '复制会话ID', command: 'copy-session-id' }),
+  ]);
+  const logger = silentLogger();
+  const answers = [];
+
+  // The primitive is missing entirely: no acknowledged send that never happened.
+  const missing = await handleNotificationPress({
+    press: pressOf(entry, 'copy'),
+    registry,
+    access: ALLOWED_ACCESS,
+    answer: (text) => answers.push(text),
+    logger,
+  });
+  assert.deepEqual(missing, { handled: true, status: 'dispatch-failed' });
+  assert.deepEqual(answers, [notificationPressFailureText()]);
+  assert.equal(registry.get(entry.nonce).status, ACTION_CARD_STATUS.ACTIVE, 'a wiring bug does not consume the card');
+  assert.ok(
+    logger.lines.some(([level, message]) => level === 'warn' && String(message).includes('no reply primitive')),
+  );
+
+  // A throwing send answers the failure text too.
+  const throwing = await handleNotificationPress({
+    press: pressOf(entry, 'copy'),
+    registry,
+    access: ALLOWED_ACCESS,
+    answer: (text) => answers.push(text),
+    reply: async () => { throw new Error('feishu is down'); },
+    logger: silentLogger(),
+  });
+  assert.deepEqual(throwing, { handled: true, status: 'dispatch-failed' });
+  assert.equal(answers.at(-1), notificationPressFailureText());
+  assert.equal(registry.get(entry.nonce).status, ACTION_CARD_STATUS.ACTIVE);
+});
+
+test('a copy-session-id press follows command access, so a stranger cannot harvest the id', async () => {
+  const registry = recordingRegistry();
+  const entry = issueNotificationCard(registry, [
+    button({ id: 'copy', label: '复制会话ID', command: 'copy-session-id' }),
+  ]);
+  const answers = [];
+  const replies = [];
+
+  const result = await handleNotificationPress({
+    press: pressOf(entry, 'copy'),
+    registry,
+    access: { callbackAllowed: false, commandAllowed: false },
+    answer: (text) => answers.push(text),
+    reply: (text) => replies.push(text),
+    logger: silentLogger(),
+  });
+  assert.deepEqual(result, { handled: true, status: 'command-denied' });
+  assert.deepEqual(replies, [], 'no session id ever leaves the bot');
+  assert.match(answers[0], /没有执行命令的权限/u);
+  assert.equal(registry.get(entry.nonce).status, ACTION_CARD_STATUS.ACTIVE);
 });
 
 test('a command press the policy refuses gets the shared command denial', async () => {

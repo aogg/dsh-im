@@ -2652,6 +2652,11 @@ export class FeishuHarnessBridge {
           messageId,
           actor: operatorOpenId,
         }),
+        // 「复制会话ID」不是命令：飞书机器人无法写用户剪贴板，按压后由桥向
+        // 同一会话补发一条裸会话 ID 单行文本。飞书 #send 发的是 msg_type=text
+        // 纯文本、不渲染 Markdown，所以不能包反引号（否则长按复制会把反引号
+        // 一起抄走），toast 只提示已发送。
+        reply: (text) => this.#send(chatId, text, { replyTo: messageId ?? record?.messageId ?? null }),
         editCard: ({ nonce, messageId: cardMessageId, text, retireKeyboard }) => (
           this.#editNotificationCardByNonce(nonce, cardMessageId, { text, retireKeyboard })
         ),

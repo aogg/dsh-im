@@ -513,17 +513,32 @@ function openSessionButton(sessionId) {
   return [{ id: 'open-session', label: t('打开会话'), kind: 'command', command: 'open-session' }];
 }
 
+function copySessionIdButton(sessionId) {
+  // 「复制会话ID」与「打开会话」同一形态：会话 ID 非法/缺失时整个省略。
+  // 按压后由共享按压管线回复裸会话 ID 文本（IM 机器人无法写用户剪贴板），
+  // 共享层见 notification-actions.mjs 的 replySessionId / reply 原语。
+  if (!validSessionId(sessionId)) return [];
+  return [{
+    id: 'copy-session-id',
+    label: t('复制会话ID'),
+    style: 'secondary',
+    kind: 'command',
+    command: 'copy-session-id',
+  }];
+}
+
 /**
- * dsh-im's own buttons (§4.3). Turn notices carry the primary action first;
- * host events carry navigation only, because the plugins that could offer
- * richer actions are not reliably injected at boot/crash time and a shutdown
- * nonce dies with the process. `null` means the event must not carry any
- * button at all.
+ * dsh-im's own buttons (§4.3). Failed turns keep the primary 重试任务 first;
+ * completed carries 导航/取 ID only——「继续」按钮已移除（完成通知的续跑入口
+ * 改为插话/打开会话，复制会话ID 顶替原「继续」的位置）；host events carry
+ * navigation only, because the plugins that could offer richer actions are
+ * not reliably injected at boot/crash time and a shutdown nonce dies with the
+ * process. `null` means the event must not carry any button at all.
  */
 function builtInNoticeButtons(event, { sessionId = null } = {}) {
   if (event === 'completed') {
     return [
-      { id: 'continue', label: t('继续'), style: 'primary', kind: 'command', command: 'continue' },
+      ...copySessionIdButton(sessionId),
       ...openSessionButton(sessionId),
       { id: 'status', label: t('状态'), kind: 'command', command: 'status' },
     ];

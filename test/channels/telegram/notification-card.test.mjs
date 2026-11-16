@@ -220,6 +220,48 @@ test('a plain command button replays the whitelisted command on every press', as
   assert.deepEqual(commands.map(([text]) => text), ['/steer 继续', '/steer 继续']);
 });
 
+test('a copy-session-id press sends the bare id on a line of its own and keeps the card pressable', async () => {
+  const card = fixedNonceCard();
+  const bot = fakeBot();
+  await card.present({
+    bot,
+    target: TARGET,
+    text: '✅ 任务完成',
+    actions: actions({
+      buttons: [
+        { id: 'copy-session-id', label: '复制会话ID', style: 'secondary', kind: 'command', once: false, command: 'copy-session-id' },
+        { id: 'status', label: '状态', style: 'secondary', kind: 'command', once: false, command: 'status' },
+      ],
+    }),
+  });
+
+  const answers = [];
+  const options = {
+    bot,
+    accessPolicy: OWNER_ACCESS,
+    answer: (text) => answers.push(text),
+    logger: silentLogger(),
+  };
+  // The press data comes from the card keyboard; capture it before the reply
+  // message lands, since pressFor reads the last sent payload.
+  const press = pressOf(pressFor(card, 'copy-session-id', bot));
+  const result = await card.handlePress(press, options);
+
+  assert.deepEqual(result, { handled: true, status: 'dispatched' });
+  // One extra plain message with the bare id alone, no keyboard attached and
+  // no markup marker that a copy would drag along.
+  assert.equal(bot.sent.length, 2);
+  assert.equal(bot.sent[1].payload.text, 'session-1');
+  assert.equal(bot.sent[1].payload.markup, undefined);
+  assert.deepEqual(answers, ['已发送会话ID']);
+  assert.equal(card.registry.get('nonce-1').status, ACTION_CARD_STATUS.ACTIVE);
+
+  // Re-pressable: the second press replies again instead of hitting a claim.
+  await card.handlePress(press, options);
+  assert.equal(bot.sent.length, 3);
+  assert.equal(bot.sent[2].payload.text, 'session-1');
+});
+
 test('an owner-refused press answers without consuming the callback', async () => {
   const card = fixedNonceCard();
   const bot = fakeBot();

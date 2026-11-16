@@ -222,6 +222,7 @@ test('the composed host serves other real channels while Feishu is loading and a
   try {
     // Allow Cordis to enter its activation callback; Feishu stays gated.
     await new Promise(setImmediate);
+    // 渠道路由 + /dsh-im-sidebar + 提示词页签的 /dsh-im-prompts（c4dadb2b 起）。
     assert.equal(f.routes.size, channels.length + 2);
     assert.equal(f.routes.has('/dsh-im-sidebar'), true);
     assert.equal(f.routes.has('/dsh-im-prompts'), true);

@@ -61,6 +61,9 @@ test('Host update initialization failure leaves all channel activations availabl
   internals.installBotSessionsRpc = () => {};
   internals.installInboundTtlRpc = () => {};
   internals.installSidebarSettingsRpc = () => {};
+  // The prompts panel RPC needs the connection fetch registry, which this
+  // bare fixture does not provide; stub it like the other installers.
+  internals.installPromptsRpc = () => {};
   internals.installHostLanguage = () => undefined;
   internals.installHostLanguageRpc = () => {};
   const errors = [];

@@ -893,7 +893,7 @@ function builtInActionIds(options) {
   return (options?.actions?.buttons ?? []).map((entry) => entry.id);
 }
 
-test('completed notices carry the built-in 继续/打开会话/状态 buttons', async () => {
+test('completed notices carry the built-in 复制会话ID/打开会话/状态 buttons', async () => {
   const delivered = [];
   const { notifier } = harness({ workspace: '/code/www/demo', delivered });
   await runTurn(notifier, SESSION);
@@ -903,14 +903,19 @@ test('completed notices carry the built-in 继续/打开会话/状态 buttons', 
   assert.deepEqual(
     options.actions.buttons.map((entry) => [entry.id, entry.kind, entry.command]),
     [
-      ['continue', 'command', 'continue'],
+      ['copy-session-id', 'command', 'copy-session-id'],
       ['open-session', 'command', 'open-session'],
       ['status', 'command', 'status'],
     ],
   );
   assert.equal(options.actions.sessionId, 'session-1');
   assert.match(options.actions.notificationId, /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u);
-  assert.equal(options.actions.buttons[0].style, 'primary', '继续 is the primary action');
+  assert.equal(options.actions.buttons[0].style, 'secondary', '复制会话ID is a plain secondary action');
+  assert.equal(
+    options.actions.buttons.some((entry) => entry.style === 'primary'),
+    false,
+    'completed no longer carries the primary 继续 button',
+  );
   for (const entry of options.actions.buttons) assert.ok(entry.label.length > 0);
 });
 
@@ -931,11 +936,11 @@ test('failed notices carry 重试任务/打开会话/状态 instead of 继续', 
   assert.equal(options.actions.buttons[0].style, 'primary');
 });
 
-test('a session id of an unusable shape drops the 打开会话 button but keeps the notice', async () => {
+test('a session id of an unusable shape drops the 打开会话/复制会话ID buttons but keeps the notice', async () => {
   const delivered = [];
   const { notifier } = harness({ workspace: '/code/www/demo', delivered });
   await runTurn(notifier, { ...SESSION, id: 'bad session id' });
-  assert.deepEqual(builtInActionIds(delivered[0].options), ['continue', 'status']);
+  assert.deepEqual(builtInActionIds(delivered[0].options), ['status']);
 });
 
 test('provider buttons are appended after the built-ins, with owner filled by dsh-im', async () => {
@@ -955,7 +960,7 @@ test('provider buttons are appended after the built-ins, with owner filled by ds
   await runTurn(notifier, SESSION);
 
   const buttons = delivered[0].options.actions.buttons;
-  assert.deepEqual(buttons.map((entry) => entry.id), ['continue', 'open-session', 'status', 'rerun']);
+  assert.deepEqual(buttons.map((entry) => entry.id), ['copy-session-id', 'open-session', 'status', 'rerun']);
   const rerun = buttons.at(-1);
   assert.equal(rerun.owner, 'ci-pipeline', 'the provider may not name another owner');
   assert.equal(rerun.once, true, 'callback buttons are one-shot by default');
@@ -997,7 +1002,7 @@ test('a provider whose resolve never settles still lets the notice go out', asyn
 
   assert.equal(delivered.length, 1, 'the notice is never blocked by a stuck provider');
   assert.equal(resolveCalls, 1);
-  assert.deepEqual(builtInActionIds(delivered[0].options), ['continue', 'open-session', 'status']);
+  assert.deepEqual(builtInActionIds(delivered[0].options), ['copy-session-id', 'open-session', 'status']);
   assert.ok(delivered[0].options.actions.buttons.every((entry) => entry.owner === undefined));
   assert.ok(elapsed < 2_000, `collection budget is bounded, took ${elapsed}ms`);
 });
@@ -1032,7 +1037,7 @@ test('a provider that throws or returns an invalid button is dropped without sil
   await runTurn(notifier, SESSION);
 
   assert.equal(delivered.length, 1);
-  assert.deepEqual(builtInActionIds(delivered[0].options), ['continue', 'open-session', 'status']);
+  assert.deepEqual(builtInActionIds(delivered[0].options), ['copy-session-id', 'open-session', 'status']);
   assert.ok(warnings.some((line) => line.includes('owner-forging-plugin')), 'the invalid button is reported');
   assert.ok(warnings.some((line) => line.includes('a provider button must not set owner')));
 });

@@ -294,7 +294,7 @@ test('IM settings renders twelve IM channels plus the AI Office connector', asyn
   // AI Office connector. The email tab is covered separately below.
   // The rail keeps one tab per channel; the settings page adds its own
   // four-view switch (bot settings / Session list / Running / Prompts), each
-  // tablist owning one selected tab.
+  // tablist owning one selected tab — hence 13 channel tabs + 4 view tabs.
   assert.equal((markup.match(/class="dim-channel"/g) ?? []).length, 13);
   assert.equal((markup.match(/role="tab"/g) ?? []).length, 17);
   assert.match(markup, /id="dim-im-view-prompts"/);

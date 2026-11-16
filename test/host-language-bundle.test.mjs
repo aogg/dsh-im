@@ -20,6 +20,9 @@ async function startHost(t, language) {
   for (const installer of [
     'installUpdateRpc', 'installDeliveryRpc', 'installInboundTtlRpc',
     'installSidebarSettingsRpc', 'installInjectedContext', 'installBotSessionsRpc',
+    // The prompts panel RPC needs the connection fetch registry, which this
+    // bare fixture does not provide; stub it like the other installers.
+    'installPromptsRpc',
   ]) internals[installer] = () => {};
   internals.createDeliveryService = () => ({});
   let controller;

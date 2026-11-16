@@ -79,13 +79,17 @@ export const NOTIFICATION_ACTION_CALLBACK_NAMESPACE = createCallbackNamespace(
  * only here. Clicking is meant to be equivalent to the user typing the command
  * in that conversation — nothing more can be expressed, which is the point.
  * `open-session` is the only key with a parameter; its sessionId is filled by
- * dsh-im, validated here, and never accepted from callback data.
+ * dsh-im, validated here, and never accepted from callback data. The one
+ * reply-type exception is `copy-session-id`: it answers with the session id
+ * text itself instead of replaying anything, because an IM bot cannot write
+ * the user's clipboard.
  */
 export const NOTIFICATION_ACTION_COMMANDS = Object.freeze({
   status: Object.freeze({ command: '/status' }),
   menu: Object.freeze({ command: '/menu' }),
   help: Object.freeze({ command: '/help' }),
   'open-session': Object.freeze({ requiresSessionId: true }),
+  'copy-session-id': Object.freeze({ requiresSessionId: true, replySessionId: true }),
   continue: Object.freeze({ command: '/steer 继续' }),
   retry: Object.freeze({ command: '/steer 重试' }),
 });
@@ -135,12 +139,32 @@ export function parseNotificationActionPress(value) {
 export function notificationCommandText(button, { sessionId = null } = {}) {
   const definition = NOTIFICATION_ACTION_COMMANDS[button?.command];
   if (!definition) return null;
+  if (definition.replySessionId) {
+    // Reply-type buttons answer with the session id text itself; there is no
+    // command to replay, so they also cannot degrade into the fallback line.
+    return null;
+  }
   if (definition.requiresSessionId) {
     const id = typeof sessionId === 'string' ? sessionId : '';
     if (!NOTIFICATION_ACTION_SESSION_ID_PATTERN.test(id)) return null;
     return `/session ${id}`;
   }
   return definition.command;
+}
+
+/**
+ * The one-line plain message a `copy-session-id` press answers with: the bare
+ * session id alone on the line. An IM bot cannot write the user's clipboard,
+ * so this reply *is* the copy affordance — and it carries no marker of any
+ * kind (no inline code, no prefix, no prose), because platforms disagree on
+ * markup: Feishu delivers plain text, so backticks would land in the copied
+ * value, and Telegram would render them as formatting. A bare id is copied
+ * clean on every channel, and there is nothing else on the line to select.
+ */
+export function notificationSessionIdReplyText(sessionId) {
+  const id = typeof sessionId === 'string' ? sessionId : '';
+  if (!NOTIFICATION_ACTION_SESSION_ID_PATTERN.test(id)) return null;
+  return id;
 }
 
 /**
@@ -259,8 +283,11 @@ function normalizeActionButton(raw, index, { hasProvider, sessionId }) {
       if (typeof raw.command !== 'string' || !NOTIFICATION_ACTION_COMMANDS[raw.command]) {
         throw actionError('action-invalid', `buttons[${index}].command must be a whitelisted key`);
       }
-      if (raw.command === 'open-session' && !NOTIFICATION_ACTION_SESSION_ID_PATTERN.test(sessionId ?? '')) {
-        throw actionError('action-invalid', `buttons[${index}] needs a valid sessionId for open-session`);
+      // Session-parameterized commands need the id at delivery time: a button
+      // that could never resolve must not reach a card at all.
+      if ((raw.command === 'open-session' || raw.command === 'copy-session-id')
+        && !NOTIFICATION_ACTION_SESSION_ID_PATTERN.test(sessionId ?? '')) {
+        throw actionError('action-invalid', `buttons[${index}] needs a valid sessionId for ${raw.command}`);
       }
       button.command = raw.command;
     } else {
@@ -404,6 +431,12 @@ export function notificationPressFailureText() {
  * - `answer(text?)` — the one callback acknowledgement/toast;
  * - `runCommand(text, { accessDecision })` — replay a whitelisted command as
  *   if the user had typed it;
+ * - `reply(text)` — send one plain chat message as the press outcome. Only
+ *   the reply-type `copy-session-id` button uses it: an IM bot cannot write
+ *   the user's clipboard, so the press answers with the bare session id on a
+ *   line of its own (no markup, nothing else to select) that the user can
+ *   copy. A channel that cannot send plain messages omits the primitive and
+ *   the press honestly reports the failure;
  * - `editCard({ nonce, messageId, text?, retireKeyboard? })` — in-place edit
  *   of the pressed card;
  * - `retireRelatedCards({ notificationId, exceptNonce })` — clear the
@@ -419,6 +452,7 @@ export async function handleNotificationPress({
   access,
   answer,
   runCommand,
+  reply,
   editCard,
   retireRelatedCards,
   resolveProvider,
@@ -475,6 +509,11 @@ export async function handleNotificationPress({
     }
   }
   if (button.kind === 'command') {
+    if (NOTIFICATION_ACTION_COMMANDS[button.command]?.replySessionId === true) {
+      return dispatchSessionIdReplyPress({
+        button, entry, nonce, press, ack, reply, editCard, registry, logger,
+      });
+    }
     return dispatchCommandPress({
       button, entry, nonce, press, ack, runCommand, editCard, retireRelatedCards, logger,
       registry, access,
@@ -521,6 +560,45 @@ async function dispatchCommandPress({
     );
   }
   await ack(t('已执行。'));
+  return { handled: true, status: 'dispatched' };
+}
+
+/**
+ * Reply-type presses (`copy-session-id`) answer with the bare session id text
+ * instead of replaying a command. Like plain command buttons they skip the
+ * claim and stay re-pressable; the session id comes from the card payload,
+ * never from the callback. An unusable id is the same terminal stale outcome
+ * as an unresolvable command press.
+ */
+async function dispatchSessionIdReplyPress({
+  button, entry, nonce, press, ack, reply, editCard, logger, registry,
+}) {
+  const replyText = notificationSessionIdReplyText(entry.payload?.sessionId);
+  if (!replyText) {
+    registry.settle(nonce, ACTION_CARD_STATUS.STALE);
+    await ack(actionCardStateText(ACTION_CARD_STATUS.UNKNOWN));
+    await editCard?.({ nonce, messageId: press?.providerMessageId, retireKeyboard: true }).catch(() => undefined);
+    return { handled: true, status: ACTION_CARD_STATUS.STALE };
+  }
+  logger.debug?.(`[dsh-im] notification action command=${button.command} status=dispatched`);
+  if (typeof reply !== 'function') {
+    // No reply primitive means the channel cannot deliver the answer; say so
+    // instead of acknowledging a send that never happened.
+    logger.warn?.(`[dsh-im] notification action command=${button.command} status=failed: no reply primitive`);
+    await ack(notificationPressFailureText());
+    return { handled: true, status: 'dispatch-failed' };
+  }
+  try {
+    await reply(replyText);
+  } catch (error) {
+    logger.warn?.(
+      `[dsh-im] notification action command=${button.command} status=failed:`,
+      error?.message ?? error,
+    );
+    await ack(notificationPressFailureText());
+    return { handled: true, status: 'dispatch-failed' };
+  }
+  await ack(t('已发送会话ID'));
   return { handled: true, status: 'dispatched' };
 }
 

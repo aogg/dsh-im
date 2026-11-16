@@ -186,6 +186,10 @@ export class TelegramNotificationCard {
       resolveProvider,
       answer: (text) => answer?.(text),
       runCommand: (commandText, options) => runCommand?.(commandText, options),
+      // 「复制会话ID」是共享管线的 reply 型按钮：Telegram 同样无法写用户
+      // 剪贴板，按压后补发一条裸会话 ID 单行文本（无键盘的普通消息，整行
+      // 只有 id，长按复制即得干净 id；与飞书同口径，不依赖 Markdown 渲染）。
+      reply: (text) => bot.sendInteractionCard(record?.target ?? callback.replyTarget, { text }),
       editCard: ({ nonce, messageId, text, retireKeyboard }) => this.#editCard(
         bot,
         record?.target ?? callback.replyTarget,
