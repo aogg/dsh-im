@@ -69,6 +69,12 @@ function normalizeCardRoute(value) {
   return {
     key: value.key,
     chatId: value.chatId,
+    // 卡片所属会话方向（direct/group）：提问卡可落在没有方向前缀的合成键
+    // （notify:<botId>:<targetId>）上，重启后按压作答必须靠它套访问策略；
+    // 只接受这两个字面量，其余（缺失/被手改成别的值）一律视为未知。
+    conversationType: value.conversationType === 'direct' || value.conversationType === 'group'
+      ? value.conversationType
+      : null,
     conversationWorkspace: typeof value.conversationWorkspace === 'string'
       ? value.conversationWorkspace
       : null,

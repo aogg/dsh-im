@@ -213,6 +213,7 @@ test('StateStore clearPendingSessionTitle clears the chat-level title from any k
 const fullCardRoute = {
   key: 'p2p:ou_owner',
   chatId: 'oc_chat',
+  conversationType: 'direct',
   conversationWorkspace: '/work/a',
   menuContext: null,
   sessionWorkspace: '/work/a/s1',
@@ -275,16 +276,22 @@ test('StateStore load normalizes card routes: whitelist fields, defaults, invali
       om_empty_chat: { ...fullCardRoute, chatId: '' },
       om_not_object: 'om_card',
       om_defaults: { key: 'group:oc_g', chatId: 'oc_g', sessionPage: -3, modelOffset: 'x', sessionLimit: 0 },
+      // 方向字段只接受 direct/group：手改成别的值一律当未知，不当成某个方向。
+      om_bad_direction: { ...fullCardRoute, conversationType: 'channel' },
       om_good: fullCardRoute,
     },
   }), 'utf8');
 
   const store = await new StateStore(path).load();
   const entries = Object.fromEntries(store.cardRouteEntries());
-  assert.deepEqual(Object.keys(entries).sort(), ['om_defaults', 'om_good'], 'invalid entries drop entirely');
+  assert.deepEqual(Object.keys(entries).sort(), ['om_bad_direction', 'om_defaults', 'om_good'],
+    'invalid entries drop entirely');
+  assert.equal(entries.om_bad_direction.conversationType, null, 'an unknown direction literal is dropped to null');
   assert.deepEqual(entries.om_defaults, {
     key: 'group:oc_g',
     chatId: 'oc_g',
+    // 缺失/非法方向一律归为未知（null），由访问策略按未知方向规则判定。
+    conversationType: null,
     conversationWorkspace: null,
     menuContext: null,
     sessionWorkspace: null,

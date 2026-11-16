@@ -630,6 +630,26 @@ function strictSenderOpenId(event) {
   return nonEmptyString(event?.sender?.sender_id?.open_id);
 }
 
+/**
+ * 访问策略的会话方向维度只认 direct/group；其余历史或残缺数据一律视为
+ * 「未知」，交给判定方按未知方向的规则处理，而不是当成某个方向去猜。
+ */
+function normalizeConversationType(value) {
+  return value === 'direct' || value === 'group' ? value : null;
+}
+
+/**
+ * 按会话键前缀推断会话方向：只有 `p2p:`/`group:` 两类真实对话键带方向，
+ * 合成键（`notify:<botId>:<targetId>`、`sync:` 等）与旧数据返回 null。
+ */
+function conversationTypeOfKey(key) {
+  const text = nonEmptyString(key);
+  if (!text) return null;
+  if (text.startsWith('p2p:')) return 'direct';
+  if (text.startsWith('group:')) return 'group';
+  return null;
+}
+
 function abortableDelay(milliseconds, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -3806,8 +3826,7 @@ export class FeishuHarnessBridge {
         return Promise.resolve();
       }
     }
-    const conversationType = route.key.startsWith('p2p:') ? 'direct'
-      : route.key.startsWith('group:') ? 'group' : null;
+    const conversationType = this.#cardConversationType(route);
     const access = evaluateInboundAccess(this.#accessPolicy, {
       conversationType,
       senderIds: operatorOpenId,
@@ -4799,12 +4818,39 @@ export class FeishuHarnessBridge {
     }
   }
 
+  /**
+   * 按压某张卡时确定它的会话方向（访问策略的 direct/group 维度）。
+   * 三级来源，先可信后推断：
+   * 1. 发卡时随路由持久化的真实类型（提问卡来自投递目标的 kind，见
+   *    feishu-runtime.presentSessionSyncQuestion）——合成键 `notify:` 只有
+   *    这条记录才知道方向，因此它优先，绝不能只靠键前缀猜；
+   * 2. 该键上仍在等待作答的交互（pending）记录——路由可能因容量淘汰或
+   *    版本升级丢掉该字段，pending 与提问卡同生同灭，仍是权威来源；
+   * 3. 键前缀（`p2p:`/`group:`）——只覆盖真实对话键的历史卡。
+   * 全部取不到时返回 null，由统一访问策略按「方向未知」规则判定
+   * （既不放行也不静默，见 evaluateInboundAccess）。
+   */
+  #cardConversationType(route) {
+    const recorded = normalizeConversationType(route?.conversationType);
+    if (recorded) return recorded;
+    const key = nonEmptyString(route?.key);
+    const pending = key ? this.#pendingInteractions.get(key) : null;
+    const fromPending = normalizeConversationType(pending?.conversationType);
+    if (fromPending) return fromPending;
+    return conversationTypeOfKey(key);
+  }
+
   #rememberCardRoute(messageId, chatId, options) {
     if (!options.key || !messageId) return;
     this.#cardKeys.delete(messageId);
     this.#cardKeys.set(messageId, {
       key: options.key,
       chatId,
+      // 发卡时已知的会话方向（direct/group）。提问卡可以落在合成键上
+      // （notify:<botId>:<targetId>），此时键前缀不含方向，按压必须靠这条
+      // 记录按真实投递目标（私聊/群）去套访问策略；取不到才回退到键前缀与
+      // 审批策略的未知方向规则。
+      conversationType: normalizeConversationType(options.conversationType),
       conversationWorkspace: options.conversationWorkspace,
       menuContext: options.menuContext ?? null,
       sessionWorkspace: typeof options.sessionWorkspace === 'string' && options.sessionWorkspace
@@ -6646,6 +6692,9 @@ export class FeishuHarnessBridge {
         chatId: event.message.chat_id,
         requiresMention: event.message.chat_type !== 'p2p',
         replyToMessageId: event.message.message_id,
+        // 回合提问的方向就是这条消息的会话类型（p2p/group），随提问卡路由
+        // 持久化，按压时不必再从对话键前缀反推。
+        conversationType: event.message.chat_type === 'p2p' ? 'direct' : 'group',
       }),
       onInteractionResolved: (resolution) => this.#handleInteractionResolved(resolution),
       files,
@@ -8565,6 +8614,10 @@ export class FeishuHarnessBridge {
     // 群/话题目标的交互提问（来源回投/事件通知的群呈现）：放宽作答者限定，
     // 由该群既有访问策略判定谁能作答。普通回合提问与 DM 同步不带此标记。
     group = false,
+    // 呈现方已知的会话方向（direct/group）：回合提问来自消息的 chat_type，
+    // 会话同步/事件通知/来源回投来自投递目标的 kind。它随提问卡路由一起
+    // 持久化，按压作答时按它套访问策略——合成键没有方向前缀可用。
+    conversationType = null,
     chatId,
     requiresMention,
     replyToMessageId,
@@ -8644,6 +8697,9 @@ export class FeishuHarnessBridge {
       // 来自来源回投/事件通知的群呈现）：凡通过该群既有访问策略的成员都可
       // 点击或文字作答，单聊仍只有发起者本人可答。
       groupAnswer: group === true,
+      // 这张提问卡所属的会话方向：发卡时写入卡片路由（持久化），按压作答
+      // 时若路由记录缺字段则回退到这里的 pending 记录。
+      conversationType: normalizeConversationType(conversationType),
       requiresMention,
       questions,
       answers: [],
@@ -8719,7 +8775,8 @@ export class FeishuHarnessBridge {
           total: pending.questions.length,
           ...(noticeFields ? { noticeFields } : {}),
         }),
-        { key: pending.key, replyTo: pending.replyToMessageId, receiveIdType: pending.receiveIdType },
+        { key: pending.key, replyTo: pending.replyToMessageId, receiveIdType: pending.receiveIdType,
+          conversationType: pending.conversationType },
       ).then((sent) => {
         presentedAsCard = true;
         return sent;

@@ -793,6 +793,10 @@ export class FeishuRuntime {
       return this.#bridge.presentSessionSyncQuestion(interaction, {
         key: options.key, actor, validate: options.validate,
         chatId: actor, receiveIdType: 'open_id', requiresMention: false,
+        // 投递目标 kind 就是会话方向的权威来源：事件通知的合成键
+        // （notify:<botId>:<targetId>）没有方向前缀，按压作答时只能靠随
+        // 卡片路由持久化的这条记录去套访问策略。
+        conversationType: 'direct',
         ...topicContext,
       }, options);
     }
@@ -813,6 +817,9 @@ export class FeishuRuntime {
       actor: '', group: true, validate: options.validate,
       chatId, receiveIdType: 'chat_id',
       requiresMention: this.#groupResponseMode !== FEISHU_GROUP_RESPONSE_MODES.ALL,
+      // 群/话题目标：方向同样是投递目标 kind，随卡片路由持久化，
+      // 让群通知目标上的提问卡按「群聊」场景的访问设置判定作答者。
+      conversationType: 'group',
       ...topicContext,
     }, options);
   }
