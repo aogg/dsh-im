@@ -20,6 +20,7 @@ import {
   runNotificationProviders,
 } from './notification-injection.mjs';
 import { createFirstPromptStore, FIRST_PROMPT_STORE_LIMIT } from './first-prompt-store.mjs';
+import { createSessionNoticeTopicStore } from './session-notice-topic-store.mjs';
 
 const MAX_PROMPT_LENGTH = 120;
 /**
@@ -338,6 +339,14 @@ const FAILURE_HEADERS = Object.freeze({
 });
 /** 会话超时通知的首行；通知标题是纯常量（与 completed/failed 同策略，不过 t()）。 */
 const TIMEOUT_HEADER = '⏰[超时] 会话运行超时';
+/**
+ * 非 IM 会话通知聚合话题的根消息首行。标题是纯常量（与 completed/failed/
+ * timeout 同策略，不过 t()，不新增宿主 i18n 词条），让用户一眼分辨这是本会话
+ * 的后续通知聚合话题，而不是某条具体事件通知。
+ */
+const SESSION_NOTICE_TOPIC_HEADER = '🧵[话题] 会话通知聚合';
+/** 会合成通知聚合话题的回合事件；提问另在 presentQuestion 里触发。 */
+const TOPIC_SYNTH_EVENTS = new Set(['completed', 'failed', 'timeout']);
 
 function workspaceLabel(workspace, entries) {
   const list = Array.isArray(entries) ? entries : [];
@@ -455,6 +464,26 @@ function timeoutNotice({ label, title, sessionId, firstPrompt, prompt, startedAt
       ? `已超过设定阈值（${minutes} 分钟）仍未结束，请留意任务进度。\n${hint}`
       : `已超过设定阈值（${minutes} 分钟）仍未结束，请留意任务进度。`,
   });
+}
+
+/**
+ * 非 IM 会话通知聚合话题的根消息：标题 + 与 completedNotice 同款的基本信息
+ * 字段块（工作区/会话/Session ID/首条提示词/本条提示词/时间/耗时），方便用户
+ * 一眼分辨这个话题归属哪个会话。只作为话题根，不携带按钮或 severity 样式。
+ */
+function sessionNoticeTopicRoot({ label, title, sessionId, firstPrompt, prompt, startedAt }) {
+  return [
+    SESSION_NOTICE_TOPIC_HEADER,
+    `工作区：${label}`,
+    `会话：${title ?? '—'}`,
+    `Session ID：${sessionId ?? '—'}`,
+    `首条提示词：${firstPrompt ?? '—'}`,
+    `本条提示词：${prompt ?? '—'}`,
+    `时间：${formatLocalTime(Date.now())}`,
+    `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
+    '',
+    '本话题聚合该会话的后续通知（完成、失败、超时、提问）。',
+  ].join('\n');
 }
 
 /** 启动通知（info，🚀）：字段块只有时间。 */
@@ -1069,7 +1098,7 @@ export function createWorkspaceNotifier({
   deliveryService, logger = console, inputScope, workspaceEntries = null, guard = null,
   actionProviders = null, notificationActions = null,
   notificationProviders = null, notificationProviderConfig = null,
-  firstPromptFile = null,
+  firstPromptFile = null, sessionNoticeTopicFile = null,
 }) {
   const turns = new Map();
   const sent = new Set();
@@ -1087,6 +1116,16 @@ export function createWorkspaceNotifier({
     for (const [archivedSession, archivedPrompt] of firstPromptStore.load()) {
       firstPrompts.set(archivedSession, archivedPrompt);
     }
+  }
+  // 非 IM 会话通知聚合话题的磁盘存档（可选注入）：与 first-prompt-store 同目录
+  // 惯例。创建时 best-effort 回填并挂到 deliveryService；不传（既有单测/纯内存
+  // 用法）时零文件副作用，话题合成能力降级为「不建话题」，其余行为不变。
+  const sessionNoticeTopicStore = sessionNoticeTopicFile
+    ? createSessionNoticeTopicStore({ file: sessionNoticeTopicFile, logger })
+    : null;
+  if (sessionNoticeTopicStore) {
+    sessionNoticeTopicStore.load();
+    deliveryService?.attachSessionNoticeTopicStore?.(sessionNoticeTopicStore);
   }
   // 会话血缘（父/子/孙）：Session id → 直接父 Session id（null = 已知根）。
   // 只活在本进程里，上限 MAX_SESSION_PARENTS，先入先出淘汰（同 firstPrompts）。
@@ -1400,20 +1439,41 @@ export function createWorkspaceNotifier({
     // 创建的飞书话题），而不是发送 /new 的地方。解析失败/无来源一律保持既有
     // 工作区通知目标扇出，零回归；同一聊天的工作区目标让位，避免主 feed 与
     // 话题里重复出现同一条通知。
+    let origin = null;
     if (typeof deliveryService?.resolveSessionOriginTarget === 'function') {
-      let origin = null;
       try {
         origin = await deliveryService.resolveSessionOriginTarget(state.sessionId);
       } catch (error) {
         logger.debug?.(`[dsh-im] ignored session origin lookup [${error?.code ?? error?.name}]`);
       }
-      if (origin) {
-        const sameRoute = (match) => match.botId === origin.botId
-          && match.target?.kind === origin.target.kind
-          && (match.target?.route?.chatId ?? null) === (origin.route?.chatId ?? null)
-          && (match.target?.route?.openId ?? null) === (origin.route?.openId ?? null);
-        targets = [...targets.filter((match) => !sameRoute(match)), origin];
+    }
+    // 非 IM 会话（Web/CLI/Desktop 发起，无来源聊天）：首次超时/完成/失败时给
+    // 会话合成一个通知聚合话题，把这条通知也送进话题；此后所有事件都按来源
+    // 回投同一话题。话题创建失败/渠道不支持时保持既有主 feed 扇出（零回归）。
+    if (!origin && TOPIC_SYNTH_EVENTS.has(event)
+      && typeof deliveryService?.ensureSessionNoticeTopic === 'function') {
+      try {
+        const rootNotice = sessionNoticeTopicRoot({
+          label: label ?? workspaceLabel(workspace, workspaceEntriesNow()),
+          title: title ?? sessionTitle(state.session),
+          sessionId: state.sessionId,
+          firstPrompt: firstPromptOf(firstPrompts, state.sessionId, state.triggerKind),
+          prompt: state.prompt,
+          startedAt: state.startedAt,
+        });
+        origin = await deliveryService.ensureSessionNoticeTopic(
+          state.sessionId, workspace, rootNotice, { event, targets },
+        );
+      } catch (error) {
+        logger.debug?.(`[dsh-im] ignored session notice topic creation [${error?.code ?? error?.name}]`);
       }
+    }
+    if (origin) {
+      const sameRoute = (match) => match.botId === origin.botId
+        && match.target?.kind === origin.target.kind
+        && (match.target?.route?.chatId ?? null) === (origin.route?.chatId ?? null)
+        && (match.target?.route?.openId ?? null) === (origin.route?.openId ?? null);
+      targets = [...targets.filter((match) => !sameRoute(match)), origin];
     }
     if (targets.length === 0) {
       // No recipient: the fan-out silently returning used to leave the "why did
@@ -1806,6 +1866,32 @@ export function createWorkspaceNotifier({
           },
         }
         : interaction;
+      // 非 IM 会话：提问本身也触发聚合话题的创建（若之前超时/完成还没建过）。
+      // 话题就绪后走来源回投（presentConversationQuestion 按归档的 managed key
+      // 还原话题锚点），提问卡以 reply_in_thread 落进话题；话题能力缺失/呈现
+      // 失败时回落到既有的工作区事件通知目标，行为不变。
+      if (sessionId && typeof deliveryService?.ensureSessionNoticeTopic === 'function') {
+        try {
+          const topic = await deliveryService.ensureSessionNoticeTopic(
+            sessionId, workspace,
+            sessionNoticeTopicRoot({
+              label: workspaceLabel(workspace, workspaceEntriesNow()),
+              title: sessionTitle(turns.get(sessionId)?.session),
+              sessionId,
+              firstPrompt: firstPromptOf(firstPrompts, sessionId, turns.get(sessionId)?.triggerKind),
+              prompt: turns.get(sessionId)?.prompt ?? null,
+              startedAt: turns.get(sessionId)?.startedAt,
+            }),
+            { event: 'question' },
+          );
+          if (topic && typeof deliveryService?.presentConversationQuestion === 'function'
+            && await deliveryService.presentConversationQuestion(sessionId, enriched, options)) {
+            return true;
+          }
+        } catch (error) {
+          logger.debug?.(`[dsh-im] ignored question notice topic routing [${error?.code ?? error?.name}]`);
+        }
+      }
       return deliveryService.presentWorkspaceQuestion(sessionId, workspace, enriched, options);
     },
     async whenIdle() {
@@ -1825,10 +1911,13 @@ export function createWorkspaceNotifier({
       sessionParents.clear();
       // 压在族上的待发完成通知同样是进程内观察：关闭后不再补发。
       pendingFamilyNotices.clear();
-      // 首条提示词存档收尾：立即写掉 debounce 窗口内还没落盘的改动（返回其
-      // Promise，宿主若等待 effect 清理则写盘先于退出完成）。没有存档时保持
-      // 原有的同步收尾不变（返回 undefined）。
-      return firstPromptStore ? firstPromptStore.close() : undefined;
+      // 首条提示词/通知话题存档收尾：立即写掉 debounce 窗口内还没落盘的改动
+      // （返回 Promise，宿主若等待 effect 清理则写盘先于退出完成）。没有存档
+      // 时保持原有的同步收尾不变（返回 undefined）。
+      const firstPromptClosing = firstPromptStore ? firstPromptStore.close() : null;
+      const topicClosing = sessionNoticeTopicStore ? sessionNoticeTopicStore.close() : null;
+      if (!firstPromptClosing && !topicClosing) return undefined;
+      return Promise.all([firstPromptClosing, topicClosing].filter(Boolean));
     },
     inputOrigin,
   });
@@ -1845,6 +1934,7 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
   notificationProviders = null,
   notificationProviderConfig = null,
   firstPromptFile = null,
+  sessionNoticeTopicFile = null,
 } = {}) {
   if (typeof ctx?.on !== 'function') throw new TypeError('Workspace notifications require Host session events');
   // The rate/merge guard is shared with the host lifecycle (startup, shutdown,
@@ -1879,6 +1969,13 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
       resolve(process.env.DSH_HOME ?? join(homedir(), '.dsh')),
       'integrations', 'dsh-im', 'notification-first-prompts.json',
     ),
+    // 非 IM 会话通知聚合话题的跨进程存档：与 firstPromptFile 同目录同口径，
+    // 调用方可用 sessionNoticeTopicFile 覆盖。只承载话题路由信息，加载/写入
+    // 失败一律降级，绝不影响通知链路。
+    sessionNoticeTopicFile: sessionNoticeTopicFile ?? join(
+      resolve(process.env.DSH_HOME ?? join(homedir(), '.dsh')),
+      'integrations', 'dsh-im', 'session-notice-topics.json',
+    ),
   });
   const disposeEvent = ctx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session);
@@ -1891,9 +1988,9 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
     if (disposed) return;
     disposed = true;
     disposeEvent?.();
-    // notifier.close() 现在可能携带首条提示词存档的最终落盘 Promise：返回它，
-    // 宿主若等待 effect 清理就能把 debounce 窗口内的改动写完再退出（无存档
-    // 时是 undefined，与历史行为一致）。guard 的释放不依赖它，先行执行。
+    // notifier.close() 现在可能携带首条提示词/通知话题存档的最终落盘 Promise：
+    // 返回它，宿主若等待 effect 清理就能把 debounce 窗口内的改动写完再退出
+    // （无存档时是 undefined，与历史行为一致）。guard 的释放不依赖它，先行执行。
     const closing = notifier.close();
     if (guard === null) ownedGuard.dispose();
     return closing;

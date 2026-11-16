@@ -373,6 +373,12 @@ export function createImHostPlugin(internals = {}) {
               resolve(config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')),
               'integrations', 'dsh-im', 'notification-first-prompts.json',
             ),
+            // 非 IM 会话通知聚合话题存档：与 firstPromptFile/bot-sessions.json
+            // 同目录同 dshHome 口径，重启后把「会话→通知话题」回填。
+            sessionNoticeTopicFile: join(
+              resolve(config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh')),
+              'integrations', 'dsh-im', 'session-notice-topics.json',
+            ),
           });
           // The Host question waterfall reaches the notifier through the
           // service, which is created before the channels and stays the same

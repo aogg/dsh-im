@@ -4,6 +4,7 @@ import { DEFAULT_TIMEOUT_NOTICE_MINUTES } from '../../src/channels/shared/bot-wo
 import { normalizeDeliverySuggestion, normalizeDeliveryTarget } from './delivery-adapter.mjs';
 import { COMPETITIVE_APPROVAL_CHANNELS } from '../../src/channels/shared/harness-approval.mjs';
 import { t } from '../../src/channels/shared/i18n.mjs';
+import { managedTopicKey } from '../../src/channels/feishu/message-utils.mjs';
 import { validateModelOptions } from '../../src/channels/shared/model-setting.mjs';
 import { workspaceMatchesBinding } from '../../src/channels/shared/workspace-binding.mjs';
 import { harnessQuestionText, questionNoticeFieldsText } from '../../src/channels/shared/harness-question.mjs';
@@ -233,6 +234,14 @@ export class DeliveryService {
   #adapters = new Map();
   #unavailableSessionSyncChannels;
   #sessionOriginArchive;
+  /**
+   * 非 IM 会话的「通知聚合话题」档案（session-notice-topic-store）。首次超时/
+   * 提问/完成时给会话合成一个飞书托管话题来源，后续所有事件通知都按来源回投
+   * 进这个话题。缺省 null 时 `ensureSessionNoticeTopic` 直接降级，行为不变。
+   */
+  #sessionNoticeTopics;
+  /** 同一 sessionId 的话题创建在途 Promise：并发只向渠道要一次根消息。 */
+  #noticeTopicInflight = new Map();
   dsBot;
   /**
    * The process-wide notification action provider registry. Public on purpose:
@@ -241,7 +250,10 @@ export class DeliveryService {
    */
   actionProviders;
 
-  constructor({ unavailableSessionSyncChannels = [], dsBot, actionProviders = null, sessionOriginArchive = null } = {}) {
+  constructor({
+    unavailableSessionSyncChannels = [], dsBot, actionProviders = null,
+    sessionOriginArchive = null, sessionNoticeTopicStore = null,
+  } = {}) {
     if (!Array.isArray(unavailableSessionSyncChannels)
       || unavailableSessionSyncChannels.some((channel) => (
         typeof channel !== 'string' || !CHANNEL_PATTERN.test(channel)
@@ -254,6 +266,8 @@ export class DeliveryService {
     // 会话来源档案（bot-session-registry）：聊天切走、活绑定消失后的反查兜底。
     // 缺省 null 只丢「按来源回投提问」这一增强，其余行为完全不变。
     this.#sessionOriginArchive = sessionOriginArchive;
+    // 非 IM 会话的通知聚合话题档案；缺省 null 时话题合成直接降级。
+    this.#sessionNoticeTopics = sessionNoticeTopicStore;
   }
 
   /**
@@ -264,6 +278,16 @@ export class DeliveryService {
    */
   attachSessionOriginArchive(archive) {
     this.#sessionOriginArchive = archive && typeof archive === 'object' ? archive : null;
+  }
+
+  /**
+   * Attach the durable session-notice-topic archive after construction (same
+   * lifecycle as the session-origin archive: the Host creates the store when
+   * the notifier mounts and hands it over through this method). Until attached
+   * the service behaves exactly as if no topic archive were configured.
+   */
+  attachSessionNoticeTopicStore(store) {
+    this.#sessionNoticeTopics = store && typeof store === 'object' ? store : null;
   }
 
   async listDsBotSessions() {
@@ -1138,6 +1162,113 @@ export class DeliveryService {
       // 供编排层按「同一聊天」去重：避免通知在主 feed 与话题里重复出现。
       route: structuredClone(target.route),
     };
+  }
+
+  /**
+   * 给「非 IM 创建的会话」合成一个通知聚合话题：把该会话后续的事件通知都当成
+   * 来源话题回投（与 IM 会话的 originTopic 回投复用同一条链路）。
+   *
+   * - 已有 IM 来源（resolveSessionOriginTarget 命中）→ 不建新话题，保持原来源；
+   * - 档案里已有本会话的话题 → 复用（顺手重记一次来源档案，防存档淘汰）；
+   * - 同一 sessionId 并发只向渠道要一次根消息（inflight Map）；
+   * - 否则向工作区通知目标（飞书群）发一条根消息，拿它的 message_id 合成
+   *   managed-topic 键，记进来源档案 + 本存档，返回可直接塞进 targets 的
+   *   origin match；
+   * - 非飞书/无群目标/发送失败/无 message_id/无存档 → 返回 null，调用方维持
+   *   既有工作区扇出，零回归。
+   *
+   * @returns {Promise<object|null>} 形如 resolveSessionOriginTarget 的 match
+   *   （含 originTopic / target / route），或 null 表示未建/无需建话题。
+   */
+  async ensureSessionNoticeTopic(sessionId, workspace, rootNotice, {
+    event = 'completed', targets = null,
+  } = {}) {
+    if (typeof sessionId !== 'string' || !sessionId
+      || typeof workspace !== 'string' || !workspace
+      || !this.#sessionNoticeTopics
+      || typeof rootNotice !== 'string' || !rootNotice.trim()) return null;
+    // 1) IM 会话（或此前已合成过）已有来源：直接沿用，不另建话题。
+    let origin = null;
+    try {
+      origin = await this.resolveSessionOriginTarget(sessionId);
+    } catch {
+      origin = null;
+    }
+    if (origin) return null;
+    // 2) 本会话已有聚合话题档案：复用。重记一次来源档案，避免档案被 LRU
+    //    淘汰后 resolveSessionOriginTarget 找不到来源。
+    const archived = this.#sessionNoticeTopics.get(sessionId);
+    if (archived?.originTopic) {
+      this.rememberConversationSession(
+        archived.botId, archived.channel ?? 'feishu',
+        archived.originTopic.conversationKey, sessionId,
+      );
+      return this.#noticeMatchFromArchive(archived);
+    }
+    // 3) 并发去重：同一会话的多条同时到达的通知共享同一次话题创建。
+    if (this.#noticeTopicInflight.has(sessionId)) return this.#noticeTopicInflight.get(sessionId);
+    const pending = this.#createSessionNoticeTopic(sessionId, workspace, rootNotice, { event, targets })
+      .catch(() => null)
+      .finally(() => this.#noticeTopicInflight.delete(sessionId));
+    this.#noticeTopicInflight.set(sessionId, pending);
+    return pending;
+  }
+
+  /** 把档案记录还原成 resolveSessionOriginTarget 同形的 origin match。 */
+  #noticeMatchFromArchive(archived) {
+    const topic = archived.originTopic;
+    const route = structuredClone(archived.route ?? archived.target?.route ?? {});
+    const target = archived.target && typeof archived.target === 'object'
+      && !Array.isArray(archived.target)
+      ? structuredClone(archived.target)
+      : { targetId: ORIGIN_NOTICE_TARGET_ID, kind: 'group', route: structuredClone(route) };
+    return {
+      channel: archived.channel ?? 'feishu',
+      botId: archived.botId,
+      targetId: ORIGIN_NOTICE_TARGET_ID,
+      target: { ...target, targetId: ORIGIN_NOTICE_TARGET_ID },
+      originTopic: structuredClone(topic),
+      route,
+    };
+  }
+
+  /**
+   * 真正创建话题：发一条根消息到飞书群通知目标，用它的 message_id 作为托管
+   * 话题根，写来源档案与本存档。任何一步失败都 fail-open 返回 null。
+   */
+  async #createSessionNoticeTopic(sessionId, workspace, rootNotice, { event, targets }) {
+    const candidates = Array.isArray(targets)
+      ? targets
+      : await this.listWorkspaceNotificationTargets(workspace, event);
+    // 只有飞书群目标支持 receipt 回执（拿根消息 id）；其他渠道/单聊明确降级。
+    const match = candidates.find((candidate) => (
+      candidate?.channel === 'feishu'
+      && candidate.target?.kind === 'group'
+      && typeof candidate.target?.route?.chatId === 'string'
+      && candidate.target.route.chatId
+    ));
+    if (!match) return null;
+    const adapter = await this.#adapterFor(match.botId);
+    if (adapter.channel !== 'feishu' || typeof adapter.sendText !== 'function') return null;
+    const result = await adapter.sendText(match.botId, match.target, rootNotice, { receipt: true });
+    const messageId = result?.receipt?.messageId;
+    if (typeof messageId !== 'string' || !messageId) return null;
+    const chatId = match.target.route.chatId;
+    // 托管话题键：`group:<chatId>:managed:<根消息id>`；飞书对根消息的
+    // reply_in_thread 回复即落进这个话题。
+    const conversationKey = managedTopicKey(`group:${chatId}`, messageId);
+    const originTopic = { conversationKey, rootMessageId: messageId };
+    this.rememberConversationSession(match.botId, 'feishu', conversationKey, sessionId);
+    const noticeMatch = {
+      channel: 'feishu',
+      botId: match.botId,
+      targetId: ORIGIN_NOTICE_TARGET_ID,
+      target: { targetId: ORIGIN_NOTICE_TARGET_ID, kind: 'group', route: { chatId } },
+      originTopic,
+      route: { chatId },
+    };
+    this.#sessionNoticeTopics.set(sessionId, { ...noticeMatch, createdAt: Date.now() });
+    return noticeMatch;
   }
 
   /**
