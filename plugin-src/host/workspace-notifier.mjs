@@ -38,6 +38,12 @@ const NOTICE_BODY_CEILING_MARKER = `……（正文超过 ${MAX_NOTICE_BODY_CHAR
 const MAX_FIRST_PROMPTS = FIRST_PROMPT_STORE_LIMIT;
 /** Session id → direct parent Session id, bounded the same way as firstPrompts. */
 const MAX_SESSION_PARENTS = 1_000;
+/**
+ * 族上「待发完成通知」的条数上限：一个族最多压住一条，因此这里等价于族数上限。
+ * 与 firstPrompts/sessionParents 同风格先入先出淘汰，保证「族永远不空闲」
+ * （子代理会话中途死掉、再没有 turn/end）时也不会无限增长。
+ */
+const MAX_PENDING_FAMILY_NOTICES = 1_000;
 /** Upper bound for one parent-chain walk when resolving a session family key. */
 const MAX_FAMILY_DEPTH = 64;
 /** A host boot counts only while the process is younger than this. */
@@ -1092,6 +1098,15 @@ export function createWorkspaceNotifier({
   // 落定的 Promise<boolean>（是否真的投递出去了）。它只用来串行化并发的同阈值
   // 到点事件——失败时不记账，等它的兄弟看到 false 后照常补发。
   const familyInflight = new Map();
+  // 族上「待发完成/失败通知」：familyKey → 父会话那一回合的发送快照。
+  //
+  // 为什么需要：父会话的 turn/end 先到、子代理（乃至孙代理）还在干活时，IM 侧
+  // 立刻收到的「任务完成」是假的——父会话只是把活派下去了；而子代理真正干完
+  // 那一刻反而完全静默（子代理会话自己不产通知）。所以族里还有活动回合时把
+  // 这条通知压在这里，等最后一个活动回合结束时只发一条，正文取父会话那一回合
+  // 的最终回复。同族只留最新一份快照（父会话中途又跑一回合就覆盖），整族一次
+  // 连续活动窗口内至多一条。只活在内存里：宿主重启即丢，与超时通知记账同口径。
+  const pendingFamilyNotices = new Map();
   let closed = false;
   // The registry lives on the delivery service (one per process); the option
   // exists so a caller can inject one explicitly. Without a registry the
@@ -1498,6 +1513,113 @@ export function createWorkspaceNotifier({
     return true;
   };
 
+  /**
+   * 族里是否还有本会话之外的活回合（`turns` 每会话至多一个 state）。判定口径与
+   * 超时通知的族内窗口一致：同 `familyKey` 即同一次连续活动窗口。
+   */
+  const hasActiveFamilyTurns = (familyKey, sessionId) => {
+    for (const [activeId, active] of turns) {
+      if (activeId === sessionId) continue;
+      if ((active.familyKey ?? activeId) === familyKey) return true;
+    }
+    return false;
+  };
+
+  /**
+   * 记/覆盖族上的待发通知：同族只留最新一份快照（父会话又跑完一回合就覆盖，
+   * 不堆积多条），族数按 MAX_PENDING_FAMILY_NOTICES 先入先出淘汰。
+   */
+  const rememberPendingFamilyNotice = (familyKey, pending) => {
+    pendingFamilyNotices.delete(familyKey);
+    pendingFamilyNotices.set(familyKey, pending);
+    while (pendingFamilyNotices.size > MAX_PENDING_FAMILY_NOTICES) {
+      const oldest = pendingFamilyNotices.keys().next().value;
+      if (oldest === undefined) break;
+      pendingFamilyNotices.delete(oldest);
+      logger.debug?.(
+        `[dsh-im][事件通知][完成通知][族级压发] evicted family=${oldest}`
+          + ` limit=${MAX_PENDING_FAMILY_NOTICES}`,
+      );
+    }
+  };
+
+  /**
+   * 一条回合结束通知的完整发送快照。压住期间不再重算任何字段——时间与耗时都
+   * 停在父会话 turn/end 那一刻，补发时正文/结构化 notice/noticeId 逐字复用。
+   */
+  const composeTurnNotice = (state, reason, outcome) => {
+    const title = sessionTitle(state.session);
+    const label = workspaceLabel(state.workspace, workspaceEntriesNow());
+    const context = {
+      label,
+      title,
+      sessionId: state.sessionId,
+      firstPrompt: firstPromptOf(firstPrompts, state.sessionId, state.triggerKind),
+      prompt: state.prompt,
+      startedAt: state.startedAt,
+    };
+    // 通知实例 id：同一事件的多个投递目标共用一个 noticeId，飞书 bridge 侧
+    // 再按 chatId 派生各自的状态键（见 presentNoticeCard）。
+    const noticeId = randomUUID();
+    if (outcome.family === 'completed') {
+      const completed = completedNotice({
+        ...context,
+        body: ceiling(state.assistant.text) || null,
+      });
+      return {
+        event: 'completed',
+        text: completed.text,
+        severity: outcome.severity,
+        notice: { ...completed.notice, noticeId },
+        title,
+        label,
+        error: null,
+      };
+    }
+    const failed = failureNotice({ ...context, reason, severity: outcome.severity });
+    return {
+      event: 'failed',
+      text: failed.text,
+      severity: outcome.severity,
+      notice: { ...failed.notice, noticeId },
+      title,
+      label,
+      // Warning and info notices merge on kind + message head; the guard
+      // decides whether this exact failure was already reported recently.
+      error: {
+        kind: failureLabel(reason),
+        message: reason?.error?.message ?? reason?.message ?? '',
+      },
+    };
+  };
+
+  /** 按快照真正投递一条通知：回投、限流、按钮、注入管线全走既有 notify 路径。 */
+  const sendTurnNotice = async (state, composed) => {
+    await notify(state.session, state, composed.event, composed.text, {
+      severity: composed.severity,
+      notice: composed.notice,
+      title: composed.title,
+      label: composed.label,
+      ...(composed.error ? { error: composed.error } : {}),
+    });
+  };
+
+  /**
+   * 族里最后一个活动回合结束（某个子代理会话 turn/end）时补发压住的那条通知。
+   * 取走 pending 是同步的：enqueue 只按会话串行，同族两条 subagent turn/end
+   * 可能并行到这里——先取走的发，后到的看到空直接放弃，保证族内只发一条。
+   */
+  const flushPendingFamilyNotice = async (familyKey) => {
+    const pending = pendingFamilyNotices.get(familyKey);
+    if (!pending) return;
+    pendingFamilyNotices.delete(familyKey);
+    logger.debug?.(
+      `[dsh-im][事件通知][完成通知][族级压发] flushed family=${familyKey}`
+        + ` session=${pending.state.sessionId} event=${pending.event}`,
+    );
+    await sendTurnNotice(pending.state, pending);
+  };
+
   const processEvent = async (sessionId, session, event, origin) => {
     if (closed || !event || typeof event !== 'object') return;
     // 血缘记忆入口：任何一次会话事件都带着 header.parentSession，记下来供
@@ -1606,51 +1728,37 @@ export function createWorkspaceNotifier({
     // 族内窗口判定：本回合结束后族里再没有活动回合，才清掉该族已发阈值，
     // 下一次工作重新从零计数（父会话先结束、子会话还在跑时不清）。
     releaseFamily(state.familyKey);
-    if (!state.workspace) return;
-    if (state.session?.header?.origin === 'subagent') return;
-    const title = sessionTitle(state.session);
-    const reason = event.data?.reason;
-    const entries = workspaceEntriesNow();
-    const label = workspaceLabel(state.workspace, entries);
-    const context = {
-      label,
-      title,
-      sessionId: state.sessionId,
-      firstPrompt: firstPromptOf(firstPrompts, state.sessionId, state.triggerKind),
-      prompt: state.prompt,
-      startedAt: state.startedAt,
-    };
-    const outcome = turnOutcome(reason);
-    if (!outcome) return;
-    // 通知实例 id：同一事件的多个投递目标共用一个 noticeId，飞书 bridge 侧
-    // 再按 chatId 派生各自的状态键（见 presentNoticeCard）。
-    const noticeId = randomUUID();
-    if (outcome.family === 'completed') {
-      const completed = completedNotice({
-        ...context,
-        body: ceiling(state.assistant.text) || null,
-      });
-      await notify(state.session, state, 'completed', completed.text, {
-        severity: outcome.severity,
-        notice: { ...completed.notice, noticeId },
-        title,
-        label,
-      });
+    const familyKey = state.familyKey ?? sessionId;
+    // 子代理会话自己从来不发完成/失败通知（它的回合属于父会话派生的工作），但
+    // 它可能是族里最后一个结束的回合：父会话那一回合的通知正压在族上，此时补发
+    // 出去。没有 pending 时保持「子代理会话静默」的既有语义。
+    if (state.session?.header?.origin === 'subagent') {
+      if (pendingFamilyNotices.has(familyKey) && !hasActiveFamilyTurns(familyKey, sessionId)) {
+        await flushPendingFamilyNotice(familyKey);
+      }
       return;
     }
-    const failed = failureNotice({ ...context, reason, severity: outcome.severity });
-    await notify(state.session, state, 'failed', failed.text, {
-      severity: outcome.severity,
-      notice: { ...failed.notice, noticeId },
-      title,
-      label,
-      // Warning and info notices merge on kind + message head; the guard
-      // decides whether this exact failure was already reported recently.
-      error: {
-        kind: failureLabel(reason),
-        message: reason?.error?.message ?? reason?.message ?? '',
-      },
-    });
+    if (!state.workspace) return;
+    const reason = event.data?.reason;
+    const outcome = turnOutcome(reason);
+    // 用户主动取消：静默，也不留 pending。
+    if (!outcome) return;
+    const composed = composeTurnNotice(state, reason, outcome);
+    // 父会话先跑完、子代理还在干活：这条「完成」在 IM 侧是假的（活刚派下去），
+    // 而子代理真正干完那一刻反而完全静默。族里还有活动回合就只压一份快照，等
+    // 最后一个活动回合结束时统一补发，整族一次连续活动窗口内至多一条。
+    if (hasActiveFamilyTurns(familyKey, sessionId)) {
+      rememberPendingFamilyNotice(familyKey, { familyKey, state, ...composed });
+      logger.debug?.(
+        `[dsh-im][事件通知][完成通知][族级压发] held family=${familyKey}`
+          + ` session=${sessionId} event=${composed.event}`,
+      );
+      return;
+    }
+    // 族里没有别的活动回合：立刻照常发（与历史行为逐字一致），并清掉该族可能
+    // 残留的 pending——父会话上一回合压下的那条已被这一回合取代。
+    pendingFamilyNotices.delete(familyKey);
+    await sendTurnNotice(state, composed);
   };
 
   const tails = new Map();
@@ -1715,6 +1823,8 @@ export function createWorkspaceNotifier({
       familyFired.clear();
       familyInflight.clear();
       sessionParents.clear();
+      // 压在族上的待发完成通知同样是进程内观察：关闭后不再补发。
+      pendingFamilyNotices.clear();
       // 首条提示词存档收尾：立即写掉 debounce 窗口内还没落盘的改动（返回其
       // Promise，宿主若等待 effect 清理则写盘先于退出完成）。没有存档时保持
       // 原有的同步收尾不变（返回 undefined）。

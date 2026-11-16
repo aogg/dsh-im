@@ -1858,6 +1858,167 @@ test('independent sessions without a parent each keep their own timeout notice',
     '没有血缘的会话不会被族内去重跳过');
 });
 
+// ── 完成通知族级压发 ───────────────────────────────────────────────────────
+// 父会话先跑完、子代理还在干活时立刻发「完成」在 IM 侧是假的（活刚派下去），而
+// 子代理真正干完那一刻反而完全静默。族里还有活动回合就把这条通知压住，等最后
+// 一个活动回合结束时只发一条，正文/头信息取父会话那一回合的快照。
+
+/** 只挑完成/失败类通知（delivered 里可能还混着超时通知）。 */
+const turnEndNotices = (delivered) => delivered.filter((entry) => (
+  /^(✅\[完成\]|⚠️\[异常\]|ℹ️\[信息\])/u.test(entry.text)
+));
+
+/** 子代理会话的中间输出：只进 state，不该出现在父会话的完成通知正文里。 */
+const assistantSays = (notifier, session, text, turn = 1) =>
+  notifier.enqueue(session.id, session, {
+    type: 'assistant/message',
+    surfaceOp: 'append',
+    data: { turn, step: 0, message: { content: [{ type: 'text', text }] } },
+  }, 'other');
+
+test('a parent turn ending while a subagent still runs holds the notice until the family idles', async () => {
+  const delivered = [];
+  const { logger } = recordingLogger();
+  const notifier = timeoutHarness({ delivered, logger });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  await startTurn(notifier, parent);
+  await promptTurn(notifier, parent, '父任务提示词', 'rpc-parent');
+  await assistantSays(notifier, parent, '父会话的最终回复');
+  await startTurn(notifier, child);
+  await assistantSays(notifier, child, '子代理中间输出');
+
+  // 父会话先结束：子代理还有活动回合 → 压住，一条都不发。
+  await endTurn(notifier, parent, 1);
+  assert.equal(delivered.length, 0, '父会话先结束而子代理仍在跑时不投递');
+
+  // 子代理（族里最后一个活动回合）结束：补发恰好一条，正文是父会话的最终回复。
+  await endTurn(notifier, child, 1);
+  const notices = turnEndNotices(delivered);
+  assert.equal(notices.length, 1, '族空闲时恰好投递一条');
+  assert.match(notices[0].text, /^✅\[完成\] 任务完成\n/u);
+  assert.match(notices[0].text, /最终回复：父会话的最终回复/u);
+  assert.match(notices[0].text, /Session ID：session-parent/u);
+  assert.match(notices[0].text, /会话：父会话/u);
+  assert.match(notices[0].text, /本条提示词：父任务提示词/u);
+  assert.doesNotMatch(notices[0].text, /子代理中间输出/u, '正文不混入子代理输出');
+  // 按钮/结构化通知仍走既有 notify 路径，会话 ID 是父会话的。
+  assert.equal(notices[0].options.notice.severity, 'success');
+  assert.equal(notices[0].options.actions.sessionId, 'session-parent');
+});
+
+test('a two-level subagent chain delivers its family notice only when the last turn ends', async () => {
+  const delivered = [];
+  const notifier = timeoutHarness({ delivered });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  const grandchild = childSessionOf('session-grandchild', 'session-child');
+  await startTurn(notifier, parent);
+  await assistantSays(notifier, parent, '两级父回复');
+  await startTurn(notifier, child);
+  await startTurn(notifier, grandchild);
+
+  await endTurn(notifier, parent, 1);
+  assert.equal(delivered.length, 0, '子/孙还在跑，父会话结束不投递');
+  await endTurn(notifier, child, 1);
+  assert.equal(delivered.length, 0, '孙代理还在跑时依然压住');
+
+  await endTurn(notifier, grandchild, 1);
+  const notices = turnEndNotices(delivered);
+  assert.equal(notices.length, 1, '父→子→孙整条链只在最后一条回合结束时发一条');
+  assert.match(notices[0].text, /最终回复：两级父回复/u);
+  assert.match(notices[0].text, /Session ID：session-parent/u);
+});
+
+test('a second parent turn overwrites the held notice and the family still sends one notice', async () => {
+  const delivered = [];
+  const notifier = timeoutHarness({ delivered });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  await startTurn(notifier, parent, 1);
+  await assistantSays(notifier, parent, '第一次回复', 1);
+  await startTurn(notifier, child, 1);
+  await endTurn(notifier, parent, 1);
+  assert.equal(delivered.length, 0);
+
+  // 父会话又跑一回合再结束，子代理仍未结束：用最新这次快照覆盖旧 pending。
+  await startTurn(notifier, parent, 2);
+  await assistantSays(notifier, parent, '第二次回复', 2);
+  await endTurn(notifier, parent, 2);
+  assert.equal(delivered.length, 0, '子代理仍在跑，第二条也压住，不堆积');
+
+  await endTurn(notifier, child, 1);
+  const notices = turnEndNotices(delivered);
+  assert.equal(notices.length, 1, '整族一次连续活动窗口内只发一条');
+  assert.match(notices[0].text, /最终回复：第二次回复/u);
+  assert.doesNotMatch(notices[0].text, /第一次回复/u, '旧快照被最新一回合覆盖');
+});
+
+test('a parent failure with a running subagent is held and reported with its own severity', async () => {
+  const delivered = [];
+  const notifier = timeoutHarness({ delivered });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  await startTurn(notifier, parent);
+  await startTurn(notifier, child);
+  await endTurn(notifier, parent, 1, { kind: 'error', error: { message: 'boom' } });
+  assert.equal(delivered.length, 0, '失败通知同样压住');
+
+  await endTurn(notifier, child, 1);
+  const notices = turnEndNotices(delivered);
+  assert.equal(notices.length, 1);
+  assert.match(notices[0].text, /^⚠️\[异常\] 任务异常结束\n/u);
+  assert.match(notices[0].text, /原因：error/u);
+  assert.match(notices[0].text, /boom/u);
+  assert.match(notices[0].text, /Session ID：session-parent/u);
+  assert.equal(notices[0].options.notice.severity, 'warning', 'severity 与被压回合一致');
+});
+
+test('a subagent turn with no held family notice stays completely silent', async () => {
+  const delivered = [];
+  const { debug, logger } = recordingLogger();
+  const notifier = timeoutHarness({ delivered, logger });
+  const child = childSessionOf('session-child', 'session-parent');
+  await startTurn(notifier, child);
+  await assistantSays(notifier, child, '子代理独跑');
+  await endTurn(notifier, child, 1);
+  assert.equal(delivered.length, 0, '子代理会话自己永远不发完成/失败通知');
+  assert.equal(debug.some((line) => line.includes('[族级压发]')), false,
+    '没有 pending 时不走族级补发');
+});
+
+test('a user-cancelled parent turn leaves no held notice behind', async () => {
+  const delivered = [];
+  const notifier = timeoutHarness({ delivered });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  await startTurn(notifier, parent);
+  await startTurn(notifier, child);
+  await endTurn(notifier, parent, 1, { kind: 'aborted', reason: { kind: 'user' } });
+  assert.equal(delivered.length, 0, '用户主动取消保持静默');
+
+  // 子代理结束时族里没有 pending：不会凭空补出一条取消回合的通知。
+  await endTurn(notifier, child, 1);
+  assert.equal(delivered.length, 0, '取消的回合不产生 pending');
+});
+
+test('close() drops the held family notice instead of flushing it later', async () => {
+  const delivered = [];
+  const notifier = timeoutHarness({ delivered });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  await startTurn(notifier, parent);
+  await startTurn(notifier, child);
+  await endTurn(notifier, parent, 1);
+  assert.equal(delivered.length, 0);
+
+  notifier.close();
+  // close 之后再来的子代理 turn/end 一律不处理：压住的那条不会在关闭后补发。
+  await endTurn(notifier, child, 1);
+  await flushAsync();
+  assert.equal(delivered.length, 0, 'close() 清空 pending，关闭后不补发');
+});
+
 // ── 提问通知补字段（questionNotice）────────────────────────────────────────
 // presentQuestion() 向工作区通知目标呈现提问前，给 interaction 挂只读展示上
 // 下文 questionNotice { workspaceLabel, firstPrompt }；mock 服务从 delivered
