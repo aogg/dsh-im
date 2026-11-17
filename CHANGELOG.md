@@ -4,7 +4,7 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/).
 
-## [5.8.39] - 2026-11-19
+## [5.8.39] - 2026-11-17
 
 ### Added / 新增
 
