@@ -407,13 +407,29 @@ test('without a registry a w2 press is refused instead of crashing', async () =>
   assert.match(notices.at(-1)?.text ?? '', /过期/u);
 });
 
-test('more than 20 workspaces still fall back to the text list, injected options included', async () => {
+test('more than 20 workspaces still fall back to the text list, and the card never collects', async () => {
   const { paths } = await workspaceFixture(21);
-  const registry = registryWith(() => [{ key: 'open', label: '打开面板' }], () => ({ text: '不该到' }));
-  const { bridge, sent, cards } = bridgeFixture({ paths, registry });
-  await bridge.accept(message('/ws'));
-  assert.equal(cards.length, 0, 'no keyboard at all');
-  assert.match(sent.join('\n'), /当前 Harness Host 上存在的工作区（21）/u);
+  let resolves = 0;
+  const makeRegistry = () => registryWith(
+    () => { resolves += 1; return [{ key: 'open', label: '打开面板' }]; },
+    () => ({ text: '不该到' }),
+  );
+  const first = bridgeFixture({ paths, registry: makeRegistry() });
+  await first.bridge.accept(message('/ws'));
+  assert.equal(first.cards.length, 0, 'no keyboard at all');
+  assert.match(first.sent.join('\n'), /当前 Harness Host 上存在的工作区（21）/u);
+  // The cap is decided before the card would collect, so a listing this keyboard
+  // cannot hold never spends the shared deadline on it: the only call left is
+  // the separate pre-card exclusion lookup the listing snapshot runs (§9.9).
+  assert.equal(resolves, 1, 'the card path does not wake a provider for a list it cannot draw');
+  // With the exclusion lookup out of the picture (no binding, so it is not
+  // wired) the card path is the only possible collector — and it collects
+  // nothing at all.
+  resolves = 0;
+  const second = bridgeFixture({ paths, registry: makeRegistry(), workspaceSwitchAllowed: false });
+  await second.bridge.accept(message('/ws'));
+  assert.equal(second.cards.length, 0, 'still no keyboard');
+  assert.equal(resolves, 0, 'nothing collects for a card that cannot render');
 });
 
 test('a workspace press keeps the injected rows on the refreshed card', async () => {
@@ -428,20 +444,62 @@ test('a workspace press keeps the injected rows on the refreshed card', async ()
   assert.match(rows.at(-1)[0].text, /打开面板/u, 'the injected row is re-rendered too');
 });
 
-// ── Unbound workspace gate ────────────────────────────────────────────────
+// ── The unbound-workspace gate does not apply to text bridges ─────────────
 
-test('a bot without a workspace binding renders no injected row and refuses the press', async () => {
+test('the workspace-binding gate does not hide or block injected rows on a text bridge', async () => {
   const { paths } = await workspaceFixture(2);
   let presses = 0;
-  const registry = registryWith(() => [{ key: 'open', label: '打开面板' }], () => { presses += 1; return { text: '不该到' }; });
-  const { bridge, cards, notices } = bridgeFixture({ paths, registry, workspaceSwitchAllowed: false });
+  const registry = registryWith(
+    () => [{ key: 'open', label: '打开面板' }],
+    () => { presses += 1; return { text: '已打开' }; },
+  );
+  // The real scope probe of a Telegram bot with no notification binding answers
+  // `false` (bot-workspace-store: `hasNotificationBinding(botId)`). The shared
+  // text bridge does not consult it: `/ws` and its workspace buttons never did
+  // on this path, so the injected row sits under the same permission story.
+  const { bridge, cards, notices, edits } = bridgeFixture({ paths, registry, workspaceSwitchAllowed: false });
   await bridge.accept(message('/ws'));
   assert.equal(cards.length, 1, 'the workspace rows still render');
-  assert.equal(optionButtons(cards).length, 0, 'no injected row while unbound');
-  const nonce = parseTelegramWorkspaceCallback(workspaceButtons(cards)[0].callback_data).nonce;
-  await bridge.acceptCallback(callback(`w2|${nonce}|0`));
-  assert.equal(presses, 0);
-  assert.equal(notices.at(-1)?.text, '当前机器人未绑定工作区，暂不能切换。');
+  assert.equal(optionButtons(cards).length, 1, 'the injected row renders without a binding');
+  await bridge.acceptCallback(callback(optionButtons(cards)[0].callback_data));
+  assert.equal(presses, 1, 'the press reaches the provider');
+  assert.equal(notices.at(-1)?.text, '已打开');
+  assert.equal(edits.length, 1, 'the card is refreshed after the press');
+});
+
+test('the command-permission gate still refuses a text-bridge press with no binding', async () => {
+  const { paths } = await workspaceFixture(2);
+  const policy = createAccessPolicy({
+    direct: createAccessPolicyScope({
+      mode: 'open',
+      open: {
+        defaultCanExecuteCommands: true,
+        commandPermissionOverrides: [{ id: 'actor-b', canExecuteCommands: false }],
+      },
+      allowlist: { users: [] },
+    }),
+    group: createAccessPolicyScope({
+      mode: 'open',
+      open: { defaultCanExecuteCommands: true, commandPermissionOverrides: [] },
+      allowlist: { users: [] },
+    }),
+  });
+  let presses = 0;
+  const registry = registryWith(
+    () => [{ key: 'open', label: '打开面板' }],
+    () => { presses += 1; return { text: '不该到' }; },
+  );
+  const { bridge, cards, notices } = bridgeFixture({
+    paths,
+    registry,
+    workspaceSwitchAllowed: false,
+    accessPolicy: { getSettings: () => policy },
+  });
+  await bridge.accept(message('/ws'));
+  assert.equal(optionButtons(cards).length, 1, 'still rendered without a binding');
+  await bridge.acceptCallback(callback(optionButtons(cards)[0].callback_data, { senderId: 'actor-b' }));
+  assert.equal(presses, 0, 'the command gate is the gate that protects this surface');
+  assert.equal(notices.at(-1)?.text, COMMAND_PERMISSION_DENIED_MESSAGE);
 });
 
 // ── Channels without a workspace card ─────────────────────────────────────

@@ -4619,9 +4619,13 @@ export class FeishuHarnessBridge {
     const current = snapshot
       ? (snapshot.current ?? null)
       : (fromPicker ? (menu.current ?? null) : (this.#conversationWorkspace(key) ?? null));
-    const page = Number.isSafeInteger(workspacePage) && workspacePage >= 0
-      ? workspacePage
-      : (snapshot?.page ?? 0);
+    // The refresh re-renders the page this press belongs to. That page comes
+    // from the card *route* (`route.workspacePage`, 0 when the message has no
+    // route left), never from the picker snapshot: `#cardKeys` is capped at 200
+    // entries, so an old card whose route was evicted refreshes on page 1 —
+    // documented as a known limitation in docs/被扩展说明.md §9.3. `snapshot`
+    // still supplies paths/current; only the page is not remembered there.
+    const page = Number.isSafeInteger(workspacePage) && workspacePage >= 0 ? workspacePage : 0;
     const outcome = await this.#workspaceSwitchOptions.dispatch(providerId, optionKey, {
       channel: 'feishu',
       botId: this.#botId,
@@ -4725,10 +4729,12 @@ export class FeishuHarnessBridge {
    * 记下发出去的那张工作区卡的快照，供它上面的插件按钮按压时取用。
    *
    * 按 message id（而不是会话键）定位：同一会话开过菜单卡、会话卡之后，
-   * 旧工作区卡上的插件按钮仍然拿到它当初渲染的 paths/current/page。
+   * 旧工作区卡上的插件按钮仍然拿到它当初渲染的 paths/current。
    * `paths` 拷贝成冻结数组，之后 Host 快照变化也不会改写已发出的那张卡。
+   * 页号**不**记在这里：刷新用的页号来自卡片路由（`route.workspacePage`），
+   * 路由被 200 条容量淘汰后旧卡按压会回到第 1 页（见 docs §9.3 已知限制）。
    */
-  #rememberWorkspacePicker(messageId, { paths = [], current = null, page = 0 } = {}) {
+  #rememberWorkspacePicker(messageId, { paths = [], current = null } = {}) {
     if (!nonEmptyString(messageId)) return;
     if (this.#workspacePickers.size >= MAX_TRACKED_WORKSPACE_PICKERS) {
       const oldest = this.#workspacePickers.keys().next().value;
@@ -4738,7 +4744,6 @@ export class FeishuHarnessBridge {
     this.#workspacePickers.set(messageId, {
       paths: Object.freeze(Array.isArray(paths) ? [...paths] : []),
       current: typeof current === 'string' && current ? current : null,
-      page: Number.isSafeInteger(page) && page > 0 ? page : 0,
       expiresAt: Date.now() + MENU_TTL_MS,
     });
   }
@@ -4934,8 +4939,9 @@ export class FeishuHarnessBridge {
       );
       // Per-card snapshot (keyed by message id): the single #menus slot above
       // is overwritten by any other menu card, but this card's own injected
-      // buttons must keep answering with what it rendered.
-      this.#rememberWorkspacePicker(messageId, { paths, current, page });
+      // buttons must keep answering with what it rendered. The page is not part
+      // of it — the card route carries that.
+      this.#rememberWorkspacePicker(messageId, { paths, current });
     } catch (error) {
       await this.#sendFailure(chatId, error, { logLabel: 'workspace list', replyTo });
     }

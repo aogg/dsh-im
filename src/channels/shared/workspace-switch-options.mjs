@@ -430,8 +430,12 @@ export function createWorkspaceSwitchProviders({
         && excludePaths.length >= WORKSPACE_SWITCH_EXCLUDE_TOTAL_MAX_PATHS) break;
       const remaining = deadlineAt - Date.now();
       if (remaining <= 0) {
+        // Skipped, not timed out: the card's single deadline ran out while the
+        // earlier providers were resolving, so this provider was never called.
+        // Logging that as `timeout` made it indistinguishable from one that ran
+        // and hung, which is exactly the case an operator needs to tell apart.
         logger?.debug?.(
-          `[dsh-im] workspace switch option provider timeout: ${provider.id}`,
+          `[dsh-im] workspace switch option provider budget-exhausted: ${provider.id}`,
         );
         continue;
       }

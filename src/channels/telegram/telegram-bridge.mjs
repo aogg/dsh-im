@@ -153,6 +153,12 @@ export function parseTelegramWorkspaceOptionCallback(data) {
  * pre-extension card.
  */
 export const TELEGRAM_WORKSPACE_CARD = Object.freeze({
+  /**
+   * How many workspace rows this keyboard can carry. The shared bridge reads it
+   * to decide *before* collecting plugin options that this listing has to fall
+   * back to the text list — `render()` enforces the very same number below.
+   */
+  maxWorkspacePaths: MAX_WORKSPACE_BUTTONS,
   render(listing, { nonce, options } = {}) {
     if (typeof nonce !== 'string' || !nonce) return null;
     const paths = Array.isArray(listing?.paths) ? listing.paths : [];

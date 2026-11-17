@@ -224,6 +224,45 @@ test('collect() spends one shared deadline, not one budget per provider', async 
   assert.ok(logs.some((line) => line.includes('timeout') && line.includes('second-slow')));
 });
 
+test('a provider skipped for an exhausted budget is logged as budget-exhausted, not timeout', async () => {
+  const logs = [];
+  const registry = createWorkspaceSwitchProviders({
+    logger: { debug(message) { logs.push(message); }, warn() {}, info() {}, error() {} },
+    resolveTimeoutMs: 30,
+  });
+  const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+  registry.register({
+    id: 'first-hangs',
+    priority: 1,
+    resolve: async () => {
+      await wait(200);
+      return [{ key: 'first', label: '第一个' }];
+    },
+    handle: () => ({}),
+  });
+  let secondCalls = 0;
+  registry.register({
+    id: 'second-skipped',
+    priority: 2,
+    resolve: () => {
+      secondCalls += 1;
+      return [{ key: 'second', label: '第二个' }];
+    },
+    handle: () => ({}),
+  });
+  const { options } = await registry.collect({ channel: 'feishu' });
+  assert.deepEqual([...options], [], 'the hung provider loses its options');
+  assert.equal(secondCalls, 0, 'the provider the budget no longer fits never runs');
+  assert.ok(
+    logs.some((line) => line.includes('provider budget-exhausted: second-skipped')),
+    'being skipped is its own reason, so the log line is actionable',
+  );
+  assert.ok(
+    !logs.some((line) => line.includes('provider timeout: second-skipped')),
+    'a provider that never ran is not reported as a timeout',
+  );
+});
+
 test('malformed option items are dropped one by one, valid ones survive', async () => {
   const registry = createWorkspaceSwitchProviders({ logger: silent });
   registry.register({

@@ -2454,12 +2454,20 @@ export class TextHarnessBridge {
     if (!listing
       || typeof this.#workspaceCard?.render !== 'function'
       || typeof this.#bot.sendInteractionCard !== 'function') return false;
+    const paths = Array.isArray(listing.paths) ? listing.paths : [];
+    // The card's own size cap is decided here, before anything is collected: a
+    // listing the keyboard cannot hold (Telegram: more than 20 rows) falls back
+    // to the text list without spending the providers' shared deadline or
+    // waking a single `resolve()`. The card would reject that listing anyway, so
+    // the visible result is unchanged — only the pointless collection is gone.
+    const maxPaths = this.#workspaceCard.maxWorkspacePaths;
+    if (Number.isSafeInteger(maxPaths) && maxPaths > 0 && paths.length > maxPaths) return false;
     const nonce = randomBytes(WORKSPACE_CARD_NONCE_BYTES).toString('base64url');
     // Injected plugin options are collected before the card renders: the card
     // must know their count to lay out the extra rows, and a slow/broken
     // provider only loses its own row (collect() is fail-open and bounded).
     const { options } = await this.#collectWorkspaceSwitchOptions(conversationKey, {
-      paths: Array.isArray(listing.paths) ? listing.paths : [],
+      paths,
       current: typeof listing.current === 'string' ? listing.current : null,
     });
     // Byte-identical contract: with no injected option the render call receives
@@ -2513,14 +2521,19 @@ export class TextHarnessBridge {
    * stays byte-identical when nobody registered a provider. `collect()` already
    * applies the whole card's single deadline and the per-provider fail-open
    * budget; the outer catch only covers a registry that is not a registry.
+   *
+   * Deliberately **not** gated on `#workspaceSwitchAllowed()`: on a text
+   * channel the existing `/ws` picker and its workspace buttons never consulted
+   * that assistant-center gate — it belongs to Feishu's assistant center, and a
+   * bot without a notification binding still switches workspaces here — so an
+   * injected row must not be gated harder than the rows around it. The press
+   * keeps the command-permission gate, which is the gate that actually protects
+   * this surface. Feishu keeps its own binding gate in
+   * `FeishuHarnessBridge.#collectWorkspaceSwitchOptions`.
    */
   async #collectWorkspaceSwitchOptions(key, { paths = [], current = null } = {}) {
     const empty = { options: null, excludePaths: [] };
     if (!this.#workspaceSwitchOptions) return empty;
-    // Same assistant-center gate as the workspace entry itself: a bot without a
-    // notification binding cannot switch workspaces, so plugin buttons must not
-    // render there either (the workspace rows keep their pre-extension shape).
-    if (!this.#workspaceSwitchAllowed()) return empty;
     try {
       const collected = await this.#workspaceSwitchOptions.collect({
         channel: this.#descriptor.key,
@@ -2574,9 +2587,14 @@ export class TextHarnessBridge {
   }
 
   /**
-   * The bot's workspace-switch gate (`workspaceSwitchAllowed`), the same one the
-   * assistant center uses. A harness without the probe (old host, tests) is
-   * treated as allowed so nothing changes for channels that never had a gate.
+   * The bot's workspace-switch gate (`workspaceSwitchAllowed`).
+   *
+   * Only `#workspaceExcludePaths()` reads it on this bridge: hiding workspaces
+   * is the assistant-center-flavoured surface (Feishu gates it through the very
+   * same probe), while the picker's injected rows and their presses
+   * deliberately do not — see `#collectWorkspaceSwitchOptions`. A harness
+   * without the probe (old host, tests) is treated as allowed so nothing
+   * changes for channels that never had a gate.
    */
   #workspaceSwitchAllowed() {
     if (typeof this.#harness?.workspaceSwitchAllowed !== 'function') return true;
@@ -2805,10 +2823,11 @@ export class TextHarnessBridge {
       isCommand: true,
     });
     if (!decision.allowed) return notice(t(COMMAND_PERMISSION_DENIED_MESSAGE));
-    // Same assistant-center gate as rendering: no binding, no dispatch.
-    if (!this.#workspaceSwitchAllowed()) {
-      return notice(t('当前机器人未绑定工作区，暂不能切换。'));
-    }
+    // No `#workspaceSwitchAllowed()` here either (see
+    // #collectWorkspaceSwitchOptions): this bridge's workspace presses were
+    // never gated on the assistant-center binding, so an injected press keeps
+    // exactly the same permission story. `entry.optionSlots` is the ownership
+    // proof — a press only reaches a provider the card itself offered.
     const slots = Array.isArray(entry.optionSlots) ? entry.optionSlots : [];
     const slot = Number.isSafeInteger(press.slot) ? press.slot : -1;
     const target = slot >= 0 && slot < slots.length ? slots[slot] : null;
