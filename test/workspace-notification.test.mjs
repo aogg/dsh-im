@@ -298,6 +298,109 @@ test('completed notices carry workspace title, session id, prompts, time and dur
   assert.match(text, /耗时：(?:\d+分)?\d+秒/);
 });
 
+test('completed notice carries model/steps/token/context metrics sampled from the turn', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user' } },
+  }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'request/header',
+    data: { header: { config: { provider: 'deepseek', model: 'deepseek-chat' } }, reason: 'new' },
+  }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'step/start', data: { turn: 1, step: 0 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'tool/call', data: { turn: 1, step: 0, callId: 'c1', name: 'bash', arguments: '{}' },
+  }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'request/context', data: { turn: 1, contextWindow: 1_000_000 },
+  }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'assistant/message',
+    surfaceOp: 'append',
+    data: {
+      turn: 1, step: 0,
+      message: { content: [{ type: 'text', text: '做完了' }] },
+      usage: { inputTokens: 600_000, cacheReadTokens: 200_000, outputTokens: 100_000 },
+    },
+  }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } },
+  }, 'other');
+  await notifier.whenIdle();
+  assert.equal(delivered.length, 1);
+  const text = delivered[0].text;
+  assert.match(text, /模型：deepseek\/deepseek-chat\n/u);
+  assert.match(text, /步数：1 步 · 工具调用 1 次\n/u);
+  assert.match(text, /Token：入 60\.00万 · 出 10\.00万（缓存读 20\.00万）\n/u);
+  assert.match(text, /上下文：80\.00万 \/ 100\.00万（80%）\n/u);
+  // 既有七行字段块与正文原样保留。
+  assert.match(text, /✅\[完成\] 任务完成\n/u);
+  assert.match(text, /耗时：(?:\d+分)?\d+秒\n/u);
+  assert.match(text, /最终回复：做完了/u);
+});
+
+test('completed notice degrades the four metric lines to — when usage and context are absent', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user' } },
+  }, 'other');
+  // turn 不匹配的 request/context 必须被忽略，不能污染本回合的窗口字段。
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'request/context', data: { turn: 2, contextWindow: 1_000_000 },
+  }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'assistant/message', surfaceOp: 'append',
+    data: { turn: 1, step: 0, message: { content: [{ type: 'text', text: '做完了' }] } },
+  }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } },
+  }, 'other');
+  await notifier.whenIdle();
+  assert.equal(delivered.length, 1);
+  const text = delivered[0].text;
+  assert.match(text, /模型：—\n/u);
+  assert.match(text, /步数：— · 工具调用 —\n/u);
+  assert.match(text, /Token：—\n/u);
+  assert.match(text, /上下文：—\n/u);
+  assert.match(text, /最终回复：做完了/u);
+  assert.match(text, /耗时：(?:\d+分)?\d+秒\n/u);
+});
+
+test('completed notice keeps the latest prompt-side sample and counts interrupted messages', async () => {
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 1 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'request/context', data: { turn: 1, contextWindow: 1_000_000 },
+  }, 'other');
+  // 被中断的消息：usage 与 pressure 同样计入（与 usage 累加同口径）。
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'assistant/message', surfaceOp: 'append',
+    data: { turn: 1, step: 0, interrupted: true, message: { content: [] }, usage: { inputTokens: 200_000 } },
+  }, 'other');
+  // 后一次常规采样覆盖前值：400000+100000=500000 → 50%。
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'assistant/message', surfaceOp: 'append',
+    data: {
+      turn: 1, step: 1,
+      message: { content: [{ type: 'text', text: '做完了' }] },
+      usage: { inputTokens: 400_000, cacheReadTokens: 100_000 },
+    },
+  }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, {
+    type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } },
+  }, 'other');
+  await notifier.whenIdle();
+  assert.equal(delivered.length, 1);
+  const text = delivered[0].text;
+  assert.match(text, /上下文：50\.00万 \/ 100\.00万（50%）\n/u);
+  assert.match(text, /Token：入 60\.00万 · 出 0（缓存读 10\.00万）\n/u);
+});
+
 test('the first prompt of a session survives later turns; unknown fields render as —', async () => {
   const delivered = [];
   const { notifier } = harness({ workspace: '/code/www/demo', delivered });

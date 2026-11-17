@@ -215,11 +215,11 @@ const TIMEOUT_IDLE_STALL_MS = 5 * 60_000;
  */
 const TIMEOUT_MODEL_READ_TIMEOUT_MS = 3_000;
 
-/** token 数的可读缩写：一万以内原样，更大按「万/亿」保留 1–2 位小数。 */
+/** token 数的可读缩写：一万以内原样，更大按「万/亿」统一保留 2 位小数。 */
 function formatTokens(value) {
   if (!Number.isFinite(value) || value < 0) return null;
   if (value < 10_000) return String(Math.round(value));
-  if (value < 100_000_000) return `${(value / 10_000).toFixed(value < 1_000_000 ? 2 : 1)}万`;
+  if (value < 100_000_000) return `${(value / 10_000).toFixed(2)}万`;
   return `${(value / 100_000_000).toFixed(2)}亿`;
 }
 
@@ -263,6 +263,43 @@ function modelText(model) {
   return `${model.provider}/${model.model}${model.effort ? `（推理 ${model.effort}）` : ''}`;
 }
 
+/** Token 累计行的统一渲染：入/出·缓存读·缓存写·推理，全空落「Token：—」。 */
+function tokenUsageLine(usage) {
+  if (usage && Object.values(usage).some((value) => value > 0)) {
+    const extras = [];
+    if (usage.cacheRead > 0) extras.push(`缓存读 ${formatTokens(usage.cacheRead)}`);
+    if (usage.cacheWrite > 0) extras.push(`缓存写 ${formatTokens(usage.cacheWrite)}`);
+    if (usage.reasoning > 0) extras.push(`推理 ${formatTokens(usage.reasoning)}`);
+    return `Token：入 ${formatTokens(usage.input)} · 出 ${formatTokens(usage.output)}`
+      + (extras.length > 0 ? `（${extras.join(' · ')}）` : '');
+  }
+  return 'Token：—';
+}
+
+/**
+ * 完成通知的四行性能字段（固定行数，缺值落「—」，与超时通知同约定）：
+ * 模型 / 步数·工具调用 / Token 累计 / 上下文占用。供 composeTurnNotice 用回合
+ * state 生成，族级压发的冻结快照因此也带上这些字段；不发起任何 RPC。
+ */
+function completionMetricsLines({ model = null, steps = null, toolCalls = 0, usage = null, contextWindow = null, pressureTokens = null } = {}) {
+  const modelLine = `模型：${modelText(model) ?? '—'}`;
+  const stepText = Number.isSafeInteger(steps) ? `${steps + 1} 步` : null;
+  const toolText = toolCalls > 0 ? `${toolCalls} 次` : null;
+  let progressLine;
+  if (stepText && toolText) progressLine = `步数：${stepText} · 工具调用 ${toolText}`;
+  else if (stepText) progressLine = `步数：${stepText} · 工具调用 —`;
+  else if (toolText) progressLine = `步数：— · 工具调用 ${toolText}`;
+  else progressLine = '步数：— · 工具调用 —';
+  const tokenLine = tokenUsageLine(usage);
+  const windowText = formatTokens(contextWindow);
+  const pressureText = formatTokens(pressureTokens);
+  let contextLine = '上下文：—';
+  if (windowText && pressureText && contextWindow > 0) {
+    contextLine = `上下文：${pressureText} / ${windowText}（${Math.round(pressureTokens / contextWindow * 100)}%）`;
+  }
+  return [modelLine, progressLine, tokenLine, contextLine];
+}
+
 /**
  * 超时通知的四行性能字段（固定行数，缺值落「—」，与既有字段块同约定）：
  * 模型 / 步数·工具调用 / Token 累计 / 最后活动。全部来自进程内事件累计，
@@ -277,15 +314,7 @@ function timeoutMetricsLines({ model = null, steps = null, toolCalls = 0, usage 
   else if (stepText) progressLine = `步数：${stepText} · 工具调用 —`;
   else if (toolText) progressLine = `步数：— · 工具调用 ${toolText}`;
   else progressLine = '步数：— · 工具调用 —';
-  let tokenLine = 'Token：—';
-  if (usage && Object.values(usage).some((value) => value > 0)) {
-    const extras = [];
-    if (usage.cacheRead > 0) extras.push(`缓存读 ${formatTokens(usage.cacheRead)}`);
-    if (usage.cacheWrite > 0) extras.push(`缓存写 ${formatTokens(usage.cacheWrite)}`);
-    if (usage.reasoning > 0) extras.push(`推理 ${formatTokens(usage.reasoning)}`);
-    tokenLine = `Token：入 ${formatTokens(usage.input)} · 出 ${formatTokens(usage.output)}`
-      + (extras.length > 0 ? `（${extras.join(' · ')}）` : '');
-  }
+  const tokenLine = tokenUsageLine(usage);
   let activityLine = '最后活动：—';
   if (lastActivityAt != null) {
     const idle = Math.max(0, Date.now() - lastActivityAt);
@@ -429,7 +458,7 @@ function composeNotice({ title, severity, header = '', body = '', kind = null, d
 }
 
 /** 完成通知（success，✅[完成]）：七行字段块 + `最终回复：…`。 */
-function completedNotice({ label, title, sessionId, firstPrompt, prompt, startedAt, body }) {
+function completedNotice({ label, title, sessionId, firstPrompt, prompt, startedAt, body, metrics = [] }) {
   return composeNotice({
     title: COMPLETED_HEADER,
     severity: 'success',
@@ -441,6 +470,7 @@ function completedNotice({ label, title, sessionId, firstPrompt, prompt, started
       `本条提示词：${prompt ?? '—'}`,
       `时间：${formatLocalTime(Date.now())}`,
       `耗时：${startedAt == null ? '—' : formatDuration(Date.now() - startedAt)}`,
+      ...metrics,
     ].join('\n'),
     body: `最终回复：${body ?? '—'}`,
   });
@@ -1803,9 +1833,18 @@ export function createWorkspaceNotifier({
     // 再按 chatId 派生各自的状态键（见 presentNoticeCard）。
     const noticeId = randomUUID();
     if (outcome.family === 'completed') {
+      const metrics = completionMetricsLines({
+        model: state.model,
+        steps: state.steps,
+        toolCalls: state.toolCalls,
+        usage: state.usage,
+        contextWindow: state.contextWindow,
+        pressureTokens: state.pressureTokens,
+      });
       const completed = completedNotice({
         ...context,
         body: ceiling(state.assistant.text) || null,
+        metrics,
       });
       return {
         event: 'completed',
@@ -1898,6 +1937,11 @@ export function createWorkspaceNotifier({
         toolCalls: 0,
         lastTool: null,
         usage: null,
+        // 完成通知的上下文占用字段：contextWindow 来自 request/context 的 token
+        // 上限，pressureTokens 是最近一次模型调用采样到的 prompt 侧 token
+        // （input+cacheRead+cacheWrite，与 harness dsh-token-meter 同口径）。
+        contextWindow: null,
+        pressureTokens: null,
         lastActivityAt: null,
         lastActivity: null,
         // 本回合调用过的工具名（A：turn/end 时据此判断「这一回合有没有派生后台
@@ -1931,6 +1975,14 @@ export function createWorkspaceNotifier({
     if (event.type === 'request/header') {
       const model = modelOfHeader(event.data?.header?.config);
       if (model) state.model = model;
+      return;
+    }
+    // 完成通知的上下文窗口：agent-loop 在 request/context 里带出 token 上限，
+    // 只接受正的安全整数；带上 turn 且不属于本回合的事件忽略。
+    if (event.type === 'request/context') {
+      if (event.data?.turn !== undefined && event.data.turn !== state.turn) return;
+      const contextWindow = event.data?.contextWindow;
+      if (Number.isSafeInteger(contextWindow) && contextWindow > 0) state.contextWindow = contextWindow;
       return;
     }
     if (event.type === 'tool/call') {
@@ -1967,7 +2019,18 @@ export function createWorkspaceNotifier({
     if (event.type === 'assistant/message') {
       // usage 与中断标记无关：即使本条输出被中断，已消耗的 token 也计入累计。
       if (event.data?.turn !== undefined && event.data.turn !== state.turn) return;
-      accumulateUsage(state, event.data?.usage);
+      const usage = event.data?.usage;
+      accumulateUsage(state, usage);
+      // 上下文占用采样：prompt 侧 token = input + cacheRead + cacheWrite（与
+      // harness dsh-token-meter 的 pressureFrom 同口径，缓存字段缺省按 0）。
+      // 最近一次模型调用覆盖前值；与 usage 同口径，被中断的消息也计入。只有
+      // 算出非负有限数才写入，缺失/非法时保持 null 或上一次采样。
+      if (usage && typeof usage === 'object') {
+        const pressure = (usage.inputTokens ?? 0)
+          + (usage.cacheReadTokens ?? 0)
+          + (usage.cacheWriteTokens ?? 0);
+        if (Number.isFinite(pressure) && pressure >= 0) state.pressureTokens = pressure;
+      }
       if (event.surfaceOp !== 'append' || event.data?.interrupted === true) return;
       const step = Number.isSafeInteger(event.data?.step) ? event.data.step : state.step;
       state.assistant.setCanonical(step, textFromHarnessContent(event.data?.message?.content));
