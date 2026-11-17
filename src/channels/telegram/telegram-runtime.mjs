@@ -1497,6 +1497,8 @@ export class TelegramRuntime {
   #createApi;
   #createHttpTransport;
   #commandCatalog;
+  // 工作区切换扩展点注册表；null 表示没接线（卡片与扩展前逐字节一致）。
+  #workspaceSwitchOptions = null;
   #status = createTelegramRuntimeStatus();
   #httpTransport = null;
   #api = null;
@@ -1528,6 +1530,9 @@ export class TelegramRuntime {
     createApi = (options) => new TelegramApi(options),
     createHttpTransport = createTelegramHttpTransport,
     commandCatalog = SHARED_COMMAND_CATALOG,
+    // 工作区切换扩展点：宿主进程内的选项注册表，透传给共享文本桥的工作区卡。
+    // 缺省 null —— 卡片与扩展前逐字节一致。
+    workspaceSwitchOptions = null,
   }) {
     if (!config || !token || !harness || !state) {
       throw new TypeError('TelegramRuntime requires config, token, Harness, and state');
@@ -1557,6 +1562,11 @@ export class TelegramRuntime {
     this.#createApi = createApi;
     this.#createHttpTransport = createHttpTransport;
     this.#commandCatalog = commandCatalog;
+    this.#workspaceSwitchOptions = workspaceSwitchOptions
+      && typeof workspaceSwitchOptions.collect === 'function'
+      && typeof workspaceSwitchOptions.dispatch === 'function'
+      ? workspaceSwitchOptions
+      : null;
   }
 
   get status() {
@@ -1679,6 +1689,9 @@ export class TelegramRuntime {
         logger: this.#logger,
         replyTimeoutMs: this.#replyTimeoutMs,
         signal: controller.signal,
+        // 工作区键盘卡里的插件注入行由共享文本桥收集/分派，注册表经这里透传。
+        botId: this.#config?.botId ?? null,
+        workspaceSwitchOptions: this.#workspaceSwitchOptions,
       });
 
       let cursor = this.#state.cursor();

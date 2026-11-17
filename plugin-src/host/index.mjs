@@ -62,14 +62,24 @@ function channelConfig(config, name, deliveryService, assistantOptions = null, w
     ? channel
     : { ...channel, rpcAuthority: config.rpcAuthority };
   const resolved = name === 'office' ? withAuthority : { ...withAuthority, deliveryService };
-  // 助手中心 / 工作区切换注入选项只有渲染它们的渠道（飞书）需要拿到注册表；
-  // 其它渠道的 config 形状不变。注册表缺失时不加键，卡片与扩展前逐字节一致。
-  if (name !== 'feishu') return resolved;
-  return {
-    ...resolved,
-    ...(assistantOptions ? { assistantOptions } : {}),
-    ...(workspaceSwitchOptions ? { workspaceSwitchOptions } : {}),
-  };
+  // 助手中心 / 工作区切换注入选项只有渲染它们的渠道需要拿到注册表；其它渠道的
+  // config 形状不变。注册表缺失时不加键，卡片与扩展前逐字节一致。
+  if (name === 'feishu') {
+    return {
+      ...resolved,
+      ...(assistantOptions ? { assistantOptions } : {}),
+      ...(workspaceSwitchOptions ? { workspaceSwitchOptions } : {}),
+    };
+  }
+  // Telegram 的工作区键盘卡由共享文本桥渲染，同一条扩展点也要接进去；助手中心
+  // 选项仍然只有飞书拿到，所以这里只加工作区切换这一个键。
+  if (name === 'telegram') {
+    return {
+      ...resolved,
+      ...(workspaceSwitchOptions ? { workspaceSwitchOptions } : {}),
+    };
+  }
+  return resolved;
 }
 
 export function createImHostPlugin(internals = {}) {

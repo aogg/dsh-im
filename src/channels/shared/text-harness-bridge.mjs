@@ -231,6 +231,12 @@ export class TextHarnessBridge {
   #workspaceCards = new Map();
   // Conversation key → the one picker card that is still authoritative there.
   #workspaceCardKeys = new Map();
+  // Optional in-process workspace-switch option registry (other plugins inject
+  // one row of buttons into the same picker). Null keeps the picker at its
+  // pre-extension shape byte for byte.
+  #workspaceSwitchOptions;
+  // The bot instance behind this bridge, handed to providers as `botId`.
+  #botId;
   // Optional channel-supplied approval card controller (see HarnessApprovalQueue's
   // render hook). Null keeps every channel's existing plain-text approval flow.
   #approvalCard;
@@ -276,9 +282,14 @@ export class TextHarnessBridge {
     keepaliveIntervalMs = 4_000,
     interactionCard = null,
     workspaceCard = null,
+    // 工作区切换扩展点：进程内注册表（`collect`/`dispatch`）。缺省 null，卡片与
+    // 扩展前逐字节一致。
+    workspaceSwitchOptions = null,
     approvalCard = null,
     notificationCard = null,
     botName = null,
+    // The bot instance this bridge speaks for; providers receive it as `botId`.
+    botId = null,
     resolveNotificationProvider = null,
     approvalTimeoutMs,
     contextHooks = null,
@@ -306,6 +317,18 @@ export class TextHarnessBridge {
     this.#approvalCard = approvalCard ?? null;
     this.#notificationCard = notificationCard ?? null;
     this.#botName = typeof botName === 'string' && botName.trim() ? botName.trim() : null;
+    // `botId` comes from the channel config; a bridge that was not told can still
+    // read it off the context-enhancement options the bot scope already carries.
+    const scopeBotId = typeof contextEnhancement?.botId === 'string' ? contextEnhancement.botId.trim() : '';
+    this.#botId = typeof botId === 'string' && botId.trim()
+      ? botId.trim()
+      : (scopeBotId || null);
+    // 注册表要同时能收集选项和分派点击；形状不对就当作没接线（卡片保持原样）。
+    this.#workspaceSwitchOptions = workspaceSwitchOptions
+      && typeof workspaceSwitchOptions.collect === 'function'
+      && typeof workspaceSwitchOptions.dispatch === 'function'
+      ? workspaceSwitchOptions
+      : null;
     this.#resolveNotificationProvider = typeof resolveNotificationProvider === 'function'
       ? resolveNotificationProvider : null;
     // Opt-in follow-up lanes for channels whose groups run on rapid consecutive
@@ -2295,7 +2318,12 @@ export class TextHarnessBridge {
     const key = `${kind}:${conversationId}`;
     // Workspace pickers are stateless cards, not pending questions: route their
     // namespace before the question bookkeeping so a press can never touch it.
+    // The picker's parse distinguishes its two families — a workspace row and an
+    // injected plugin-option row share the card but not the handler.
     const workspacePress = this.#workspaceCard?.parse?.(callback.data) ?? null;
+    if (workspacePress?.kind === 'option') {
+      return this.#handleWorkspaceOptionPress(callback, key, workspacePress);
+    }
     if (workspacePress) return this.#handleWorkspaceCardPress(callback, key, workspacePress);
     // Approval cards own their callback namespace; every other press keeps using
     // the question-card path below. The card acknowledges the press itself (the
@@ -2423,9 +2451,37 @@ export class TextHarnessBridge {
       || typeof this.#workspaceCard?.render !== 'function'
       || typeof this.#bot.sendInteractionCard !== 'function') return false;
     const nonce = randomBytes(WORKSPACE_CARD_NONCE_BYTES).toString('base64url');
-    const card = this.#workspaceCard.render(listing, { nonce });
+    // Injected plugin options are collected before the card renders: the card
+    // must know their count to lay out the extra rows, and a slow/broken
+    // provider only loses its own row (collect() is fail-open and bounded).
+    const options = await this.#collectWorkspaceSwitchOptions(conversationKey, {
+      paths: Array.isArray(listing.paths) ? listing.paths : [],
+      current: typeof listing.current === 'string' ? listing.current : null,
+    });
+    // Byte-identical contract: with no injected option the render call receives
+    // exactly the same argument object shape it received before this extension.
+    const card = options
+      ? this.#workspaceCard.render(listing, { nonce, options })
+      : this.#workspaceCard.render(listing, { nonce });
     if (!card) return false;
-    const entry = { listing, key: conversationKey, target, createdAt: Date.now(), submitting: false };
+    const entry = {
+      listing,
+      key: conversationKey,
+      target,
+      createdAt: Date.now(),
+      submitting: false,
+      // Slot map for injected plugin-option rows: the press carries only the
+      // slot (Telegram's callback_data budget is 64 bytes), so a card remembers
+      // which provider/key each slot stands for. Both arrays are bounded by the
+      // registry's 8-option cap and die with the card (TTL + capacity).
+      ...(options ? {
+        options,
+        optionSlots: Object.freeze(options.map((item) => Object.freeze({
+          providerId: item.providerId,
+          optionKey: item.key,
+        }))),
+      } : {}),
+    };
     this.#rememberWorkspaceCard(nonce, entry);
     try {
       const sent = await this.#bot.sendInteractionCard(target, card);
@@ -2443,6 +2499,86 @@ export class TextHarnessBridge {
       );
       return false;
     }
+  }
+
+  /**
+   * Injected workspace-switch options for this conversation's picker card.
+   *
+   * Returns the normalized option list, or null when the extension point is not
+   * wired (old build / tests) — an empty list also becomes null so the card
+   * stays byte-identical when nobody registered a provider. `collect()` already
+   * applies the whole card's single deadline and the per-provider fail-open
+   * budget; the outer catch only covers a registry that is not a registry.
+   */
+  async #collectWorkspaceSwitchOptions(key, { paths = [], current = null } = {}) {
+    if (!this.#workspaceSwitchOptions) return null;
+    // Same assistant-center gate as the workspace entry itself: a bot without a
+    // notification binding cannot switch workspaces, so plugin buttons must not
+    // render there either (the workspace rows keep their pre-extension shape).
+    if (!this.#workspaceSwitchAllowed()) return null;
+    try {
+      const collected = await this.#workspaceSwitchOptions.collect({
+        channel: this.#descriptor.key,
+        botId: this.#botId,
+        botName: this.#botName,
+        conversationKey: key,
+        workspace: this.#conversationWorkspace(),
+        sessionId: this.#sessionIdFor(key),
+        // The signal of this card's own send (null when the bridge has none).
+        signal: this.#signal ?? null,
+        paths,
+        current,
+      });
+      const options = Array.isArray(collected?.options) ? collected.options : [];
+      return options.length > 0 ? options : null;
+    } catch (error) {
+      this.#logger.warn?.(
+        `[dsh-im:${this.#descriptor.key}] could not collect plugin workspace switch options:`,
+        error?.message ?? error,
+      );
+      return null;
+    }
+  }
+
+  /**
+   * The bot's workspace-switch gate (`workspaceSwitchAllowed`), the same one the
+   * assistant center uses. A harness without the probe (old host, tests) is
+   * treated as allowed so nothing changes for channels that never had a gate.
+   */
+  #workspaceSwitchAllowed() {
+    if (typeof this.#harness?.workspaceSwitchAllowed !== 'function') return true;
+    try {
+      return this.#harness.workspaceSwitchAllowed() !== false;
+    } catch (error) {
+      // Fail closed: an unreadable gate must not let injected buttons through.
+      this.#logger.warn?.(
+        `[dsh-im:${this.#descriptor.key}] could not read the workspace switch gate:`,
+        error?.message ?? error,
+      );
+      return false;
+    }
+  }
+
+  /** This conversation's live workspace, or null when the harness has no probe. */
+  #conversationWorkspace() {
+    if (typeof this.#harness?.currentWorkspace !== 'function') return null;
+    try {
+      const workspace = this.#harness.currentWorkspace();
+      return typeof workspace === 'string' && workspace ? workspace : null;
+    } catch (error) {
+      this.#logger.warn?.(
+        `[dsh-im:${this.#descriptor.key}] could not read the current workspace:`,
+        error?.message ?? error,
+      );
+      return null;
+    }
+  }
+
+  /** This conversation's bound Harness Session, when the state store tracks one. */
+  #sessionIdFor(key) {
+    if (typeof this.#state?.sessionFor !== 'function') return null;
+    const sessionId = this.#state.sessionFor(key);
+    return typeof sessionId === 'string' && sessionId ? sessionId : null;
   }
 
   /**
@@ -2491,6 +2627,23 @@ export class TextHarnessBridge {
     }
   }
 
+  /**
+   * Forget a card this bridge can still identify and drop its dead keyboard so
+   * the same press is not offered again. An unrecognized card is only toasted
+   * (editing an id we never issued is not a safe assumption), so the caller
+   * answers `expired` either way.
+   */
+  async #forgetWorkspaceCard(callback, entry, key, nonce) {
+    if (!entry || entry.key !== key) return;
+    this.#workspaceCards.delete(nonce);
+    if (this.#workspaceCardKeys.get(key) === nonce) this.#workspaceCardKeys.delete(key);
+    await this.#retireCardKeyboard(
+      callback.replyTarget ?? entry.target,
+      String(callback.providerMessageId),
+      nonce,
+    );
+  }
+
   /** Answer a workspace press through the current card snapshot. */
   async #handleWorkspaceCardPress(callback, key, press) {
     if (this.#signal?.aborted) return;
@@ -2498,18 +2651,7 @@ export class TextHarnessBridge {
     const expired = t('这个列表已过期，请重新发送 /ws。');
     const entry = this.#workspaceCards.get(press.nonce);
     if (!entry || entry.key !== key || Date.now() - entry.createdAt > WORKSPACE_CARD_TTL_MS) {
-      // A card this bridge can still identify gets its dead keyboard removed so
-      // the same press is not offered again; an unrecognized card is only toasted
-      // because editing an id we never issued is not a safe assumption.
-      if (entry && entry.key === key) {
-        this.#workspaceCards.delete(press.nonce);
-        if (this.#workspaceCardKeys.get(key) === press.nonce) this.#workspaceCardKeys.delete(key);
-        await this.#retireCardKeyboard(
-          callback.replyTarget ?? entry.target,
-          String(callback.providerMessageId),
-          press.nonce,
-        );
-      }
+      await this.#forgetWorkspaceCard(callback, entry, key, press.nonce);
       return notice(expired);
     }
     const kind = callback.kind === 'group' ? 'group' : 'direct';
@@ -2547,7 +2689,11 @@ export class TextHarnessBridge {
       const current = typeof switched === 'string' && switched ? switched : path;
       // Keep the snapshot truthful: the next press compares against this value.
       entry.listing = { ...entry.listing, current };
-      const card = this.#workspaceCard.render(entry.listing, { nonce: press.nonce });
+      // Re-render with the same injected options: switching workspace must not
+      // silently drop the plugin rows from the keyboard.
+      const card = entry.options
+        ? this.#workspaceCard.render(entry.listing, { nonce: press.nonce, options: entry.options })
+        : this.#workspaceCard.render(entry.listing, { nonce: press.nonce });
       if (card && typeof this.#bot.updateInteractionCard === 'function') {
         try {
           await this.#bot.updateInteractionCard(
@@ -2569,6 +2715,97 @@ export class TextHarnessBridge {
       return notice(
         workspaceSwitchFailureText(error) ?? t('暂时无法切换工作区，请稍后重试。'),
       );
+    } finally {
+      entry.submitting = false;
+    }
+  }
+
+  /** Re-render a card's keyboard from the snapshot it was sent with. */
+  async #refreshWorkspaceCard(callback, entry, nonce) {
+    if (!entry || typeof this.#workspaceCard?.render !== 'function'
+      || typeof this.#bot.updateInteractionCard !== 'function') return;
+    const card = entry.options
+      ? this.#workspaceCard.render(entry.listing, { nonce, options: entry.options })
+      : this.#workspaceCard.render(entry.listing, { nonce });
+    if (!card) return;
+    const messageId = callback.providerMessageId ?? entry.messageId;
+    if (!messageId) return;
+    try {
+      await this.#bot.updateInteractionCard(
+        callback.replyTarget ?? entry.target,
+        String(messageId),
+        { markup: card.markup },
+      );
+    } catch (error) {
+      // The provider already answered; a failed refresh is a diagnostic, never a
+      // claim that the press failed.
+      this.#logger.warn?.(
+        `[dsh-im:${this.#descriptor.key}] unable to refresh the workspace picker after a plugin option press:`,
+        error?.message ?? error,
+      );
+    }
+  }
+
+  /**
+   * Answer a press on an injected plugin-option row.
+   *
+   * The press carries only a slot; the card entry owns the slot → provider/key
+   * mapping and the paths/current snapshot the user was looking at. Attribution
+   * (nonce, conversation, TTL) is identical to a workspace press, and so is the
+   * command-permission gate: a keyboard must not become a permission bypass.
+   */
+  async #handleWorkspaceOptionPress(callback, key, press) {
+    if (this.#signal?.aborted) return;
+    const notice = (text) => this.#answerInteractionCallback(callback, text);
+    const expired = t('这个列表已过期，请重新发送 /ws。');
+    const entry = this.#workspaceCards.get(press.nonce);
+    if (!entry || entry.key !== key || Date.now() - entry.createdAt > WORKSPACE_CARD_TTL_MS) {
+      await this.#forgetWorkspaceCard(callback, entry, key, press.nonce);
+      return notice(expired);
+    }
+    const kind = callback.kind === 'group' ? 'group' : 'direct';
+    // Same gate as a workspace press (and as typing the command): a keyboard can
+    // never grant a sender more than their command permission.
+    const decision = evaluateInboundAccess(this.#accessPolicy, {
+      conversationType: kind,
+      senderIds: [cleanText(callback.senderId)].filter(Boolean),
+      isCommand: true,
+    });
+    if (!decision.allowed) return notice(t(COMMAND_PERMISSION_DENIED_MESSAGE));
+    // Same assistant-center gate as rendering: no binding, no dispatch.
+    if (!this.#workspaceSwitchAllowed()) {
+      return notice(t('当前机器人未绑定工作区，暂不能切换。'));
+    }
+    const slots = Array.isArray(entry.optionSlots) ? entry.optionSlots : [];
+    const slot = Number.isSafeInteger(press.slot) ? press.slot : -1;
+    const target = slot >= 0 && slot < slots.length ? slots[slot] : null;
+    if (!this.#workspaceSwitchOptions || !target) return notice(expired);
+    // Claim synchronously, before the first await: a second press arriving while
+    // the provider works must not run it twice.
+    if (entry.submitting) return notice(t('正在切换工作区，请稍候。'));
+    entry.submitting = true;
+    try {
+      const outcome = await this.#workspaceSwitchOptions.dispatch(target.providerId, target.optionKey, {
+        channel: this.#descriptor.key,
+        botId: this.#botId,
+        botName: this.#botName,
+        conversationKey: key,
+        workspace: this.#conversationWorkspace(),
+        sessionId: this.#sessionIdFor(key),
+        actor: cleanText(callback.senderId) || null,
+        // dispatch() installs this press's own AbortSignal; a stale card signal
+        // must never reach the provider as the press's cancel token.
+        signal: null,
+        paths: Array.isArray(entry.listing?.paths) ? entry.listing.paths : [],
+        current: typeof entry.listing?.current === 'string' ? entry.listing.current : null,
+      });
+      if (!outcome?.ok) {
+        await notice(t('插件选项执行失败，请稍后重试。'));
+        return;
+      }
+      // A provider that answers gets one line; one that stays silent is silent.
+      if (outcome.text) await notice(outcome.text);
+      await this.#refreshWorkspaceCard(callback, entry, press.nonce);
     } finally {
       entry.submitting = false;
     }

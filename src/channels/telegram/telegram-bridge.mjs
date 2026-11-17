@@ -104,30 +104,94 @@ export function parseTelegramWorkspaceCallback(data) {
 }
 
 /**
+ * Injected plugin options per workspace card: one extra keyboard row each. The
+ * registry already caps a card at 8 options; the card caps again so a caller that
+ * bypasses the registry cannot overflow the keyboard.
+ */
+const MAX_WORKSPACE_OPTION_BUTTONS = 8;
+
+/**
+ * A recognizable marker on injected rows. Injected options come from other
+ * plugins and are not workspaces: without a marker they would read as two more
+ * workspace entries in the same keyboard.
+ */
+const WORKSPACE_OPTION_LABEL_PREFIX = '🧩 ';
+
+/**
+ * Encode one injected plugin-option press.
+ *
+ * `workspace_switch_opt:<providerId>:<key>` (the Feishu action value) is far
+ * bigger than Telegram's 64-byte `callback_data` budget, so the press carries a
+ * second versioned namespace — `w2|<nonce>|<slot>` — and the slot is resolved
+ * against the mapping the bridge stored on the card entry. Kept distinct from
+ * `w1|` so an old workspace card can never be mis-read as an option press.
+ */
+function workspaceOptionCallbackData(nonce, slot) {
+  return `w2|${nonce}|${slot}`;
+}
+
+/** Parse a press produced by {@link workspaceOptionCallbackData}; null otherwise. */
+export function parseTelegramWorkspaceOptionCallback(data) {
+  const match = typeof data === 'string'
+    ? /^w2\|([A-Za-z0-9_-]{1,16})\|(\d{1,2})$/u.exec(data)
+    : null;
+  if (!match) return null;
+  return { nonce: match[1], slot: Number(match[2]) };
+}
+
+/**
  * Inline-keyboard presentation for the merged `/ws` listing.
  *
  * The card text is deliberately state-free: after a press only the keyboard is
  * replaced (`editMessageReplyMarkup`), so a "current: …" sentence in the body
  * would immediately lie about which workspace is current.
+ *
+ * `options` carries the injected plugin-option rows (`render(listing, { nonce,
+ * options })`). The rows are appended after the workspace rows in the order the
+ * caller passed them — that order **is** the slot mapping the bridge stores for
+ * presses — and with no options the markup is byte-identical to the
+ * pre-extension card.
  */
 export const TELEGRAM_WORKSPACE_CARD = Object.freeze({
-  render(listing, { nonce } = {}) {
+  render(listing, { nonce, options } = {}) {
     if (typeof nonce !== 'string' || !nonce) return null;
     const paths = Array.isArray(listing?.paths) ? listing.paths : [];
     if (paths.length === 0 || paths.length > MAX_WORKSPACE_BUTTONS) return null;
     const current = typeof listing?.current === 'string' ? listing.current : null;
     const labels = workspaceLabels(paths, listing?.titles ?? {});
+    const keyboard = paths.map((path, index) => [{
+      text: `${path === current ? '✓ ' : ''}${index + 1}. ${labels[index].label}`,
+      callback_data: workspaceCardCallbackData(nonce, index),
+    }]);
+    const injected = Array.isArray(options)
+      ? options.slice(0, MAX_WORKSPACE_OPTION_BUTTONS)
+      : [];
+    for (const [slot, option] of injected.entries()) {
+      // The registry has already validated labels; this only guards a caller
+      // that hands the card something else, and drops that one row.
+      if (typeof option?.label !== 'string' || !option.label) continue;
+      keyboard.push([{
+        text: `${WORKSPACE_OPTION_LABEL_PREFIX}${option.label}`,
+        callback_data: workspaceOptionCallbackData(nonce, slot),
+      }]);
+    }
     return {
       text: t('选择要切换的工作区（共 {count} 个）：', { count: paths.length }),
-      markup: {
-        inline_keyboard: paths.map((path, index) => [{
-          text: `${path === current ? '✓ ' : ''}${index + 1}. ${labels[index].label}`,
-          callback_data: workspaceCardCallbackData(nonce, index),
-        }]),
-      },
+      markup: { inline_keyboard: keyboard },
     };
   },
-  parse: parseTelegramWorkspaceCallback,
+  /**
+   * Parse either family this card produces: `{ kind: 'workspace', nonce, index }`
+   * or `{ kind: 'option', nonce, slot }`. The shared bridge routes the two to
+   * different handlers, so a foreign payload still returns null.
+   */
+  parse(data) {
+    const option = parseTelegramWorkspaceOptionCallback(data);
+    if (option) return { kind: 'option', ...option };
+    const workspace = parseTelegramWorkspaceCallback(data);
+    if (workspace) return { kind: 'workspace', ...workspace };
+    return null;
+  },
 });
 
 export class TelegramHarnessBridge extends TextHarnessBridge {

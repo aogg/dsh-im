@@ -101,8 +101,11 @@ test('Host composes IM channels and the AI Office connector inside one plugin co
     'typertGateway',
   ]);
   // Feishu additionally receives the process-wide assistant-hub option and
-  // workspace-switch option registries (the additive extension points); every
-  // other channel config keeps the exact shape it had before those existed.
+  // workspace-switch option registries (the additive extension points), and
+  // Telegram additionally receives the workspace-switch one (its workspace
+  // keyboard card is rendered by the shared text bridge). Every other channel
+  // config keeps the exact shape it had before those existed, and Telegram does
+  // NOT get the assistant-hub registry.
   const [feishuCall, ...otherCalls] = calls;
   assert.equal(feishuCall[0], 'feishu');
   assert.equal(feishuCall[1], ctx);
@@ -114,13 +117,28 @@ test('Host composes IM channels and the AI Office connector inside one plugin co
   assert.deepEqual(feishuConfig, {
     groupByAgentPreset: true, ...config.feishu, rpcAuthority: 'trusted-host', deliveryService,
   });
-  assert.deepEqual(otherCalls, [
+  const telegramCall = otherCalls.find(([channel]) => channel === 'telegram');
+  assert.ok(telegramCall, 'the telegram channel was activated');
+  const {
+    workspaceSwitchOptions: telegramWorkspaceSwitchOptions,
+    ...telegramConfig
+  } = telegramCall[2];
+  assert.equal(Object.hasOwn(telegramCall[2], 'assistantOptions'), false,
+    'the assistant-hub registry stays Feishu-only');
+  assert.ok(telegramWorkspaceSwitchOptions === workspaceSwitchOptions,
+    'telegram receives the same process-wide workspace-switch registry');
+  // Every other channel call stays exactly as before; only Telegram's entry gets
+  // its registry stripped for the comparison below.
+  const comparableCalls = otherCalls.map((call) => (
+    call === telegramCall ? ['telegram', ctx, telegramConfig] : call
+  ));
+  assert.deepEqual(comparableCalls, [
     ['weixin', ctx, { groupByAgentPreset: true, ...config.weixin, rpcAuthority: 'trusted-host', deliveryService }],
     ['dingtalk', ctx, { groupByAgentPreset: true, ...config.dingtalk, rpcAuthority: 'trusted-host', deliveryService }],
     ['wecom', ctx, { groupByAgentPreset: true, ...config.wecom, rpcAuthority: 'trusted-host', deliveryService }],
     ['qq', ctx, { groupByAgentPreset: true, ...config.qq, rpcAuthority: 'trusted-host', deliveryService }],
     ['slack', ctx, { groupByAgentPreset: true, ...config.slack, rpcAuthority: 'trusted-host', deliveryService }],
-    ['telegram', ctx, { groupByAgentPreset: true, ...config.telegram, rpcAuthority: 'trusted-host', deliveryService }],
+    ['telegram', ctx, telegramConfig],
     ['discord', ctx, { groupByAgentPreset: true, ...config.discord, rpcAuthority: 'trusted-host', deliveryService }],
     ['whatsapp', ctx, { groupByAgentPreset: true, ...config.whatsapp, rpcAuthority: 'trusted-host', deliveryService }],
     ['imessage', ctx, { groupByAgentPreset: true, ...config.imessage, rpcAuthority: 'trusted-host', deliveryService }],

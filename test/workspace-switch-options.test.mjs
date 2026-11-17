@@ -482,8 +482,18 @@ test('the host service exposes workspaceSwitchVersion and forwards the registry 
   assert.equal(typeof channelConfigs.feishu?.workspaceSwitchOptions?.collect, 'function');
   const { options } = await channelConfigs.feishu.workspaceSwitchOptions.collect({ channel: 'feishu' });
   assert.deepEqual(options.map((option) => `${option.providerId}:${option.key}`), ['demo-plugin:open']);
+  // Telegram's workspace keyboard card is rendered by the shared text bridge, so
+  // it receives the same registry (assistant-hub options stay Feishu-only).
+  assert.equal(typeof channelConfigs.telegram?.workspaceSwitchOptions?.collect, 'function');
+  assert.equal(
+    channelConfigs.telegram.workspaceSwitchOptions,
+    channelConfigs.feishu.workspaceSwitchOptions,
+    'both channels share one process-wide registry',
+  );
+  assert.equal(Object.hasOwn(channelConfigs.telegram, 'assistantOptions'), false);
   // Other channels keep the config shape they had before the extension point.
-  assert.equal(Object.hasOwn(channelConfigs.telegram ?? {}, 'workspaceSwitchOptions'), false);
+  assert.equal(Object.hasOwn(channelConfigs.dingtalk ?? {}, 'workspaceSwitchOptions'), false);
+  assert.equal(Object.hasOwn(channelConfigs.qq ?? {}, 'workspaceSwitchOptions'), false);
 
   assert.equal(dispose(), true);
   assert.deepEqual(service.listWorkspaceSwitchProviders(), []);

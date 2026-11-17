@@ -16,6 +16,12 @@ export function createProductionController(ctx, config = {}, internals = {}) {
     HarnessClient: TelegramHarnessClient,
     Controller: TelegramController,
     Runtime: TelegramRuntime,
+    // 工作区切换扩展点：Telegram 的工作区键盘卡由共享文本桥渲染，所以它的
+    // runtime 也要拿到宿主进程内的选项注册表（助手中心选项仍然只有飞书）。
+    // 没有注册表时不加这个键，runtime 的缺省值就是 null。
+    runtimeOptions: (channelConfig) => (channelConfig.workspaceSwitchOptions
+      ? { workspaceSwitchOptions: channelConfig.workspaceSwitchOptions }
+      : {}),
     // The per-group reply rules list chats from the shared group archive.
     controllerGroupHistory: true,
     // Speech recognition is a Host service (@deepseek-ai/dsh-experimental-speech-to-text);
