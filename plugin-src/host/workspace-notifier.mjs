@@ -41,12 +41,47 @@ const MAX_FIRST_PROMPTS = FIRST_PROMPT_STORE_LIMIT;
 const MAX_SESSION_PARENTS = 1_000;
 /**
  * 族上「待发完成通知」的条数上限：一个族最多压住一条，因此这里等价于族数上限。
- * 与 firstPrompts/sessionParents 同风格先入先出淘汰，保证「族永远不空闲」
- * （子代理会话中途死掉、再没有 turn/end）时也不会无限增长。
+ * 淘汰口径是「最久未更新的族优先」——写入用 delete+set，重复压住的族会被挪到
+ * 插入序末尾，所以 Map 的插入序就是「最近压住优先」（LRU 语义），与 firstPrompts/
+ * sessionParents 的纯插入序先入先出淘汰不同。有界保证「族永远不空闲」（子代理
+ * 会话中途死掉、再没有 turn/end）时也不会无限增长。
  */
 const MAX_PENDING_FAMILY_NOTICES = 1_000;
 /** Upper bound for one parent-chain walk when resolving a session family key. */
 const MAX_FAMILY_DEPTH = 64;
+/**
+ * 会派生「后台会话」的工具名（A：派生工具短延时复查的判定输入）。
+ * `subagent` / `subagent_fork` / `workflow` 是本宿主确实注册的工具；
+ * `spawn_teammate` 是队友/团队线可能引入的同类派生入口，先按名字并进来。
+ */
+const SPAWN_TOOLS = new Set(['subagent', 'subagent_fork', 'workflow', 'spawn_teammate']);
+/**
+ * 派生工具短延时复查（A）的延时：父会话在自己回合里调用了派生工具，但子会话的
+ * `turn/start` 还没被处理时，`turns` 里看不到活动族回合——立刻发就是一条假的
+ * 「完成」（活刚派下去）。先压住 SPAWNED_RECHECK_MS 再复查一次：子会话在 2 秒内
+ * 起来就继续压着（交给子代理 turn/end 补发），根本没起来（派发失败/子会话立刻
+ * 秒退）就在 2 秒后补发。2 秒只作用于「明确调用了派生工具」的回合，绝大多数
+ * 通知不因此增加任何延迟；也远短于人对「已完成」的感知窗口。
+ */
+const SPAWNED_RECHECK_MS = 2_000;
+/**
+ * 族内回合的「陈旧时限」（B）：`turns` 里某会话的 state 只在它最近一次模型/工具
+ * 活动（没有就退回 turn/start 时刻）距今不超过这个时限时才算「族还活动」。
+ * 取 3 小时的理由：与 40 分钟超时通知相邻的所有正常场景都远小于它——一次子代理
+ * 回合即使长时间跑一个工具，也会有 tool/call、tool/result 或模型输出不断刷新
+ * lastActivityAt，真到 3 小时没有任何事件基本只剩「turn/end 丢了」（进程被杀、
+ * 事件缺口），这时若仍按活动处理，族会永远「活动」，父会话后续的完成通知会一直
+ * 压到宿主重启为止（永久静默）。上限再放大也只是推迟「恢复通知」的时间，因此取
+ * 「比任何正常回合都长、又不至于让用户当天收不到通知」的量级。
+ */
+const STALE_FAMILY_TURN_MS = 3 * 60 * 60_000;
+/**
+ * 压住期间的周期性复查（B）：pending 在族上停留时每 HOLD_RECHECK_MS 复查一次，
+ * 族已空闲（含上面的陈旧时限口径）就补发、否则重新计时。30 分钟是「丢 turn/end
+ * 的族最多晚这么久被发现」与「空闲族不会无谓空转」的折中；与 40 分钟超时通知
+ * 同一量级，用户侧看起来仍是同一档延迟。每次到点只做一次内存判定，不查接收者。
+ */
+const HOLD_RECHECK_MS = 30 * 60_000;
 /** A host boot counts only while the process is younger than this. */
 const STARTUP_UPTIME_LIMIT_SECONDS = 120;
 /** Grace delay so the IM channels are connected before the notice goes out. */
@@ -1146,6 +1181,12 @@ export function createWorkspaceNotifier({
   // 的最终回复。同族只留最新一份快照（父会话中途又跑一回合就覆盖），整族一次
   // 连续活动窗口内至多一条。只活在内存里：宿主重启即丢，与超时通知记账同口径。
   const pendingFamilyNotices = new Map();
+  // 压住期间的两种复查计时器（都与 pending 同生命周期，句柄一律 unref，绝不阻止
+  // 宿主退出；pending 被覆盖/补发/淘汰/close() 时一并清掉，不会残留）：
+  // - deferTimers（A）：familyKey → 一次性短延时复查句柄（派生工具场景）；
+  // - holdTimers（B）：familyKey → 循环复查句柄（每次到点重新 arm）。
+  const deferTimers = new Map();
+  const holdTimers = new Map();
   let closed = false;
   // The registry lives on the delivery service (one per process); the option
   // exists so a caller can inject one explicitly. Without a registry the
@@ -1193,6 +1234,15 @@ export function createWorkspaceNotifier({
     if (direct === null && sessionParents.has(sessionId)) {
       // 已经知道父（或已知是根）就不再被后来的快照覆盖：父链不随时间变化。
       return;
+    }
+    // 子代理会话缺 header.parentSession（DSH 里该字段是 optional）时，族关系会
+    // 退化：父会话查不到这条血缘就不再压它的完成通知（假完成照发、子代理真干完
+    // 仍静默）。这里只记一条 warn 便于诊断（每个会话一次，不含任何用户内容）。
+    if (direct === null && session?.header?.origin === 'subagent') {
+      logger.warn?.(
+        '[dsh-im][事件通知][完成通知][族级压发] subagent session without header.parentSession'
+          + ` session=${sessionId}`,
+      );
     }
     sessionParents.set(sessionId, direct);
     while (sessionParents.size > MAX_SESSION_PARENTS) {
@@ -1574,28 +1624,159 @@ export function createWorkspaceNotifier({
   };
 
   /**
-   * 族里是否还有本会话之外的活回合（`turns` 每会话至多一个 state）。判定口径与
-   * 超时通知的族内窗口一致：同 `familyKey` 即同一次连续活动窗口。
+   * 族里是否还有本会话之外的「活动」回合（`turns` 每会话至多一个 state）。判定
+   * 口径与超时通知的族内窗口一致（同 `familyKey` 即同一次连续活动窗口），但多了
+   * 一层活动时限（B）：某条 state 的最近一次模型/工具活动（没有就退回 turn/start
+   * 时刻）距今超过 STALE_FAMILY_TURN_MS 就按「不活动」处理并记一条 debug——
+   * 子会话的 turn/end 丢了（进程被杀、事件缺口）时它会让族永远「活动」，父会话
+   * 后续的全部完成通知都会一直压到宿主重启（永久静默）；时限一到就退化为不活动，
+   * 由调用方立刻发或交给周期性复查补发。超时成员的 debug 只带 id 与静默分钟数，
+   * 不含任何用户内容。
    */
   const hasActiveFamilyTurns = (familyKey, sessionId) => {
+    const now = Date.now();
     for (const [activeId, active] of turns) {
       if (activeId === sessionId) continue;
-      if ((active.familyKey ?? activeId) === familyKey) return true;
+      if ((active.familyKey ?? activeId) !== familyKey) continue;
+      const lastAt = active.lastActivityAt ?? active.startedAt;
+      const silentMs = Number.isFinite(lastAt) ? now - lastAt : 0;
+      if (silentMs <= STALE_FAMILY_TURN_MS) return true;
+      logger.debug?.(
+        '[dsh-im][事件通知][完成通知][族级压发] stale-turn ignored'
+          + ` family=${familyKey} session=${activeId} silent=${Math.round(silentMs / 60_000)}min`,
+      );
+    }
+    return false;
+  };
+
+  // ---- 压住期间的复查计时器（A/B）----
+  // 两个 Map 只挂「族上确实有 pending」的键；所有句柄 unref，不阻止宿主退出。
+
+  const clearDeferTimer = (familyKey) => {
+    const timer = deferTimers.get(familyKey);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    deferTimers.delete(familyKey);
+  };
+
+  const clearHoldTimer = (familyKey) => {
+    const timer = holdTimers.get(familyKey);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    holdTimers.delete(familyKey);
+  };
+
+  /** pending 的生命周期终点：补发/覆盖/淘汰/close 都走这里清干净两个计时器。 */
+  const clearFamilyTimers = (familyKey) => {
+    clearDeferTimer(familyKey);
+    clearHoldTimer(familyKey);
+  };
+
+  /**
+   * 定时器回调里的异常不能变成 unhandledRejection：记一条 warn 收尾（带 familyKey，
+   * 不含用户内容）。补发本身走既有 notify()，失败语义与事件链里的发送一致。
+   */
+  const runFamilyRecheck = (familyKey, label, task) => {
+    task().catch((error) => {
+      logger.warn?.(
+        `[dsh-im][事件通知][完成通知][族级压发] ${label} failed`
+          + ` family=${familyKey} [${error?.code ?? error?.name}]`,
+      );
+    });
+  };
+
+  /**
+   * 周期性复查（B）：pending 还在族上时每 HOLD_RECHECK_MS 复查一次——族已空闲
+   * （含陈旧时限口径）就立刻补发，族仍活动就重新 arm。这样「丢了 turn/end」的族
+   * 在 STALE_FAMILY_TURN_MS 之外最多再等一个复查周期就能收到父会话那条通知，
+   * 不会永久静默；pending 不存在时不会空转（到点发现没 pending 就不再 arm）。
+   * 注：flushPendingFamilyNotice 定义在本函数之后，只在定时器回调里调用。
+   */
+  const armHoldRecheck = (familyKey) => {
+    if (closed) return;
+    clearHoldTimer(familyKey);
+    const timer = setTimeout(() => {
+      holdTimers.delete(familyKey);
+      runFamilyRecheck(familyKey, 'hold-recheck', async () => {
+        if (closed) return;
+        const pending = pendingFamilyNotices.get(familyKey);
+        if (!pending) return;
+        if (hasActiveFamilyTurns(familyKey, pending.state.sessionId)) {
+          logger.debug?.(
+            `[dsh-im][事件通知][完成通知][族级压发] hold-recheck still-active family=${familyKey}`,
+          );
+          armHoldRecheck(familyKey);
+          return;
+        }
+        logger.debug?.(
+          `[dsh-im][事件通知][完成通知][族级压发] hold-recheck idle family=${familyKey}`
+            + ` session=${pending.state.sessionId}`,
+        );
+        await flushPendingFamilyNotice(familyKey);
+      });
+    }, HOLD_RECHECK_MS);
+    timer?.unref?.();
+    holdTimers.set(familyKey, timer);
+  };
+
+  /**
+   * 派生工具短延时复查（A）：本回合调用过派生工具、但族当前看起来空闲时，先压住
+   * 快照 SPAWNED_RECHECK_MS 再复查——子代理的 turn/start 可能还在事件队列里没被
+   * 处理，立刻发就是假的「完成」。到点仍空闲（子代理根本没起来）才补发；族已
+   * 活动就保持压住，交给子代理 turn/end（以及 B 的周期复查）。
+   */
+  const armSpawnedRecheck = (familyKey) => {
+    if (closed) return;
+    clearDeferTimer(familyKey);
+    const timer = setTimeout(() => {
+      deferTimers.delete(familyKey);
+      runFamilyRecheck(familyKey, 'spawn-recheck', async () => {
+        if (closed) return;
+        const pending = pendingFamilyNotices.get(familyKey);
+        if (!pending) return;
+        if (hasActiveFamilyTurns(familyKey, pending.state.sessionId)) {
+          logger.debug?.(
+            `[dsh-im][事件通知][完成通知][族级压发] spawn-recheck kept family=${familyKey}`
+              + ' (family active again)',
+          );
+          return;
+        }
+        logger.debug?.(
+          `[dsh-im][事件通知][完成通知][族级压发] spawn-recheck idle family=${familyKey}`
+            + ` session=${pending.state.sessionId}`,
+        );
+        await flushPendingFamilyNotice(familyKey);
+      });
+    }, SPAWNED_RECHECK_MS);
+    timer?.unref?.();
+    deferTimers.set(familyKey, timer);
+  };
+
+  /** 本回合是否调用过可能派生后台会话的工具（A 的判定输入）。 */
+  const turnSpawnedAgents = (state) => {
+    if (!(state.tools instanceof Set) || state.tools.size === 0) return false;
+    for (const name of state.tools) {
+      if (SPAWN_TOOLS.has(name)) return true;
     }
     return false;
   };
 
   /**
    * 记/覆盖族上的待发通知：同族只留最新一份快照（父会话又跑完一回合就覆盖，
-   * 不堆积多条），族数按 MAX_PENDING_FAMILY_NOTICES 先入先出淘汰。
+   * 不堆积多条），族数超上限时淘汰「最久未更新的族」——写入是 delete+set，重复
+   * 压住的族会被挪到插入序末尾，因此插入序即「最近压住优先」（LRU 语义），不是
+   * 纯插入序的先入先出。压住的同时 arm 周期性复查（B），被淘汰/覆盖的族两侧
+   * 计时器一并清掉。
    */
   const rememberPendingFamilyNotice = (familyKey, pending) => {
     pendingFamilyNotices.delete(familyKey);
     pendingFamilyNotices.set(familyKey, pending);
+    armHoldRecheck(familyKey);
     while (pendingFamilyNotices.size > MAX_PENDING_FAMILY_NOTICES) {
       const oldest = pendingFamilyNotices.keys().next().value;
       if (oldest === undefined) break;
       pendingFamilyNotices.delete(oldest);
+      clearFamilyTimers(oldest);
       logger.debug?.(
         `[dsh-im][事件通知][完成通知][族级压发] evicted family=${oldest}`
           + ` limit=${MAX_PENDING_FAMILY_NOTICES}`,
@@ -1668,11 +1849,16 @@ export function createWorkspaceNotifier({
    * 族里最后一个活动回合结束（某个子代理会话 turn/end）时补发压住的那条通知。
    * 取走 pending 是同步的：enqueue 只按会话串行，同族两条 subagent turn/end
    * 可能并行到这里——先取走的发，后到的看到空直接放弃，保证族内只发一条。
+   * 补发即 pending 的生命周期终点：两个复查计时器一并清掉（不会残留空转）。
    */
   const flushPendingFamilyNotice = async (familyKey) => {
     const pending = pendingFamilyNotices.get(familyKey);
-    if (!pending) return;
+    if (!pending) {
+      clearFamilyTimers(familyKey);
+      return;
+    }
     pendingFamilyNotices.delete(familyKey);
+    clearFamilyTimers(familyKey);
     logger.debug?.(
       `[dsh-im][事件通知][完成通知][族级压发] flushed family=${familyKey}`
         + ` session=${pending.state.sessionId} event=${pending.event}`,
@@ -1714,6 +1900,9 @@ export function createWorkspaceNotifier({
         usage: null,
         lastActivityAt: null,
         lastActivity: null,
+        // 本回合调用过的工具名（A：turn/end 时据此判断「这一回合有没有派生后台
+        // 会话」——派生了就先短延时复查一次，别把假的「完成」立刻发出去）。
+        tools: new Set(),
         // 血缘键：父子/祖孙同一个键，超时通知按它做族内去重（见 fireTimeoutNotice）。
         familyKey: resolveFamilyKey(sessionId),
       };
@@ -1748,7 +1937,11 @@ export function createWorkspaceNotifier({
       if (event.data?.turn !== undefined && event.data.turn !== state.turn) return;
       state.toolCalls += 1;
       const name = typeof event.data?.name === 'string' && event.data.name ? event.data.name : null;
-      if (name) state.lastTool = name;
+      if (name) {
+        state.lastTool = name;
+        // A 的判定输入：记下本回合调用过的工具名（Set 去重，通常个位数条）。
+        state.tools.add(name);
+      }
       touchActivity(state, name ? `工具 ${name}` : '工具调用');
       return;
     }
@@ -1798,7 +1991,19 @@ export function createWorkspaceNotifier({
       }
       return;
     }
-    if (!state.workspace) return;
+    if (!state.workspace) {
+      // 没有工作区的回合不产通知（既有口径）。但同族可能还压着上一回合的快照：
+      // 必须一并丢掉，否则之后子代理 turn/end 会把那条旧回合的通知补发出去
+      // （实测多发一条本该被这一回合取代的通知）。计时器同生命周期一起清。
+      if (pendingFamilyNotices.delete(familyKey)) {
+        clearFamilyTimers(familyKey);
+        logger.debug?.(
+          `[dsh-im][事件通知][完成通知][族级压发] dropped pending without workspace`
+            + ` family=${familyKey} session=${sessionId}`,
+        );
+      }
+      return;
+    }
     const reason = event.data?.reason;
     const outcome = turnOutcome(reason);
     // 用户主动取消：静默，也不留 pending。
@@ -1815,9 +2020,24 @@ export function createWorkspaceNotifier({
       );
       return;
     }
-    // 族里没有别的活动回合：立刻照常发（与历史行为逐字一致），并清掉该族可能
-    // 残留的 pending——父会话上一回合压下的那条已被这一回合取代。
+    // A：族此刻看起来空闲，但本回合调用过派生工具（subagent/fork/workflow 等）——
+    // 子会话的 turn/start 可能还在事件队列里没被处理，立刻发就是一条假的「完成」。
+    // 先压住并短延时复查：子会话起来就继续压着（交给子代理 turn/end 补发），
+    // 根本没起来就在 SPAWNED_RECHECK_MS 后补发。
+    if (turnSpawnedAgents(state)) {
+      rememberPendingFamilyNotice(familyKey, { familyKey, state, ...composed });
+      armSpawnedRecheck(familyKey);
+      logger.debug?.(
+        `[dsh-im][事件通知][完成通知][族级压发] held-spawn family=${familyKey}`
+          + ` session=${sessionId} event=${composed.event} recheck=${SPAWNED_RECHECK_MS}ms`,
+      );
+      return;
+    }
+    // 族里没有别的活动回合、本回合也没派生活儿：立刻照常发（与历史行为逐字一致），
+    // 并清掉该族可能残留的 pending 与计时器——父会话上一回合压下的那条已被这一
+    // 回合取代。
     pendingFamilyNotices.delete(familyKey);
+    clearFamilyTimers(familyKey);
     await sendTurnNotice(state, composed);
   };
 
@@ -1897,6 +2117,19 @@ export function createWorkspaceNotifier({
     async whenIdle() {
       while (tails.size > 0) await Promise.allSettled([...tails.values()]);
     },
+    /**
+     * 只读统计入口：只读内存 Map/Set 的 size，纯取值、不抛错、不进任何发送路径
+     * （不查接收者、不过 guard、不写盘），因此可以在任何时刻取。给 close()/生命周期
+     * 用例一个可证伪的观察面：pending 与两侧复查计时器在 pending 被覆盖、补发、
+     * 淘汰、close() 之后必须归零，否则说明清理漏了。
+     */
+    stats() {
+      return {
+        pendingFamilyNotices: pendingFamilyNotices.size,
+        deferTimers: deferTimers.size,
+        holdTimers: holdTimers.size,
+      };
+    },
     close() {
       closed = true;
       turns.clear();
@@ -1909,7 +2142,12 @@ export function createWorkspaceNotifier({
       familyFired.clear();
       familyInflight.clear();
       sessionParents.clear();
-      // 压在族上的待发完成通知同样是进程内观察：关闭后不再补发。
+      // 压在族上的待发完成通知与它的两种复查计时器同样是进程内观察：关闭后不再
+      // 补发，也不让任何定时器在关闭后回调（先清定时器再清 pending）。
+      for (const timer of deferTimers.values()) clearTimeout(timer);
+      deferTimers.clear();
+      for (const timer of holdTimers.values()) clearTimeout(timer);
+      holdTimers.clear();
       pendingFamilyNotices.clear();
       // 首条提示词/通知话题存档收尾：立即写掉 debounce 窗口内还没落盘的改动
       // （返回 Promise，宿主若等待 effect 清理则写盘先于退出完成）。没有存档

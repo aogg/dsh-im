@@ -1876,6 +1876,16 @@ const assistantSays = (notifier, session, text, turn = 1) =>
     data: { turn, step: 0, message: { content: [{ type: 'text', text }] } },
   }, 'other');
 
+/** 一次工具调用事件：A（派生工具短延时复查）的判定输入。 */
+const toolCall = (notifier, session, name, turn = 1) =>
+  notifier.enqueue(session.id, session, { type: 'tool/call', data: { turn, name } }, 'other');
+
+// 与 workspace-notifier 里的常量同值（这里显式钉住量级，实现改大/改小会让用例红）：
+// 派生工具短延时复查 2s、压住期间的周期复查 30min、族内回合的陈旧时限 3h。
+const SPAWNED_RECHECK_TICK = 2_000;
+const HOLD_RECHECK_TICK = 30 * 60_000;
+const STALE_FAMILY_TURN_TICK = 3 * 60 * 60_000;
+
 test('a parent turn ending while a subagent still runs holds the notice until the family idles', async () => {
   const delivered = [];
   const { logger } = recordingLogger();
@@ -2002,21 +2012,213 @@ test('a user-cancelled parent turn leaves no held notice behind', async () => {
   assert.equal(delivered.length, 0, '取消的回合不产生 pending');
 });
 
-test('close() drops the held family notice instead of flushing it later', async () => {
+test('a parent turn that spawned a subagent defers the notice and waits for the child turn', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  const { logger } = recordingLogger();
+  const notifier = timeoutHarness({ delivered, logger });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  await startTurn(notifier, parent);
+  await promptTurn(notifier, parent, '父任务提示词', 'rpc-parent');
+  // 本回合调用了派生工具（后台派发）：父回合结束时子会话的 turn/start 可能还没到。
+  await toolCall(notifier, parent, 'subagent');
+  await assistantSays(notifier, parent, '父会话的最终回复');
+
+  await endTurn(notifier, parent, 1);
+  assert.equal(turnEndNotices(delivered).length, 0, '调用过派生工具的回合先压住，不立刻发');
+  assert.equal(notifier.stats().pendingFamilyNotices, 1);
+  assert.equal(notifier.stats().deferTimers, 1, '短延时复查已安排');
+
+  // 短延时内不投递。
+  t.mock.timers.tick(SPAWNED_RECHECK_TICK - 1);
+  await flushAsync();
+  assert.equal(turnEndNotices(delivered).length, 0);
+
+  // 子会话 turn/start 在复查到点之前到达：族已活动，继续压着。
+  await startTurn(notifier, child);
+  await assistantSays(notifier, child, '子代理中间输出');
+  t.mock.timers.tick(1);
+  await flushAsync();
+  assert.equal(turnEndNotices(delivered).length, 0, '复查时族已活动 → 继续压住');
+  assert.equal(notifier.stats().pendingFamilyNotices, 1);
+  assert.equal(notifier.stats().deferTimers, 0, '一次性短延时复查不再重排');
+
+  // 子会话结束：补发恰好一条，正文/头信息取父会话那一回合。
+  await endTurn(notifier, child, 1);
+  await flushAsync();
+  const notices = turnEndNotices(delivered);
+  assert.equal(notices.length, 1, '整族空闲时恰好一条');
+  assert.match(notices[0].text, /最终回复：父会话的最终回复/u);
+  assert.match(notices[0].text, /Session ID：session-parent/u);
+  assert.match(notices[0].text, /本条提示词：父任务提示词/u);
+  assert.doesNotMatch(notices[0].text, /子代理中间输出/u);
+  assert.deepEqual(notifier.stats(), { pendingFamilyNotices: 0, deferTimers: 0, holdTimers: 0 });
+
+  // 再走两小时也不会有第二条（补发后计时器全部清掉，不再空转）。
+  t.mock.timers.tick(TIMEOUT_TICK(120));
+  await flushAsync();
+  assert.equal(turnEndNotices(delivered).length, 1);
+});
+
+test('a parent turn that spawned nothing still notifies immediately', async () => {
+  const delivered = [];
+  const notifier = timeoutHarness({ delivered });
+  const parent = parentSessionOf('session-parent');
+  await startTurn(notifier, parent);
+  // 普通工具（bash 等）不属于派生工具集合：不引入任何延迟。
+  await toolCall(notifier, parent, 'bash');
+  await toolCall(notifier, parent, 'read');
+  await assistantSays(notifier, parent, '普通回合的最终回复');
+  await endTurn(notifier, parent, 1);
+  const notices = turnEndNotices(delivered);
+  assert.equal(notices.length, 1, '没调用派生工具的回合照旧立刻投递');
+  assert.match(notices[0].text, /最终回复：普通回合的最终回复/u);
+  assert.deepEqual(notifier.stats(), { pendingFamilyNotices: 0, deferTimers: 0, holdTimers: 0 },
+    '立刻发的路径不留 pending 与计时器');
+});
+
+test('a spawned parent turn with no subagent starting still flushes after the short recheck', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  const { debug, logger } = recordingLogger();
+  const notifier = timeoutHarness({ delivered, logger });
+  const parent = parentSessionOf('session-parent');
+  await startTurn(notifier, parent);
+  await toolCall(notifier, parent, 'subagent_fork');
+  await assistantSays(notifier, parent, '派发了但子代理没起来的回复');
+  await endTurn(notifier, parent, 1);
+  assert.equal(turnEndNotices(delivered).length, 0, '先压住');
+
+  // 子代理根本没起来：族始终空闲，短延时到点补发一条。
+  t.mock.timers.tick(SPAWNED_RECHECK_TICK - 1);
+  await flushAsync();
+  assert.equal(turnEndNotices(delivered).length, 0, '短延时未到不投递');
+  t.mock.timers.tick(1);
+  await flushAsync();
+  const notices = turnEndNotices(delivered);
+  assert.equal(notices.length, 1, '短延时到点、族仍空闲 → 补发一条');
+  assert.match(notices[0].text, /最终回复：派发了但子代理没起来的回复/u);
+  assert.ok(debug.some((line) => line.includes('spawn-recheck idle')), '补发理由有 debug 可查');
+  assert.deepEqual(notifier.stats(), { pendingFamilyNotices: 0, deferTimers: 0, holdTimers: 0 });
+});
+
+test('a stale family turn no longer blocks the parent notice', async (t) => {
+  // Date 一起 mock：靠推进时钟把子会话回合的 startedAt 变成 3 小时前（模拟丢了 turn/end）。
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const delivered = [];
+  const { debug, logger } = recordingLogger();
+  const notifier = timeoutHarness({ delivered, logger });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  await startTurn(notifier, parent);
+  await startTurn(notifier, child);
+  await assistantSays(notifier, parent, '陈旧族回合下的父回复');
+
+  // 子会话回合 3 小时没有任何模型/工具事件：按不活动处理。
+  t.mock.timers.tick(STALE_FAMILY_TURN_TICK + 60_000);
+  await flushAsync();
+  await endTurn(notifier, parent, 1);
+  await flushAsync();
+
+  const notices = turnEndNotices(delivered);
+  assert.equal(notices.length, 1, '陈旧族回合不再算活动，父会话回合立刻发（不会永久静默）');
+  assert.match(notices[0].text, /最终回复：陈旧族回合下的父回复/u);
+  assert.match(notices[0].text, /Session ID：session-parent/u);
+  const stale = debug.filter((line) => line.includes('stale-turn ignored'));
+  assert.equal(stale.length, 1, '陈旧判定留一条 debug');
+  assert.match(stale[0], /session=session-child/u);
+  assert.match(stale[0], /silent=\d+min/u);
+  assert.doesNotMatch(stale[0], /陈旧族回合下的父回复/u, 'debug 不带用户内容');
+});
+
+test('the periodic recheck flushes the held notice once the family goes stale', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const delivered = [];
+  const { debug, logger } = recordingLogger();
+  const notifier = timeoutHarness({ delivered, logger });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  await startTurn(notifier, parent);
+  await startTurn(notifier, child);
+  await assistantSays(notifier, parent, '周期复查补发的父回复');
+  // 父会话先结束：子代理活动 → 压住。
+  await endTurn(notifier, parent, 1);
+  assert.equal(turnEndNotices(delivered).length, 0);
+  assert.deepEqual(notifier.stats(), { pendingFamilyNotices: 1, deferTimers: 0, holdTimers: 1 });
+
+  // 第一次周期复查（30 分钟）：子会话回合仍新鲜 → 不补发，重新计时。
+  t.mock.timers.tick(HOLD_RECHECK_TICK);
+  await flushAsync();
+  assert.equal(turnEndNotices(delivered).length, 0, '族仍有新鲜活动，不补发');
+  assert.ok(debug.some((line) => line.includes('hold-recheck still-active')));
+  assert.deepEqual(notifier.stats(), { pendingFamilyNotices: 1, deferTimers: 0, holdTimers: 1 },
+    '重新计时，pending 继续压着');
+
+  // 再走到陈旧时限之后（子会话静默 3.5 小时）：周期复查到点补发一条。
+  t.mock.timers.tick(STALE_FAMILY_TURN_TICK);
+  await flushAsync();
+  const notices = turnEndNotices(delivered);
+  assert.equal(notices.length, 1, '陈旧族回合在复查到点后补发（不会永久静默）');
+  assert.match(notices[0].text, /最终回复：周期复查补发的父回复/u);
+  assert.match(notices[0].text, /Session ID：session-parent/u);
+  assert.ok(debug.some((line) => line.includes('hold-recheck idle')));
+  assert.deepEqual(notifier.stats(), { pendingFamilyNotices: 0, deferTimers: 0, holdTimers: 0 });
+});
+
+test('stats() exposes the held notice and its timers, and close() clears all of them', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const delivered = [];
+  const notifier = timeoutHarness({ delivered });
+  const parent = parentSessionOf('session-parent');
+  const child = childSessionOf('session-child', 'session-parent');
+  const spawnParent = parentSessionOf('session-spawn-parent');
+  // 族 A：父会话先结束、子代理仍在跑 → 压住（只有周期复查计时器）。
+  await startTurn(notifier, parent);
+  await startTurn(notifier, child);
+  await endTurn(notifier, parent, 1);
+  // 族 B：父回合调用了派生工具、族空闲 → 压住（周期复查 + 短延时复查）。
+  await startTurn(notifier, spawnParent);
+  await toolCall(notifier, spawnParent, 'subagent');
+  await endTurn(notifier, spawnParent, 1);
+  assert.equal(delivered.length, 0);
+  assert.deepEqual(notifier.stats(), { pendingFamilyNotices: 2, deferTimers: 1, holdTimers: 2 },
+    'stats() 只读暴露 pending 与两侧计时器的数量');
+
+  notifier.close();
+  assert.deepEqual(notifier.stats(), { pendingFamilyNotices: 0, deferTimers: 0, holdTimers: 0 },
+    'close() 清空 pending 与全部复查计时器');
+
+  // close 之后再来的子代理 turn/end 一律不处理：压住的那条不会在关闭后补发；
+  // 定时器也已清掉，走到复查点也不会补发。
+  await endTurn(notifier, child, 1);
+  t.mock.timers.tick(STALE_FAMILY_TURN_TICK);
+  await flushAsync();
+  assert.equal(delivered.length, 0, 'close() 后不补发任何完成通知');
+});
+
+test('a turn without a workspace drops the family pending instead of flushing an older turn', async () => {
   const delivered = [];
   const notifier = timeoutHarness({ delivered });
   const parent = parentSessionOf('session-parent');
   const child = childSessionOf('session-child', 'session-parent');
   await startTurn(notifier, parent);
+  await assistantSays(notifier, parent, '第一回合的回复');
   await startTurn(notifier, child);
+  // 子代理活动 → 第一回合的完成通知被压住。
   await endTurn(notifier, parent, 1);
-  assert.equal(delivered.length, 0);
+  assert.equal(notifier.stats().pendingFamilyNotices, 1);
 
-  notifier.close();
-  // close 之后再来的子代理 turn/end 一律不处理：压住的那条不会在关闭后补发。
+  // 父会话第二回合没有工作区（header.cwd 缺失）：这一回合不产通知，但必须把旧
+  // 回合的快照丢掉——否则子代理结束时会补发那条本该被取代的通知。
+  const workspaceLessParent = { id: 'session-parent', title: '父会话', header: {} };
+  await startTurn(notifier, workspaceLessParent, 2);
+  await endTurn(notifier, workspaceLessParent, 2);
+  assert.equal(notifier.stats().pendingFamilyNotices, 0, '无工作区早退时清掉该族残留 pending');
+
   await endTurn(notifier, child, 1);
   await flushAsync();
-  assert.equal(delivered.length, 0, 'close() 清空 pending，关闭后不补发');
+  assert.equal(turnEndNotices(delivered).length, 0, '旧回合的通知不会被子代理结束补发出去');
 });
 
 // ── 提问通知补字段（questionNotice）────────────────────────────────────────
