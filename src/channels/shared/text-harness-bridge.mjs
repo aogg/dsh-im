@@ -1377,7 +1377,9 @@ export class TextHarnessBridge {
         // The help page doubles as the workspace switcher: the same picker /ws
         // would send, so a reader does not have to type a command to change
         // workspace. Channels without card support keep the text list above.
-        const listing = await runWorkspaceCommand('/workspace', this.#harness, conversationKey).catch(() => null);
+        const listing = await runWorkspaceCommand(
+          '/workspace', this.#harness, conversationKey, this.#workspaceCommandOptions(conversationKey),
+        ).catch(() => null);
         if (listing?.listing) await this.#presentWorkspaceCommand(target, listing, conversationKey);
         return;
       }
@@ -1394,7 +1396,9 @@ export class TextHarnessBridge {
         return;
       }
       const workspaceCommand = !hasImages && !hasFiles
-        ? await runWorkspaceCommand(text, this.#harness, conversationKey)
+        ? await runWorkspaceCommand(
+          text, this.#harness, conversationKey, this.#workspaceCommandOptions(conversationKey),
+        )
         : null;
       if (workspaceCommand && await this.#presentWorkspaceCommand(
         target, workspaceCommand, conversationKey,
@@ -2454,7 +2458,7 @@ export class TextHarnessBridge {
     // Injected plugin options are collected before the card renders: the card
     // must know their count to lay out the extra rows, and a slow/broken
     // provider only loses its own row (collect() is fail-open and bounded).
-    const options = await this.#collectWorkspaceSwitchOptions(conversationKey, {
+    const { options } = await this.#collectWorkspaceSwitchOptions(conversationKey, {
       paths: Array.isArray(listing.paths) ? listing.paths : [],
       current: typeof listing.current === 'string' ? listing.current : null,
     });
@@ -2511,11 +2515,12 @@ export class TextHarnessBridge {
    * budget; the outer catch only covers a registry that is not a registry.
    */
   async #collectWorkspaceSwitchOptions(key, { paths = [], current = null } = {}) {
-    if (!this.#workspaceSwitchOptions) return null;
+    const empty = { options: null, excludePaths: [] };
+    if (!this.#workspaceSwitchOptions) return empty;
     // Same assistant-center gate as the workspace entry itself: a bot without a
     // notification binding cannot switch workspaces, so plugin buttons must not
     // render there either (the workspace rows keep their pre-extension shape).
-    if (!this.#workspaceSwitchAllowed()) return null;
+    if (!this.#workspaceSwitchAllowed()) return empty;
     try {
       const collected = await this.#workspaceSwitchOptions.collect({
         channel: this.#descriptor.key,
@@ -2530,14 +2535,42 @@ export class TextHarnessBridge {
         current,
       });
       const options = Array.isArray(collected?.options) ? collected.options : [];
-      return options.length > 0 ? options : null;
+      return {
+        options: options.length > 0 ? options : null,
+        // 5.8.39: paths this channel's workspace list must hide. Any failure
+        // above returns the empty shape, so a broken registry hides nothing.
+        excludePaths: Array.isArray(collected?.excludePaths) ? collected.excludePaths : [],
+      };
     } catch (error) {
       this.#logger.warn?.(
         `[dsh-im:${this.#descriptor.key}] could not collect plugin workspace switch options:`,
         error?.message ?? error,
       );
-      return null;
+      return empty;
     }
+  }
+
+  /**
+   * The exclusion lookup `runWorkspaceCommand()` calls for this channel.
+   *
+   * Returns null when the extension point is not wired or the switch gate is
+   * closed, so the command keeps its pre-5.8.39 behavior byte for byte. Each
+   * call collects once; the workspace card then collects a second time for its
+   * injected buttons (that second pass is what the card always did, and it is
+   * what §9.9 documents for Telegram).
+   */
+  #workspaceExcludePaths(key) {
+    if (!this.#workspaceSwitchOptions || !this.#workspaceSwitchAllowed()) return null;
+    return async ({ paths = [], current = null } = {}) => {
+      const { excludePaths } = await this.#collectWorkspaceSwitchOptions(key, { paths, current });
+      return excludePaths;
+    };
+  }
+
+  /** Optional 4th argument for `runWorkspaceCommand()`. */
+  #workspaceCommandOptions(key) {
+    const excludeWorkspacePaths = this.#workspaceExcludePaths(key);
+    return excludeWorkspacePaths ? { excludeWorkspacePaths } : {};
   }
 
   /**

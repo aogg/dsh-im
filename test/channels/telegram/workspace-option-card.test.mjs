@@ -248,7 +248,10 @@ test('an injected option renders into the card and carries its frozen context', 
   }, () => ({ text: '已打开' }));
   const { bridge, cards } = bridgeFixture({ paths, registry });
   await bridge.accept(message('/ws'));
-  assert.equal(collected.length, 1);
+  // Two passes by design (§9.9): the first filters the workspace listing (and
+  // learns the hidden paths), the second collects the injected buttons. Both
+  // see the same snapshot, so the assertions above run twice.
+  assert.equal(collected.length, 2);
   const injected = optionButtons(cards);
   assert.equal(injected.length, 1);
   assert.match(injected[0].text, /打开面板/u);
@@ -510,4 +513,80 @@ test('TelegramHarnessBridge forwards the registry and botId to the text bridge',
   assert.equal(pressed.length, 1);
   assert.equal(pressed[0].botId, 'bot-tg');
   assert.equal(notices.at(-1), 'ok');
+});
+
+// ── Hidden workspaces (5.8.39) ────────────────────────────────────────────
+
+test('a provider exclude hides workspaces from the telegram keyboard card', async () => {
+  const { paths } = await workspaceFixture(3);
+  const registry = registryWith(() => ({ exclude: [paths[1]] }), () => true);
+  const { bridge, cards, sent } = bridgeFixture({ paths, registry });
+  await bridge.accept(message('/ws'));
+  assert.equal(cards.length, 1, 'the filtered list still fits a keyboard card');
+  assert.equal(workspaceButtons(cards).length, 2);
+  assert.match(cards[0].text, /共 2 个/u);
+  const rendered = JSON.stringify(cards[0]);
+  assert.equal(rendered.includes(`w1|`), true);
+  assert.equal(rendered.includes(paths[1]), false, 'the hidden workspace is not in the card');
+  assert.equal(rendered.includes('w2|'), false, 'no injected row for an exclusion-only provider');
+  // The text list (never printed when the card renders) is filtered too.
+  assert.equal(sent.some((text) => text.includes(paths[1])), false);
+});
+
+test('the filtered snapshot is what a press switches to and what the refresh keeps', async () => {
+  const { paths } = await workspaceFixture(3);
+  const registry = registryWith(() => ({ exclude: [paths[1]] }), () => true);
+  const { bridge, cards, edits } = bridgeFixture({ paths, registry });
+  await bridge.accept(message('/ws'));
+  const visible = workspaceButtons(cards);
+  assert.equal(visible.length, 2);
+  const press = parseTelegramWorkspaceCallback(visible[1].callback_data);
+  assert.ok(press);
+  await bridge.acceptCallback(callback(visible[1].callback_data));
+  assert.equal(edits.length > 0, true, 'the keyboard was refreshed after the switch');
+  assert.equal(
+    (edits.at(-1).markup.inline_keyboard ?? []).flat()
+      .filter((button) => button.callback_data.startsWith('w1|')).length,
+    2,
+    'the refresh reuses the filtered paths, so the hidden workspace never comes back',
+  );
+});
+
+test('without a provider the telegram workspace card is byte-identical to the old one', async () => {
+  const { paths } = await workspaceFixture(3);
+  const { bridge, cards } = bridgeFixture({ paths, registry: null });
+  await bridge.accept(message('/ws'));
+  assert.equal(cards.length, 1);
+  const [first] = workspaceButtons(cards);
+  const { nonce } = parseTelegramWorkspaceCallback(first.callback_data);
+  const legacy = TELEGRAM_WORKSPACE_CARD.render({ paths, current: paths[0] }, { nonce });
+  assert.deepEqual(cards[0], legacy);
+});
+
+test('hiding workspaces can bring a >20 list back inside the keyboard card', async () => {
+  const { paths } = await workspaceFixture(21);
+  const withoutExclusion = bridgeFixture({
+    paths,
+    registry: registryWith(() => [], () => true),
+  });
+  await withoutExclusion.bridge.accept(message('/ws'));
+  assert.equal(withoutExclusion.cards.length, 0, '21 workspaces fall back to the text list');
+  assert.equal(withoutExclusion.sent.some((text) => text.includes('存在的工作区（21）')), true);
+
+  const withExclusion = bridgeFixture({
+    paths,
+    registry: registryWith(() => ({ exclude: [paths[0]] }), () => true),
+  });
+  // paths[0] is the current workspace, so it is never hidden; this provider
+  // hides nothing and the card still falls back. Hide a non-current one.
+  await withExclusion.bridge.accept(message('/ws'));
+  assert.equal(withExclusion.cards.length, 0, 'current is never hidden, so 21 stays 21');
+
+  const hidingOne = bridgeFixture({
+    paths,
+    registry: registryWith(() => ({ exclude: [paths[1]] }), () => true),
+  });
+  await hidingOne.bridge.accept(message('/ws'));
+  assert.equal(hidingOne.cards.length, 1, '20 visible workspaces fit the keyboard again');
+  assert.equal(workspaceButtons(hidingOne.cards).length, 20);
 });

@@ -225,6 +225,15 @@ export function createImHostPlugin(internals = {}) {
           // (其它插件向工作区切换列表注入额外选项并接收点击): consumers check
           // `workspaceSwitchVersion === 1` before using the two members below.
           workspaceSwitchVersion: 1,
+          // Additive capability marker for hiding workspaces (5.8.39): a
+          // workspace-switch provider's `resolve()` may also return
+          // `exclude` paths, and dsh-im hides exactly those from the workspace
+          // switcher (cards, dropdowns, `/wsl` listing and the numbered
+          // `/workspace N` / `/sessionlist N` resolution). The current
+          // workspace is never hidden. Old dsh-im builds do not expose this
+          // member at all, so a consumer checks it before relying on `exclude`
+          // (its `exclude` would otherwise be ignored, never an error).
+          workspaceSwitchExcludeVersion: 1,
           consumeInbound: (botId, options) => deliveryService.consumeInbound(botId, options),
           historyChecked: (botId, route, query, options) => deliveryService.historyChecked(botId, route, query, options),
           replyChecked: (botId, route, text, options) => deliveryService.replyChecked(botId, route, text, options),

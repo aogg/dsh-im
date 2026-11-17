@@ -20,13 +20,18 @@
 //     (the whole card's budget, not one budget per provider) with fail-open
 //     semantics: a slow, throwing or malformed provider loses only its own
 //     options, never the picker; the frozen context's `paths` is a frozen copy;
+//   · a provider may also return `exclude` — workspace paths it wants hidden
+//     from the workspace switcher. `collect()` normalizes them (absolute or
+//     `ssh://` paths only, deduped, 64 per provider, 256 merged) and returns
+//     them as `excludePaths`; `filterExcludedWorkspacePaths()` applies them to
+//     one snapshot (the current workspace is never hidden);
 //   · `dispatch()` runs one provider's `handle()` for a press, also bounded and
 //     fail-open, with a per-press `AbortSignal` (aborted when the budget runs
 //     out) so a provider can stop working.
 //
-// With no provider registered `collect()` returns an empty option list and the
-// workspace list card is byte-identical to the pre-extension build (guarded by
-// a test).
+// With no provider registered `collect()` returns an empty option list and an
+// empty exclude list, so the workspace list card is byte-identical to the
+// pre-extension build (guarded by a test).
 //
 // The registry is a plain process-local object, not a Cordis event: registration
 // needs a disposer + validation, and a press needs the provider's return value.
@@ -57,6 +62,22 @@ export const WORKSPACE_SWITCH_OPTION_RESOLVE_TIMEOUT_MS = 300;
 export const WORKSPACE_SWITCH_OPTION_HANDLE_TIMEOUT_MS = 8_000;
 /** Card callback value prefix: `<prefix>:<providerId>:<optionKey>`. */
 export const WORKSPACE_SWITCH_OPTION_ACTION_PREFIX = 'workspace_switch_opt';
+/**
+ * Hidden workspace paths one provider may contribute to one picker. Providers
+ * that want to hide more than a handful of workspaces should hide the small
+ * ones they own instead of blanket-hiding a whole host.
+ */
+export const WORKSPACE_SWITCH_EXCLUDE_MAX_PATHS = 64;
+/**
+ * Hidden paths kept after merging every provider. A single picker lists what
+ * the Host has registered, so this only matters with several providers
+ * (64 × 4 already exceeds it) — it bounds the merge, not one provider.
+ */
+export const WORKSPACE_SWITCH_EXCLUDE_TOTAL_MAX_PATHS = 256;
+/** One hidden path is a workspace path, never a paragraph or a command. */
+const EXCLUDE_PATH_MAX_CHARS = 1_024;
+/** Remote workspaces are addressed as `ssh://<host>/<absolute path>`. */
+const EXCLUDE_SSH_PREFIX = 'ssh://';
 
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/u;
 
@@ -101,6 +122,104 @@ function normalizeDescription(value) {
 }
 
 /**
+ * One workspace path a provider wants hidden.
+ *
+ * Accepted shapes are exactly the two the Host itself uses as a workspace id:
+ * an absolute path (`/...`) and a remote workspace (`ssh://<host>/<abs path>`).
+ * Anything else (relative path, a command, a URL, a blank string, a control
+ * character, longer than 1024 characters) is rejected and counted as dropped
+ * by the caller — the rest of the provider's list still applies.
+ */
+function normalizeExcludePath(value) {
+  if (typeof value !== 'string') return null;
+  const path = value.trim();
+  if (!path || path.length > EXCLUDE_PATH_MAX_CHARS) return null;
+  if (CONTROL_CHARACTERS.test(path)) return null;
+  if (path.startsWith(EXCLUDE_SSH_PREFIX)) {
+    // `ssh://` needs a non-empty host and then an absolute path on that host.
+    const rest = path.slice(EXCLUDE_SSH_PREFIX.length);
+    return rest.indexOf('/') > 0 ? path : null;
+  }
+  return path.startsWith('/') ? path : null;
+}
+
+/**
+ * Comparison key for one path: the trailing slash of a non-root path is
+ * ignored (`/work/a/` and `/work/a` are the same workspace), everything else
+ * is compared byte for byte.
+ */
+function excludeKey(path) {
+  return path.length > 1 && path.endsWith('/') ? path.replace(/\/+$/u, '') : path;
+}
+
+/**
+ * Apply a set of hidden paths to one workspace snapshot.
+ *
+ * Pure and total: it never throws, invalid entries on either side are ignored
+ * (a path that cannot be a workspace path simply cannot hide or be hidden),
+ * input order is preserved, duplicates collapse to their first occurrence,
+ * and at most `WORKSPACE_SWITCH_EXCLUDE_TOTAL_MAX_PATHS` hidden paths are
+ * honoured (a merged cross-provider list is bounded by `collect()`; this is
+ * the defensive second gate for callers that assemble the list themselves).
+ *
+ * `current` is **never** hidden: the workspace the conversation is actually in
+ * stays on the list even when a provider excluded it (a switcher that cannot
+ * show where you are is worse than one extra entry).
+ */
+export function filterExcludedWorkspacePaths({ paths, current = null, excludePaths } = {}) {
+  const hidden = new Set();
+  if (Array.isArray(excludePaths)) {
+    for (const entry of excludePaths) {
+      if (hidden.size >= WORKSPACE_SWITCH_EXCLUDE_TOTAL_MAX_PATHS) break;
+      const path = normalizeExcludePath(entry);
+      if (!path) continue;
+      hidden.add(excludeKey(path));
+    }
+  }
+  const currentKey = typeof current === 'string' && current ? excludeKey(current) : null;
+  const kept = [];
+  const seen = new Set();
+  for (const entry of Array.isArray(paths) ? paths : []) {
+    if (typeof entry !== 'string' || !entry) continue;
+    const key = excludeKey(normalizeExcludePath(entry) ?? entry);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (hidden.has(key) && key !== currentKey) continue;
+    // The caller's exact string is returned, never a re-serialized path: it is
+    // the value a switch writes back into the Host.
+    kept.push(entry);
+  }
+  return kept;
+}
+
+/**
+ * Normalize one provider's `exclude` value.
+ *
+ * Only `{ exclude: [...] }` carries one (a plain option array has no place for
+ * it); a non-array `exclude` is ignored silently, as documented — a provider
+ * that is mid-migration must not lose its buttons over this. Duplicates and
+ * the per-provider cap are dropped without being reported as *invalid*: the
+ * debug line below stays about genuinely malformed entries.
+ */
+function normalizeExcludePaths(value) {
+  const raw = isRecord(value) ? value.exclude : null;
+  if (!Array.isArray(raw)) return { paths: [], dropped: 0 };
+  const paths = [];
+  const seen = new Set();
+  let dropped = 0;
+  for (const entry of raw) {
+    const path = normalizeExcludePath(entry);
+    if (!path) { dropped += 1; continue; }
+    const key = excludeKey(path);
+    if (seen.has(key)) continue;
+    if (paths.length >= WORKSPACE_SWITCH_EXCLUDE_MAX_PATHS) continue;
+    seen.add(key);
+    paths.push(path);
+  }
+  return { paths, dropped };
+}
+
+/**
  * Bound one operation and swallow its rejection into a typed failure.
  *
  * `cancel` is an optional `AbortController` aborted when the budget runs out, so
@@ -132,19 +251,36 @@ async function settledWithin(operation, timeoutMs, label, cancel = null) {
 }
 
 /**
- * Normalize one `resolve()` return value into option items.
+ * Normalize one provider's `resolve()` return value into option items plus the
+ * workspace paths it wants hidden.
  *
- * Accepted shapes: an array of items, or `{ options: [...] }`. A malformed item
- * is dropped (the rest of the provider's items still count); a duplicate key
- * inside one provider keeps the first. `dropped` counts every discarded entry
- * (and a return value of neither shape) so the caller can log one debug line
- * instead of losing the fact silently.
+ * Accepted shapes: an array of items, or `{ options?: [...], exclude?: [...] }`
+ * (`exclude` added in 5.8.39; both members are optional, so a provider that
+ * only hides workspaces returns `{ exclude: [...] }`). A malformed item is
+ * dropped (the rest of the provider's items still count); a duplicate key
+ * inside one provider keeps the first. `dropped` counts every discarded item
+ * so the caller can log one debug line instead of losing the fact silently;
+ * `droppedExcludePaths` counts malformed exclusion entries the same way.
  */
-function normalizeItems(value, providerId) {
-  const raw = Array.isArray(value)
-    ? value
-    : (isRecord(value) && Array.isArray(value.options) ? value.options : null);
-  if (raw === null) return { items: [], dropped: 1 };
+function normalizeResolveValue(value, providerId) {
+  if (Array.isArray(value)) {
+    return { ...normalizeItems(value, providerId), excludePaths: [], droppedExcludePaths: 0 };
+  }
+  if (!isRecord(value)) return { items: [], excludePaths: [], dropped: 1, droppedExcludePaths: 0 };
+  const options = value.options === undefined ? [] : value.options;
+  const normalizedOptions = Array.isArray(options)
+    ? normalizeItems(options, providerId)
+    : { items: [], dropped: 1 };
+  const normalizedExcludes = normalizeExcludePaths(value);
+  return {
+    items: normalizedOptions.items,
+    dropped: normalizedOptions.dropped,
+    excludePaths: normalizedExcludes.paths,
+    droppedExcludePaths: normalizedExcludes.dropped,
+  };
+}
+
+function normalizeItems(raw, providerId) {
   const items = [];
   const seen = new Set();
   let dropped = 0;
@@ -261,25 +397,37 @@ export function createWorkspaceSwitchProviders({
   }
 
   /**
-   * Collect every provider's options for one picker render.
+   * Collect every provider's options and hidden workspace paths for one picker
+   * render.
    *
    * Fail-open in both directions: a provider that throws, times out or returns
-   * garbage loses only its own entries, and the result always carries a
-   * well-formed list. `context` is a frozen, per-call object whose `paths` is a
-   * frozen copy (a provider cannot inject a workspace button).
+   * garbage loses only its own entries, and the result always carries two
+   * well-formed, frozen lists. `context` is a frozen, per-call object whose
+   * `paths` is a frozen copy (a provider cannot inject a workspace button).
    *
    * The budget is one deadline for the whole card: each provider gets whatever
    * is left of `resolveBudget`, so three 200ms providers cannot hold the picker
    * for 600ms — the ones that no longer fit simply lose their options.
+   *
+   * The collection keeps running after the option list is full: `excludePaths`
+   * still needs every provider's answer (they are capped independently).
    */
   async function collect(context = {}) {
     const orderedProviders = ordered();
-    if (orderedProviders.length === 0) return Object.freeze({ options: Object.freeze([]) });
+    if (orderedProviders.length === 0) {
+      return Object.freeze({
+        options: Object.freeze([]),
+        excludePaths: Object.freeze([]),
+      });
+    }
     const frozen = freezeContext(context);
     const deadlineAt = Date.now() + resolveBudget;
     const options = [];
+    const excludePaths = [];
+    const excludeSeen = new Set();
     for (const provider of orderedProviders) {
-      if (options.length >= WORKSPACE_SWITCH_OPTION_MAX_OPTIONS) break;
+      if (options.length >= WORKSPACE_SWITCH_OPTION_MAX_OPTIONS
+        && excludePaths.length >= WORKSPACE_SWITCH_EXCLUDE_TOTAL_MAX_PATHS) break;
       const remaining = deadlineAt - Date.now();
       if (remaining <= 0) {
         logger?.debug?.(
@@ -300,7 +448,7 @@ export function createWorkspaceSwitchProviders({
       }
       let normalized;
       try {
-        normalized = normalizeItems(outcome.value, provider.id);
+        normalized = normalizeResolveValue(outcome.value, provider.id);
       } catch (error) {
         logger?.warn?.(`[dsh-im] ignored workspace switch options from ${provider.id}:`, error?.message ?? error);
         continue;
@@ -310,12 +458,27 @@ export function createWorkspaceSwitchProviders({
           `[dsh-im] dropped ${normalized.dropped} invalid workspace switch option(s) from ${provider.id}`,
         );
       }
+      if (normalized.droppedExcludePaths > 0) {
+        logger?.debug?.(
+          `[dsh-im] dropped ${normalized.droppedExcludePaths} invalid workspace switch exclude path(s) from ${provider.id}`,
+        );
+      }
       for (const item of normalized.items) {
         if (options.length >= WORKSPACE_SWITCH_OPTION_MAX_OPTIONS) break;
         options.push(item);
       }
+      for (const path of normalized.excludePaths) {
+        if (excludePaths.length >= WORKSPACE_SWITCH_EXCLUDE_TOTAL_MAX_PATHS) break;
+        const key = excludeKey(path);
+        if (excludeSeen.has(key)) continue;
+        excludeSeen.add(key);
+        excludePaths.push(path);
+      }
     }
-    return Object.freeze({ options: Object.freeze(options) });
+    return Object.freeze({
+      options: Object.freeze(options),
+      excludePaths: Object.freeze(excludePaths),
+    });
   }
 
   /**

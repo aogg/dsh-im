@@ -6,6 +6,7 @@ import { t } from './i18n.mjs';
 import { defaultImWorkspace } from './default-workspace.mjs';
 import { prepareDirectoryPath } from './conversation-directory-ensure.mjs';
 import { WORKSPACE_SESSION_STALE } from './workspace-session.mjs';
+import { filterExcludedWorkspacePaths } from './workspace-switch-options.mjs';
 
 const WORKSPACE_COMMAND = /^\/(?:workspace|ws)(?:\s+([\s\S]+))?$/i;
 const NEW_WORKSPACE_COMMAND = /^\/(?:wsnew)(?:[ \t]+([\s\S]+))?$/i;
@@ -115,7 +116,38 @@ async function selectedWorkspacePath(value) {
   }
 }
 
-export async function workspacePathSnapshot(harness, { includeTitles = false, includeConversationDirectories = false, conversationKey, ...options } = {}) {
+/**
+ * Apply a caller-supplied exclusion source to one workspace path list.
+ *
+ * `excludeWorkspacePaths` is a function (the IM bridges pass their
+ * workspace-switch provider lookup) that returns the paths to hide — an array,
+ * or `{ excludePaths }` for symmetry with `collect()`. Absent / not-a-function
+ * keeps the list untouched, which is why the pre-5.8.39 behavior is unchanged
+ * for every caller that does not opt in.
+ *
+ * A throwing lookup **fails open** (documented in §9.9): hiding a workspace is
+ * a convenience, never a reason to lose the list, so the unfiltered paths are
+ * returned. The lookup's owner logs its own failure; this layer has no logger.
+ */
+async function visibleWorkspacePaths(paths, current, excludeWorkspacePaths) {
+  if (typeof excludeWorkspacePaths !== 'function') return paths;
+  let excluded;
+  try {
+    // Frozen copy: the lookup adds nothing, it only reports what to hide.
+    const reported = await excludeWorkspacePaths({
+      paths: Object.freeze([...paths]),
+      current: current ?? null,
+    });
+    excluded = Array.isArray(reported)
+      ? reported
+      : (Array.isArray(reported?.excludePaths) ? reported.excludePaths : []);
+  } catch {
+    return paths;
+  }
+  return filterExcludedWorkspacePaths({ paths, current, excludePaths: excluded });
+}
+
+export async function workspacePathSnapshot(harness, { includeTitles = false, includeConversationDirectories = false, conversationKey, excludeWorkspacePaths = null, ...options } = {}) {
   const withEntries = includeTitles && typeof harness.listWorkspaceEntries === 'function';
   const listed = await (withEntries ? harness.listWorkspaceEntries(options) : harness.listWorkspaces(options));
   const currentValue = await conversationSessionWorkspace(harness, conversationKey, options);
@@ -127,6 +159,9 @@ export async function workspacePathSnapshot(harness, { includeTitles = false, in
   const directoryPaths = new Set(harness.conversationDirectoryPaths?.() ?? []);
   const paths = [...new Set([...(current ? [current] : []), ...entries.map((item) => item.path).filter(Boolean)])]
     .filter((path) => includeConversationDirectories || path === current || !directoryPaths.has(path));
+  // Workspaces a provider asked to hide (the current one stays visible); a
+  // missing / failing lookup leaves the list exactly as it was.
+  const visiblePaths = await visibleWorkspacePaths(paths, current, excludeWorkspacePaths);
   const titles = {};
   if (includeTitles) {
     for (const item of entries) {
@@ -134,7 +169,7 @@ export async function workspacePathSnapshot(harness, { includeTitles = false, in
     }
   }
   harness.assertWorkspaceScope?.();
-  return { current: current ?? null, paths, ...(includeTitles ? { titles } : {}) };
+  return { current: current ?? null, paths: visiblePaths, ...(includeTitles ? { titles } : {}) };
 }
 
 export function splitWorkspaceCommandMessage(message) {
@@ -165,13 +200,13 @@ export function splitWorkspaceCommandMessage(message) {
  * channel without an interactive picker keeps exactly what it always showed;
  * `listing` is the machine-readable half a channel may render as a picker.
  */
-async function workspaceListingCommand(harness, { includeConversationDirectories = false } = {}) {
+async function workspaceListingCommand(harness, { includeConversationDirectories = false, excludeWorkspacePaths = null } = {}) {
   if (typeof harness?.listWorkspaces !== 'function') {
     return commandResult(t('当前机器人暂不支持列出工作区。'));
   }
   try {
     const { current, paths, titles } = await workspacePathSnapshot(harness, {
-      includeTitles: true, includeConversationDirectories,
+      includeTitles: true, includeConversationDirectories, excludeWorkspacePaths,
     });
     if (paths.length === 0) {
       return commandResult(t('当前 Harness Host 上没有仍然存在的已登记工作区。'));
@@ -200,10 +235,10 @@ async function workspaceListingCommand(harness, { includeConversationDirectories
   }
 }
 
-async function runWorkspaceListCommand(match, harness) {
+async function runWorkspaceListCommand(match, harness, excludeWorkspacePaths = null) {
   const includeConversationDirectories = match[1]?.trim().toLowerCase() === 'all';
   if (match[1]?.trim() && !includeConversationDirectories) return commandResult(t('用法：/workspacelist'));
-  return workspaceListingCommand(harness, { includeConversationDirectories });
+  return workspaceListingCommand(harness, { includeConversationDirectories, excludeWorkspacePaths });
 }
 
 export async function conversationSessionWorkspace(harness, conversationKey, options = {}) {
@@ -314,14 +349,16 @@ async function currentSessionListWorkspace(harness, conversationKey) {
   return current ?? null;
 }
 
-async function runSessionListCommand(match, harness, conversationKey) {
+async function runSessionListCommand(match, harness, conversationKey, excludeWorkspacePaths = null) {
   const request = parseSessionListArgument(match[1]);
   if (request.error) return commandResult(request.error);
   if (typeof harness?.listWorkspaceSessions !== 'function') {
     return commandResult(t('当前机器人暂不支持列出工作区会话。'));
   }
   try {
-    const resolved = await resolveSessionListWorkspace(request.selector, harness, { conversationKey });
+    const resolved = await resolveSessionListWorkspace(request.selector, harness, {
+      conversationKey, excludeWorkspacePaths,
+    });
     if (resolved.error) return commandResult(resolved.error);
     const listed = await harness.listWorkspaceSessions(resolved.workspace);
     if (!listed || !Array.isArray(listed.sessions)) {
@@ -596,8 +633,21 @@ async function runWorkspaceNewCommand(match, harness) {
   }
 }
 
-export async function runWorkspaceCommand(text, harness, conversationKey) {
+/**
+ * Run one workspace command.
+ *
+ * `options.excludeWorkspacePaths` (5.8.39, optional) is the workspace-switch
+ * provider lookup the IM bridges pass: hidden workspaces disappear from the
+ * `/wsl` listing, from `/workspace <index>` numbering, and from
+ * `/sessionlist <index>` numbering / its workspace enumeration, so typed
+ * numbers and card buttons can never point at different workspaces. Every
+ * other command keeps its exact pre-5.8.39 behavior.
+ */
+export async function runWorkspaceCommand(text, harness, conversationKey, options = {}) {
   if (!isWorkspaceCommand(text)) return null;
+  const excludeWorkspacePaths = typeof options?.excludeWorkspacePaths === 'function'
+    ? options.excludeWorkspacePaths
+    : null;
   const config = harness.conversationDirectoryConfig?.();
   if (config?.enabled === true && /^(?:\/(?:workspace|ws|wsnew|conv|conversation|thread))(?:\s|$)/iu.test(text.trim())) {
     return { message: '', messages: [] };
@@ -611,9 +661,11 @@ export async function runWorkspaceCommand(text, harness, conversationKey) {
     return runSessionBindCommand(command, harness, conversationKey);
   }
   const sessionListMatch = SESSION_LIST_COMMAND.exec(command);
-  if (sessionListMatch) return runSessionListCommand(sessionListMatch, harness, conversationKey);
+  if (sessionListMatch) {
+    return runSessionListCommand(sessionListMatch, harness, conversationKey, excludeWorkspacePaths);
+  }
   const listMatch = WORKSPACE_LIST_COMMAND.exec(command);
-  if (listMatch) return runWorkspaceListCommand(listMatch, harness);
+  if (listMatch) return runWorkspaceListCommand(listMatch, harness, excludeWorkspacePaths);
   const match = WORKSPACE_COMMAND.exec(command);
   if (!match) {
     const newMatch = NEW_WORKSPACE_COMMAND.exec(command);
@@ -623,7 +675,7 @@ export async function runWorkspaceCommand(text, harness, conversationKey) {
   const workspace = match[1]?.trim();
   // Merged command: no argument opens the same listing as /wsl, so a channel
   // with an inline keyboard can make the list itself the switcher.
-  if (!workspace) return workspaceListingCommand(harness);
+  if (!workspace) return workspaceListingCommand(harness, { excludeWorkspacePaths });
   if (typeof harness?.switchWorkspace !== 'function') {
     return commandResult(t('当前机器人暂不支持切换工作区。'));
   }
@@ -633,7 +685,7 @@ export async function runWorkspaceCommand(text, harness, conversationKey) {
       if (typeof harness?.listWorkspaces !== 'function') {
         return commandResult(t('当前机器人暂不支持按序号选择工作区。'));
       }
-      const { paths } = await workspacePathSnapshot(harness);
+      const { paths } = await workspacePathSnapshot(harness, { excludeWorkspacePaths });
       const position = Number(workspace);
       if (!Number.isSafeInteger(position) || position < 1 || position > paths.length) {
         return commandResult(t('工作区序号不存在，请先执行 /workspacelist。'));

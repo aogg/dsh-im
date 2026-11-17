@@ -177,6 +177,7 @@ import {
 } from '../shared/assistant-options.mjs';
 import {
   WORKSPACE_SWITCH_OPTION_ACTION_PREFIX,
+  filterExcludedWorkspacePaths,
 } from '../shared/workspace-switch-options.mjs';
 import { buildImPlanningStatus, imPlanningStatusLines } from '../shared/im-status.mjs';
 import { MAX_WATCHES_PER_KEY } from './state-store.mjs';
@@ -2469,7 +2470,9 @@ export class FeishuHarnessBridge {
       return;
     }
     if (/^\/session(?:\s|$)/iu.test(commandText)) {
-      const result = await runWorkspaceCommand(commandText, this.#harness, key);
+      const result = await runWorkspaceCommand(
+        commandText, this.#harness, key, this.#workspaceCommandOptions(key),
+      );
       for (const reply of result?.messages ?? [result?.message]) {
         if (reply) await this.#send(chatId, reply, { replyTo: messageId });
       }
@@ -3155,7 +3158,9 @@ export class FeishuHarnessBridge {
     }
     const workspaceCommand = commandText === null
       ? null
-      : await runWorkspaceCommand(text, this.#harness, key);
+      : await runWorkspaceCommand(
+        text, this.#harness, key, this.#workspaceCommandOptions(key),
+      );
     if (workspaceCommand) {
       for (const reply of workspaceCommand.messages ?? [workspaceCommand.message]) {
         await this.#send(event.message.chat_id, reply, { replyTo: event.message.message_id });
@@ -4846,7 +4851,7 @@ export class FeishuHarnessBridge {
       const conversationWorkspace = this.#conversationWorkspace(key);
       const signal = this.#cardDataSignal();
       const resolved = await resolveSessionListWorkspace(selector ?? '', this.#harness, {
-        signal, conversationKey: key,
+        signal, conversationKey: key, excludeWorkspacePaths: this.#workspaceExcludePaths(key, signal),
       });
       if (resolved.error) {
         await this.#send(chatId, resolved.error, { replyTo });
@@ -4903,16 +4908,25 @@ export class FeishuHarnessBridge {
   async #showWorkspaces({ chatId, key, replyTo = null }, { updateMessageId = null, includeConversationDirectories = false, page = 0 } = {}) {
     try {
       const dataSignal = this.#cardDataSignal();
-      const { current, paths, titles } = await workspacePathSnapshot(
+      const snapshot = await workspacePathSnapshot(
         this.#harness,
         { signal: dataSignal, includeTitles: true, includeConversationDirectories },
       );
-      // Remember the snapshot so a later injected-option press can hand the
-      // provider the same paths/current the user actually saw on this card.
-      this.#rememberMenu(key, { kind: 'workspaces', paths, current });
-      const workspaceSwitchOptions = await this.#collectWorkspaceSwitchOptions(
-        key, { paths, current, signal: dataSignal },
+      const current = snapshot.current;
+      const titles = snapshot.titles;
+      // Exactly one provider collection per card, and it feeds both surfaces at
+      // once: the injected buttons and the workspace paths this picker hides.
+      // The provider sees the unfiltered snapshot (it is the one doing the
+      // hiding); everything the card remembers below uses the filtered paths.
+      const { options: workspaceSwitchOptions, excludePaths } = await this.#collectWorkspaceSwitchOptions(
+        key, { paths: snapshot.paths, current, signal: dataSignal },
       );
+      const paths = filterExcludedWorkspacePaths({
+        paths: snapshot.paths, current, excludePaths,
+      });
+      // Remember the snapshot so a later injected-option press or a numeric
+      // reply indexes the same filtered list the user actually saw on this card.
+      this.#rememberMenu(key, { kind: 'workspaces', paths, current });
       const messageId = await this.#sendCard(
         chatId,
         workspaceListCard(paths, current, titles, { page, workspaceSwitchOptions }),
@@ -5351,20 +5365,28 @@ export class FeishuHarnessBridge {
   }
 
   /**
-   * Injected workspace-switch options for this conversation's picker card.
+   * Injected workspace-switch options + hidden workspace paths for this
+   * conversation's picker card.
    *
-   * Returns the normalized option list, or null when the extension point is
-   * not wired (old build / tests) — an empty list also becomes null so the
-   * card stays byte-identical when nobody registered a provider. `collect()`
-   * already applies the per-provider fail-open budget; the outer catch only
-   * covers a registry that is not a registry.
+   * Returns `{ options, excludePaths }`: `options` is null when the extension
+   * point is not wired (old build / tests), when the gate is closed, or when
+   * nobody contributed an option — so the card stays byte-identical to the
+   * pre-extension build. `collect()` already applies the per-provider
+   * fail-open budget; the outer catch only covers a registry that is not a
+   * registry.
+   *
+   * `excludePaths` (5.8.39) travels with the same call: one provider pass per
+   * card tells dsh-im both what to inject and what to hide. Any failure here
+   * returns the empty shape (`options: null`, `excludePaths: []`), which means
+   * "hide nothing" — a broken registry must never hide workspaces.
    */
   async #collectWorkspaceSwitchOptions(key, { paths = [], current = null, signal = null } = {}) {
-    if (!this.#workspaceSwitchOptions) return null;
+    const empty = { options: null, excludePaths: [] };
+    if (!this.#workspaceSwitchOptions) return empty;
     // Same assistant-center gate as the workspace entry itself: a bot without a
     // notification binding cannot switch workspaces, so plugin buttons must not
     // render there either (the card itself keeps its pre-extension shape).
-    if (!this.#workspaceSwitchAllowed()) return null;
+    if (!this.#workspaceSwitchAllowed()) return empty;
     try {
       const collected = await this.#workspaceSwitchOptions.collect({
         channel: 'feishu',
@@ -5378,14 +5400,43 @@ export class FeishuHarnessBridge {
         current,
       });
       const options = Array.isArray(collected?.options) ? collected.options : [];
-      return options.length > 0 ? options : null;
+      return {
+        options: options.length > 0 ? options : null,
+        excludePaths: Array.isArray(collected?.excludePaths) ? collected.excludePaths : [],
+      };
     } catch (error) {
       this.#logger.warn?.(
         '[dsh-feishu] could not collect plugin workspace switch options:',
         error?.message ?? error,
       );
-      return null;
+      return empty;
     }
+  }
+
+  /**
+   * The exclusion lookup that `workspacePathSnapshot()` and
+   * `runWorkspaceCommand()` call for Feishu.
+   *
+   * Returns null when the extension point is not wired or the workspace-switch
+   * gate is closed, so those shared helpers keep their pre-5.8.39 behavior
+   * byte for byte. A wired lookup collects once per call and is fail-open: a
+   * throwing registry hides nothing (its own `#collectWorkspaceSwitchOptions`
+   * logs the failure).
+   */
+  #workspaceExcludePaths(key, signal = null) {
+    if (!this.#workspaceSwitchOptions || !this.#workspaceSwitchAllowed()) return null;
+    return async ({ paths = [], current = null } = {}) => {
+      const { excludePaths } = await this.#collectWorkspaceSwitchOptions(key, {
+        paths, current, signal,
+      });
+      return excludePaths;
+    };
+  }
+
+  /** Optional 4th argument for `runWorkspaceCommand()`. */
+  #workspaceCommandOptions(key, signal = null) {
+    const excludeWorkspacePaths = this.#workspaceExcludePaths(key, signal);
+    return excludeWorkspacePaths ? { excludeWorkspacePaths } : {};
   }
 
   /**
@@ -5438,7 +5489,13 @@ export class FeishuHarnessBridge {
     const dataSignal = this.#cardDataSignal();
     // Independent sections start together. Each one degrades on its own so a
     // slow preset/model RPC cannot force redundant session-list scans.
-    const workspaceTask = workspacePathSnapshot(this.#harness, { signal: dataSignal, includeTitles: true })
+    const workspaceTask = workspacePathSnapshot(this.#harness, {
+      signal: dataSignal,
+      includeTitles: true,
+      // Same hidden workspaces as the /ws picker: the card's dropdown must not
+      // offer a workspace a provider excluded.
+      excludeWorkspacePaths: this.#workspaceExcludePaths(key, dataSignal),
+    })
       .catch(() => {
         const current = typeof this.#harness.currentWorkspace === 'function'
           ? this.#harness.currentWorkspace()

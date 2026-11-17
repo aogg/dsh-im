@@ -218,8 +218,11 @@ test('all nine channel bridges advertise /session and pass their current convers
     } else {
       assert.match(source, /\/session Session ID 或当前工作区序号  将当前聊天绑定到指定会话/);
     }
-    assert.ok(
-      source.includes(`runWorkspaceCommand(text, this.#harness, ${key})`),
+    // 5.8.39: the call may carry an optional 4th argument (the hidden-workspace
+    // lookup); the conversation key must still be the 3rd one.
+    assert.match(
+      source,
+      new RegExp(`runWorkspaceCommand\\(\\s*text,\\s*this\\.#harness,\\s*${key}\\b`),
       `${file} must pass ${key} to the shared command`,
     );
   }

@@ -1,12 +1,13 @@
 // Workspace-switch option providers: the additive extension point other plugins
-// use to add their own buttons to the Feishu `/ws` workspace picker and receive
-// the press.
+// use to add their own buttons to the Feishu `/ws` workspace picker, receive
+// the press, and (5.8.39) hide workspaces they do not want offered.
 //
 // The tests pin the contract the docs promise: registration-time validation, a
 // unique id, an idempotent disposer, priority ordering, fail-open collection
 // (a throwing or hanging provider loses only its own entries), presses reaching
-// the owning provider, and — the compatibility promise — a workspace list card
-// that is byte-identical to the pre-extension build when nobody registered.
+// the owning provider, exclusion normalization/caps, and — the compatibility
+// promise — a workspace list card that is byte-identical to the pre-extension
+// build when nobody registered.
 
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
@@ -17,8 +18,11 @@ import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 
 import {
+  WORKSPACE_SWITCH_EXCLUDE_MAX_PATHS,
+  WORKSPACE_SWITCH_EXCLUDE_TOTAL_MAX_PATHS,
   WORKSPACE_SWITCH_OPTION_MAX_OPTIONS,
   createWorkspaceSwitchProviders,
+  filterExcludedWorkspacePaths,
 } from '../src/channels/shared/workspace-switch-options.mjs';
 import { workspaceListCard } from '../src/channels/feishu/feishu-cards.mjs';
 import { FeishuHarnessBridge } from '../src/channels/feishu/bridge.mjs';
@@ -41,7 +45,7 @@ function eventually(predicate, message = 'condition was not met') {
 
 test('with no provider registered collect() is empty and the workspace card is byte-identical', async () => {
   const registry = createWorkspaceSwitchProviders({ logger: silent });
-  assert.deepEqual(await registry.collect({ channel: 'feishu' }), { options: [] });
+  assert.deepEqual(await registry.collect({ channel: 'feishu' }), { options: [], excludePaths: [] });
 
   const paths = [process.cwd(), tmpdir()];
   const withoutKey = JSON.stringify(workspaceListCard(paths, paths[0], {}));
@@ -414,6 +418,181 @@ test('a press that answers in time leaves its signal un-aborted', async () => {
   assert.equal(seen.aborted, false);
 });
 
+// ── Excluding (hiding) workspaces ─────────────────────────────────────────
+
+test('collect() returns frozen options and excludePaths, deduped across providers', async () => {
+  const registry = createWorkspaceSwitchProviders({ logger: silent });
+  registry.register({
+    id: 'first',
+    resolve: () => ({ exclude: ['/work/hidden', '/work/hidden/'] }),
+    handle: () => ({}),
+  });
+  registry.register({
+    id: 'second',
+    resolve: () => ({
+      options: [{ key: 'open', label: '打开面板' }],
+      exclude: ['/work/hidden', '/work/other'],
+    }),
+    handle: () => ({}),
+  });
+  const collected = await registry.collect({ channel: 'feishu' });
+  assert.deepEqual(collected.excludePaths, ['/work/hidden', '/work/other']);
+  assert.deepEqual(collected.options.map((option) => option.key), ['open']);
+  assert.equal(Object.isFrozen(collected), true);
+  assert.equal(Object.isFrozen(collected.options), true);
+  assert.equal(Object.isFrozen(collected.excludePaths), true);
+});
+
+test('exclude paths are normalized one by one: absolute/ssh accepted, invalid dropped', async () => {
+  const logs = [];
+  const registry = createWorkspaceSwitchProviders({
+    logger: { debug(message) { logs.push(message); }, info() {}, warn() {}, error() {} },
+  });
+  registry.register({
+    id: 'hider',
+    resolve: () => ({
+      exclude: [
+        ' /work/a ',                 // trimmed
+        '/work/a',                   // duplicate of the above
+        'ssh://my-host/work/remote', // a remote workspace
+        'relative/path',             // not absolute
+        'https://example.com/x',     // a URL, not a workspace
+        '',
+        '/work/\u0000bad',           // control character
+        `/${'x'.repeat(2_000)}`,     // over the 1024-character limit
+        42,
+        null,
+        '/work/b/',
+      ],
+    }),
+    handle: () => ({}),
+  });
+  const { options, excludePaths } = await registry.collect({ channel: 'feishu' });
+  assert.deepEqual(options, []);
+  assert.deepEqual(excludePaths, ['/work/a', 'ssh://my-host/work/remote', '/work/b/']);
+  assert.ok(
+    logs.some((line) => line === '[dsh-im] dropped 7 invalid workspace switch exclude path(s) from hider'),
+    'invalid entries leave one debug line with a count and the provider id',
+  );
+});
+
+test('a non-array exclude is ignored without failing the provider', async () => {
+  const registry = createWorkspaceSwitchProviders({ logger: silent });
+  registry.register({
+    id: 'demo-plugin',
+    resolve: () => ({ options: [{ key: 'open', label: '打开' }], exclude: 'nope' }),
+    handle: () => ({}),
+  });
+  const { options, excludePaths } = await registry.collect({ channel: 'feishu' });
+  assert.deepEqual(options.map((option) => option.key), ['open']);
+  assert.deepEqual(excludePaths, []);
+});
+
+test('a provider that only hides workspaces still registers and collects', async () => {
+  const registry = createWorkspaceSwitchProviders({ logger: silent });
+  registry.register({ id: 'hider', resolve: () => ({ exclude: ['/work/hidden'] }), handle: () => ({}) });
+  const { options, excludePaths } = await registry.collect({ channel: 'feishu' });
+  assert.deepEqual(options, []);
+  assert.deepEqual(excludePaths, ['/work/hidden']);
+});
+
+test('one provider contributes at most 64 hidden paths', async () => {
+  const registry = createWorkspaceSwitchProviders({ logger: silent });
+  registry.register({
+    id: 'greedy',
+    resolve: () => ({
+      exclude: Array.from(
+        { length: WORKSPACE_SWITCH_EXCLUDE_MAX_PATHS + 10 },
+        (_, index) => `/work/hidden-${index}`,
+      ),
+    }),
+    handle: () => ({}),
+  });
+  const { excludePaths } = await registry.collect({ channel: 'feishu' });
+  assert.equal(excludePaths.length, WORKSPACE_SWITCH_EXCLUDE_MAX_PATHS);
+  assert.equal(excludePaths[0], '/work/hidden-0');
+});
+
+test('the merged exclude list stops at the total cap', async () => {
+  const registry = createWorkspaceSwitchProviders({ logger: silent });
+  for (let index = 0; index < 6; index += 1) {
+    registry.register({
+      id: `hider-${index}`,
+      priority: index,
+      resolve: () => ({
+        exclude: Array.from(
+          { length: WORKSPACE_SWITCH_EXCLUDE_MAX_PATHS },
+          (_, offset) => `/work/${index}-${offset}`,
+        ),
+      }),
+      handle: () => ({}),
+    });
+  }
+  const { excludePaths } = await registry.collect({ channel: 'feishu' });
+  assert.equal(excludePaths.length, WORKSPACE_SWITCH_EXCLUDE_TOTAL_MAX_PATHS);
+  assert.equal(excludePaths.at(-1), `/work/${Math.floor(WORKSPACE_SWITCH_EXCLUDE_TOTAL_MAX_PATHS / 64) - 1}-63`);
+});
+
+test('a throwing provider hides nothing of its own but never breaks the merge', async () => {
+  const registry = createWorkspaceSwitchProviders({ logger: silent, resolveTimeoutMs: 200 });
+  registry.register({
+    id: 'boom',
+    priority: 1,
+    resolve: () => { throw new Error('provider blew up'); },
+    handle: () => ({}),
+  });
+  registry.register({
+    id: 'ok',
+    priority: 2,
+    resolve: () => ({ exclude: ['/work/hidden'] }),
+    handle: () => ({}),
+  });
+  const { excludePaths } = await registry.collect({ channel: 'feishu' });
+  assert.deepEqual(excludePaths, ['/work/hidden']);
+});
+
+// ── filterExcludedWorkspacePaths() ────────────────────────────────────────
+
+test('filterExcludedWorkspacePaths never hides the current workspace', () => {
+  const paths = ['/work/a', '/work/b', '/work/c'];
+  assert.deepEqual(
+    filterExcludedWorkspacePaths({ paths, current: '/work/a', excludePaths: ['/work/a', '/work/b'] }),
+    ['/work/a', '/work/c'],
+  );
+});
+
+test('filterExcludedWorkspacePaths dedupes, ignores invalid entries and tolerates trailing slashes', () => {
+  const paths = ['/work/a', '/work/a', '/work/b', '', null, '/work/c'];
+  assert.deepEqual(
+    filterExcludedWorkspacePaths({
+      paths,
+      current: null,
+      excludePaths: [' /work/b/ ', '/work/b', 'relative', 42, null, ''],
+    }),
+    ['/work/a', '/work/c'],
+  );
+});
+
+test('filterExcludedWorkspacePaths is total: no arguments, no throw', () => {
+  assert.deepEqual(filterExcludedWorkspacePaths(), []);
+  assert.deepEqual(filterExcludedWorkspacePaths({ paths: ['/work/a'], excludePaths: 'nope' }), ['/work/a']);
+  assert.deepEqual(filterExcludedWorkspacePaths({ paths: ['/work/a'] }), ['/work/a']);
+});
+
+test('filterExcludedWorkspacePaths caps how many hidden paths it honours', () => {
+  const many = Array.from(
+    { length: WORKSPACE_SWITCH_EXCLUDE_TOTAL_MAX_PATHS + 20 },
+    (_, index) => `/work/hidden-${index}`,
+  );
+  const kept = filterExcludedWorkspacePaths({
+    paths: ['/work/hidden-0', '/work/hidden-300', '/work/hidden-275', '/work/visible'],
+    current: null,
+    excludePaths: many,
+  });
+  // Only the first 256 hidden entries are honoured, so the overflow hides nothing.
+  assert.deepEqual(kept, ['/work/hidden-300', '/work/hidden-275', '/work/visible']);
+});
+
 // ── Host service surface ──────────────────────────────────────────────────
 
 test('the host service exposes workspaceSwitchVersion and forwards the registry to Feishu', async (t) => {
@@ -464,6 +643,7 @@ test('the host service exposes workspaceSwitchVersion and forwards the registry 
   await consumer.await();
 
   assert.equal(service.workspaceSwitchVersion, 1);
+  assert.equal(service.workspaceSwitchExcludeVersion, 1, '5.8.39 capability: a provider may hide workspaces');
   assert.equal(service.contractVersion, 1, 'the new capability is additive');
   assert.deepEqual(service.listWorkspaceSwitchProviders(), []);
   assert.equal(typeof service.registerWorkspaceSwitchProvider, 'function');
@@ -567,15 +747,18 @@ function cardFixture() {
   };
 }
 
-function pickerHarness(paths = [process.cwd(), tmpdir()], { workspaceSwitchAllowed = () => true } = {}) {
+function pickerHarness(paths = [process.cwd(), tmpdir()], { workspaceSwitchAllowed = () => true, switches = [] } = {}) {
   return {
     listWorkspaces: async () => paths,
     currentWorkspace: () => paths[0],
     currentConversationWorkspace: () => paths[0],
     workspaceSwitchAllowed,
-    switchWorkspace: async () => paths[0],
+    switchWorkspace: async (path) => {
+      switches.push(path);
+      return path ?? paths[0];
+    },
     ensureRunning: async () => true,
-    listWorkspaceSessions: async () => ({ workspace: paths[0], sessions: [] }),
+    listWorkspaceSessions: async (workspace) => ({ workspace, sessions: [] }),
     agentPresetSettings: async () => ({
       agentPreset: null,
       agentPresetCatalog: { defaultId: null, items: [] },
@@ -598,17 +781,18 @@ function bridgeState() {
 
 function pickerBridge(workspaceSwitchOptions, harnessOptions = {}) {
   const fixture = cardFixture();
+  const switches = [];
   const bridge = new FeishuHarnessBridge({
     client: fixture.client,
     channel: {},
-    harness: pickerHarness(harnessOptions.paths, harnessOptions),
+    harness: pickerHarness(harnessOptions.paths, { ...harnessOptions, switches }),
     state: bridgeState(),
     status: bridgeStatus(),
     allowedSenderOpenIds: new Set(['ou_owner']),
     workspaceSwitchOptions,
     logger: silent,
   });
-  return { bridge, fixture };
+  return { bridge, fixture, switches };
 }
 
 /** `count` real directories (the picker only lists paths that exist on disk). */
@@ -752,5 +936,94 @@ test('the assistant-center gate hides injected options and refuses their presses
     () => fixture.sent.some((entry) => entry.msgType === 'text'
       && entry.text === '当前机器人未绑定工作区，暂不能切换。'),
     'the press is refused with the same notice as the workspace entry',
+  );
+});
+
+// ── Feishu: hiding workspaces (5.8.39) ────────────────────────────────────
+
+/** An exclusion-only provider: no button, just workspaces to hide. */
+function hidingRegistry(exclude) {
+  const registry = createWorkspaceSwitchProviders({ logger: silent });
+  registry.register({
+    id: 'demo-plugin',
+    resolve: () => ({ exclude }),
+    handle: () => ({}),
+  });
+  return registry;
+}
+
+test('the workspace card hides provider-excluded workspaces and keeps its numbering dense', async (t) => {
+  const paths = await workspaceDirectories(t, 3);
+  const { bridge, fixture } = pickerBridge(hidingRegistry([paths[1]]), { paths });
+  await bridge.accept(event('m1', '/ws'));
+  const picker = pickerCard(fixture);
+  const visible = [paths[0], paths[2]];
+  // Byte-for-byte: same card the picker would render from the filtered list.
+  assert.equal(JSON.stringify(picker.content), workspaceListCard(visible, paths[0], {}));
+  assert.doesNotMatch(JSON.stringify(picker.content), new RegExp(paths[1].replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'u'));
+});
+
+test('the current workspace stays on the card even when a provider excludes it', async (t) => {
+  const paths = await workspaceDirectories(t, 3);
+  const { bridge, fixture } = pickerBridge(hidingRegistry([paths[0], paths[1]]), { paths });
+  await bridge.accept(event('m1', '/ws'));
+  const picker = pickerCard(fixture);
+  const rendered = JSON.stringify(picker.content);
+  assert.match(rendered, /ws-01/u, 'the current workspace is never hidden');
+  assert.match(rendered, /（当前）/u);
+  assert.doesNotMatch(rendered, /ws-02/u, 'the other excluded workspace is hidden');
+  assert.equal(JSON.stringify(picker.content), workspaceListCard([paths[0], paths[2]], paths[0], {}));
+});
+
+test('a numeric reply switches to the workspace shown at that number', async (t) => {
+  const paths = await workspaceDirectories(t, 3);
+  const { bridge, fixture, switches } = pickerBridge(hidingRegistry([paths[1]]), { paths });
+  await bridge.accept(event('m1', '/ws'));
+  const picker = pickerCard(fixture);
+  assert.equal(JSON.stringify(picker.content), workspaceListCard([paths[0], paths[2]], paths[0], {}));
+  // The card numbering is 1 = paths[0]（当前）, 2 = paths[2]; the single-slot
+  // menu snapshot the card left behind must resolve that same list.
+  await bridge.accept(event('m2', '2'));
+  assert.deepEqual(switches, [paths[2]]);
+});
+
+test('the menu card workspace dropdown hides excluded workspaces', async (t) => {
+  const paths = await workspaceDirectories(t, 3);
+  const { bridge, fixture } = pickerBridge(hidingRegistry([paths[2]]), { paths });
+  await bridge.accept(event('m1', '/m'));
+  const menu = fixture.sent.find((entry) => entry.msgType === 'interactive'
+    && JSON.stringify(entry.content).includes('workspace_pick'));
+  assert.ok(menu, 'the menu card was sent');
+  const rendered = JSON.stringify(menu.content);
+  assert.match(rendered, new RegExp(paths[1].replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'u'));
+  assert.doesNotMatch(rendered, new RegExp(paths[2].replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'u'));
+});
+
+test('without a provider the picker card is byte-identical to 5.8.38', async (t) => {
+  const paths = await workspaceDirectories(t, 3);
+  const { bridge, fixture } = pickerBridge(null, { paths });
+  await bridge.accept(event('m1', '/ws'));
+  const picker = pickerCard(fixture);
+  assert.equal(JSON.stringify(picker.content), workspaceListCard(paths, paths[0], {}));
+});
+
+test('a provider with only options (no exclude) leaves the workspace paths untouched', async (t) => {
+  const paths = await workspaceDirectories(t, 3);
+  const registry = createWorkspaceSwitchProviders({ logger: silent });
+  registry.register({
+    id: 'demo-plugin',
+    resolve: () => [{ key: 'open', label: '打开面板' }],
+    handle: () => ({}),
+  });
+  const { bridge, fixture } = pickerBridge(registry, { paths });
+  await bridge.accept(event('m1', '/ws'));
+  const picker = pickerCard(fixture);
+  assert.equal(
+    JSON.stringify(picker.content),
+    workspaceListCard(paths, paths[0], {}, {
+      workspaceSwitchOptions: [{
+        providerId: 'demo-plugin', key: 'open', label: '打开面板', kind: 'button', style: 'default', description: null,
+      }],
+    }),
   );
 });
