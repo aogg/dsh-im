@@ -1200,6 +1200,30 @@ test('workspace list cards skip pagination while all workspaces fit one page', (
     paths.map((path, index) => `${index + 1}. ws-${index + 1}${index === 2 ? '（当前）' : ''}`));
 });
 
+test('injected workspace option styles render into the Feishu button type', () => {
+  const paths = ['/ws-a', '/ws-b'];
+  const options = [
+    { providerId: 'demo-plugin', key: 'primary', label: '主操作', kind: 'button', style: 'primary' },
+    { providerId: 'demo-plugin', key: 'danger', label: '危险操作', kind: 'button', style: 'danger' },
+    { providerId: 'demo-plugin', key: 'plain', label: '普通操作', kind: 'button', style: 'default' },
+    { providerId: 'demo-plugin', key: 'weird', label: '未知样式', kind: 'button', style: 'shadow' },
+  ];
+  const card = JSON.parse(workspaceListCard(paths, paths[0], {}, { workspaceSwitchOptions: options }));
+  const injected = buttons(card)
+    .filter((element) => element.behaviors[0].value.action.startsWith('workspace_switch_opt:'));
+  assert.deepEqual(injected.map((element) => [element.text.content, element.type]), [
+    ['主操作', 'primary'],
+    ['危险操作', 'danger'],
+    ['普通操作', 'default'],
+    ['未知样式', 'default'],
+  ], 'style reaches the button type; the unknown style degrades to default');
+  const others = buttons(card)
+    .filter((element) => !element.behaviors[0].value.action.startsWith('workspace_switch_opt:'));
+  assert.ok(others.length > 0);
+  assert.ok(others.every((element) => element.type === 'default'),
+    'everything else on the card keeps the pre-extension default type');
+});
+
 test('notification cards lay buttons out two per row and degrade to a body-only card', () => {
   const buttons = [
     { label: '继续', style: 'primary', kind: 'command', data: 'nx1|n1|continue' },

@@ -214,6 +214,11 @@ const NUMBER_REPLY = /^\d{1,2}$/;
 /** A displayed menu stays number-tappable for this long. */
 const MENU_TTL_MS = 10 * 60_000;
 const MAX_TRACKED_MENUS = 50;
+/**
+ * Workspace-picker snapshots kept per card message id (injected-option presses).
+ * Bounded like the menus map; each entry also expires with MENU_TTL_MS.
+ */
+const MAX_TRACKED_WORKSPACE_PICKERS = 50;
 /** Bound callback work per conversation so retries cannot exhaust Host RPCs. */
 const MAX_PENDING_CARD_ACTIONS_PER_KEY = 8;
 /** Bound actual stop/steer submissions independently from ordinary card UI work. */
@@ -855,6 +860,13 @@ export class FeishuHarnessBridge {
   #repairLinkWaitMs;
   /** Number-tappable menus: conversation key → menu state. */
   #menus = new Map();
+  /**
+   * 工作区列表卡的注入选项快照：卡片 message id → { paths, current, page }。
+   * 同一会话开过别的菜单卡后（#menus 只有单槽），点旧工作区卡上的插件按钮
+   * 仍能拿到它当初渲染的那份快照；容量 MAX_TRACKED_WORKSPACE_PICKERS、
+   * 单项 MENU_TTL_MS 过期，绝不无界增长。
+   */
+  #workspacePickers = new Map();
   /** Interactive-card message id → route context for button callbacks. */
   #cardKeys = new Map();
   // 卡片路由 fire-and-forget 持久化的在途 promise：waitForIdle 等它们落盘。
@@ -4109,6 +4121,7 @@ export class FeishuHarnessBridge {
     sessionLimit = null,
     modelOffset = null,
     runningPage = null,
+    workspacePage = 0,
     selections = [],
     actor = null,
     menuContext = null,
@@ -4241,8 +4254,7 @@ export class FeishuHarnessBridge {
     if (action === 'workspaces' || /^workspaces:\d+$/.test(action)) {
       const page = action === 'workspaces' ? 0 : Number(action.slice('workspaces:'.length));
       // Assistant-center gate: no notification binding, no workspace list.
-      if (typeof this.#harness.workspaceSwitchAllowed === 'function'
-        && this.#harness.workspaceSwitchAllowed() === false) {
+      if (!this.#workspaceSwitchAllowed()) {
         await this.#send(chatId, t('当前机器人未绑定工作区，暂不能切换。'), { replyTo: messageId });
         return;
       }
@@ -4253,8 +4265,7 @@ export class FeishuHarnessBridge {
     // the reply stays identical to typing /wsnew (including the usage prompt).
     if (action === '/wsnew') {
       // Same assistant-center gate as the workspace list entry.
-      if (typeof this.#harness.workspaceSwitchAllowed === 'function'
-        && this.#harness.workspaceSwitchAllowed() === false) {
+      if (!this.#workspaceSwitchAllowed()) {
         await this.#send(chatId, t('当前机器人未绑定工作区，暂不能切换。'), { replyTo: messageId });
         return;
       }
@@ -4428,7 +4439,7 @@ export class FeishuHarnessBridge {
     // 找不到提供者 / 抛错 / 超时都只影响这一次点击，绝不影响列表卡。
     if (action.startsWith(`${WORKSPACE_SWITCH_OPTION_ACTION_PREFIX}:`)) {
       await this.#handleWorkspaceSwitchOptionPress(action, {
-        chatId, key, messageId, actor,
+        chatId, key, messageId, actor, workspacePage,
       });
       return;
     }
@@ -4565,10 +4576,18 @@ export class FeishuHarnessBridge {
    * plus `providerId`/`optionKey`, and may answer with one line of text. Every
    * failure mode — unknown provider, malformed action, throw, timeout — answers
    * one explicit line instead of silently swallowing the press. The workspace
-   * list card is then refreshed so a provider whose option list changed is shown
-   * as it now is.
+   * list card is then refreshed (same page) so a provider whose option list
+   * changed is shown as it now is.
+   *
+   * `paths`/`current` come from the snapshot remembered for the pressed card's
+   * message id, so pressing an old picker after opening another menu card still
+   * shows that card's own workspace set; without one the conversation's live
+   * workspace is used. The assistant-center gate applies here too: a bot
+   * without a notification binding does not dispatch plugin options.
    */
-  async #handleWorkspaceSwitchOptionPress(action, { chatId, key, messageId = null, actor = null } = {}) {
+  async #handleWorkspaceSwitchOptionPress(action, {
+    chatId, key, messageId = null, actor = null, workspacePage = 0,
+  } = {}) {
     const rest = action.slice(WORKSPACE_SWITCH_OPTION_ACTION_PREFIX.length + 1);
     const separator = rest.indexOf(':');
     const providerId = separator > 0 ? rest.slice(0, separator) : '';
@@ -4579,15 +4598,25 @@ export class FeishuHarnessBridge {
       await reply(unavailable);
       return;
     }
-    // The picker remembered the exact snapshot it rendered, so the provider sees
-    // the same paths/current the user did. A stale/unknown picker degrades to the
-    // live conversation workspace rather than blocking the press.
-    const menu = this.#menus.get(key);
+    // Same assistant-center gate as the workspace entry itself: no gate, no press.
+    if (!this.#workspaceSwitchAllowed()) {
+      await this.#send(chatId, t('当前机器人未绑定工作区，暂不能切换。'), { replyTo: messageId });
+      return;
+    }
+    // The picker remembered the exact snapshot it rendered (by message id), so
+    // the provider sees the same paths/current the user did. A stale/unknown
+    // picker degrades to the conversation's single-slot menu snapshot, then to
+    // the live conversation workspace rather than blocking the press.
+    const snapshot = this.#workspacePickerFor(messageId);
+    const menu = snapshot ? null : this.#menus.get(key);
     const fromPicker = menu?.kind === 'workspaces';
-    const paths = fromPicker && Array.isArray(menu.paths) ? menu.paths : [];
-    const current = fromPicker
-      ? (menu.current ?? null)
-      : (this.#conversationWorkspace(key) ?? null);
+    const paths = snapshot?.paths ?? (fromPicker && Array.isArray(menu.paths) ? menu.paths : []);
+    const current = snapshot
+      ? (snapshot.current ?? null)
+      : (fromPicker ? (menu.current ?? null) : (this.#conversationWorkspace(key) ?? null));
+    const page = Number.isSafeInteger(workspacePage) && workspacePage >= 0
+      ? workspacePage
+      : (snapshot?.page ?? 0);
     const outcome = await this.#workspaceSwitchOptions.dispatch(providerId, optionKey, {
       channel: 'feishu',
       botId: this.#botId,
@@ -4607,7 +4636,7 @@ export class FeishuHarnessBridge {
       return;
     }
     if (outcome.text) await reply(outcome.text);
-    await this.#showWorkspaces({ chatId, key, replyTo: messageId }, { updateMessageId: messageId })
+    await this.#showWorkspaces({ chatId, key, replyTo: messageId }, { updateMessageId: messageId, page })
       .catch((error) => this.#logger.warn?.(
         '[dsh-feishu] could not refresh the workspace list after a plugin option press:',
         error?.message ?? error,
@@ -4685,6 +4714,50 @@ export class FeishuHarnessBridge {
     }
     this.#menus.delete(key);
     this.#menus.set(key, { ...menu, expiresAt: Date.now() + MENU_TTL_MS });
+  }
+
+  /**
+   * 记下发出去的那张工作区卡的快照，供它上面的插件按钮按压时取用。
+   *
+   * 按 message id（而不是会话键）定位：同一会话开过菜单卡、会话卡之后，
+   * 旧工作区卡上的插件按钮仍然拿到它当初渲染的 paths/current/page。
+   * `paths` 拷贝成冻结数组，之后 Host 快照变化也不会改写已发出的那张卡。
+   */
+  #rememberWorkspacePicker(messageId, { paths = [], current = null, page = 0 } = {}) {
+    if (!nonEmptyString(messageId)) return;
+    if (this.#workspacePickers.size >= MAX_TRACKED_WORKSPACE_PICKERS) {
+      const oldest = this.#workspacePickers.keys().next().value;
+      if (oldest !== undefined) this.#workspacePickers.delete(oldest);
+    }
+    this.#workspacePickers.delete(messageId);
+    this.#workspacePickers.set(messageId, {
+      paths: Object.freeze(Array.isArray(paths) ? [...paths] : []),
+      current: typeof current === 'string' && current ? current : null,
+      page: Number.isSafeInteger(page) && page > 0 ? page : 0,
+      expiresAt: Date.now() + MENU_TTL_MS,
+    });
+  }
+
+  /** 取某张卡的工作区快照；过期即删，取不到返回 null（调用方降级）。 */
+  #workspacePickerFor(messageId) {
+    if (!nonEmptyString(messageId)) return null;
+    const snapshot = this.#workspacePickers.get(messageId);
+    if (!snapshot) return null;
+    if (snapshot.expiresAt < Date.now()) {
+      this.#workspacePickers.delete(messageId);
+      return null;
+    }
+    return snapshot;
+  }
+
+  /**
+   * 助手中心的工作区切换门禁：机器人没绑定工作区（`workspaceSwitchAllowed`
+   * 为 false）时不切换。工作区下拉/列表/新建入口、插件注入选项的渲染与按压
+   * 都走这一处判定，避免各入口口径不一致。
+   */
+  #workspaceSwitchAllowed() {
+    return typeof this.#harness.workspaceSwitchAllowed !== 'function'
+      || this.#harness.workspaceSwitchAllowed() !== false;
   }
 
   #takeMenu(key) {
@@ -4840,11 +4913,15 @@ export class FeishuHarnessBridge {
       const workspaceSwitchOptions = await this.#collectWorkspaceSwitchOptions(
         key, { paths, current, signal: dataSignal },
       );
-      await this.#sendCard(
+      const messageId = await this.#sendCard(
         chatId,
         workspaceListCard(paths, current, titles, { page, workspaceSwitchOptions }),
         { key, updateMessageId, replyTo, workspacePage: page },
       );
+      // Per-card snapshot (keyed by message id): the single #menus slot above
+      // is overwritten by any other menu card, but this card's own injected
+      // buttons must keep answering with what it rendered.
+      this.#rememberWorkspacePicker(messageId, { paths, current, page });
     } catch (error) {
       await this.#sendFailure(chatId, error, { logLabel: 'workspace list', replyTo });
     }
@@ -5284,6 +5361,10 @@ export class FeishuHarnessBridge {
    */
   async #collectWorkspaceSwitchOptions(key, { paths = [], current = null, signal = null } = {}) {
     if (!this.#workspaceSwitchOptions) return null;
+    // Same assistant-center gate as the workspace entry itself: a bot without a
+    // notification binding cannot switch workspaces, so plugin buttons must not
+    // render there either (the card itself keeps its pre-extension shape).
+    if (!this.#workspaceSwitchAllowed()) return null;
     try {
       const collected = await this.#workspaceSwitchOptions.collect({
         channel: 'feishu',

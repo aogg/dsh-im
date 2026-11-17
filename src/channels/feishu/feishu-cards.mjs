@@ -73,8 +73,18 @@ function markdown(content) {
   return { tag: 'lark_md', content: String(content) };
 }
 
-/** Full-width button wrapped in a column_set. */
-function button(content, actionValue) {
+/**
+ * Feishu button `type` values (the only styles a card may ask for). Anything
+ * else degrades to `default` instead of shipping an arbitrary string to Feishu.
+ */
+const BUTTON_TYPES = Object.freeze(['default', 'primary', 'danger']);
+
+function buttonType(value) {
+  return typeof value === 'string' && BUTTON_TYPES.includes(value) ? value : 'default';
+}
+
+/** Full-width button wrapped in a column_set. `type` is the Feishu button style. */
+function button(content, actionValue, type = 'default') {
   return {
     tag: 'column_set',
     flex_mode: 'none',
@@ -85,7 +95,7 @@ function button(content, actionValue) {
       elements: [{
         tag: 'button',
         text: plainText(content),
-        type: 'default',
+        type: buttonType(type),
         width: 'fill',
         behaviors: [{ type: 'callback', value: { action: actionValue } }],
       }],
@@ -356,13 +366,19 @@ function assistantOptionElements(options) {
  * `workspace_switch_opt:<providerId>:<optionKey>`）。卡片元素总量随选项数线性
  * 增长，超过上限的选项一律丢弃（provider 侧已按同一上限截断）。没有选项时返回
  * 空数组，调用方整块不渲染 —— 工作区列表卡与扩展前逐字节一致。
+ * `style` 落到飞书按钮的 `type`（只认 `default`/`primary`/`danger`，其它值按
+ * `default` 渲染，见 buttonType）。
  */
 function workspaceSwitchOptionElements(options) {
   const items = Array.isArray(options) ? options.slice(0, WORKSPACE_SWITCH_OPTION_MAX_OPTIONS) : [];
   const elements = [];
   for (const item of items) {
     if (item?.kind !== 'button') continue;
-    elements.push(button(item.label, `${WORKSPACE_SWITCH_OPTION_ACTION_PREFIX}:${item.providerId}:${item.key}`));
+    elements.push(button(
+      item.label,
+      `${WORKSPACE_SWITCH_OPTION_ACTION_PREFIX}:${item.providerId}:${item.key}`,
+      item.style,
+    ));
   }
   return elements;
 }

@@ -16,11 +16,13 @@
 //     not silently on some later picker open);
 //   · `listWorkspaceSwitchProviders()` exposes public metadata only — never the
 //     `resolve`/`handle` functions;
-//   · `collect()` runs every provider's `resolve()` with a small budget and
-//     fail-open semantics: a slow, throwing or malformed provider loses only
-//     its own options, never the picker;
+//   · `collect()` runs every provider's `resolve()` under one shared deadline
+//     (the whole card's budget, not one budget per provider) with fail-open
+//     semantics: a slow, throwing or malformed provider loses only its own
+//     options, never the picker; the frozen context's `paths` is a frozen copy;
 //   · `dispatch()` runs one provider's `handle()` for a press, also bounded and
-//     fail-open.
+//     fail-open, with a per-press `AbortSignal` (aborted when the budget runs
+//     out) so a provider can stop working.
 //
 // With no provider registered `collect()` returns an empty option list and the
 // workspace list card is byte-identical to the pre-extension build (guarded by
@@ -40,9 +42,18 @@ export const WORKSPACE_SWITCH_OPTION_STYLES = Object.freeze(['default', 'primary
 export const WORKSPACE_SWITCH_OPTION_MAX_OPTIONS = 8;
 /** A rendered label is one short line and never a paragraph. */
 export const WORKSPACE_SWITCH_OPTION_LABEL_MAX_CHARS = 24;
-/** Whole-card budget for collecting every provider's options. */
+/**
+ * One deadline for the whole card: every provider's `resolve()` shares it and
+ * only gets what is left of it, so eight slow providers cost 300ms in total
+ * (not 8 × 300ms). A provider that finds the budget already spent loses only
+ * its own options.
+ */
 export const WORKSPACE_SWITCH_OPTION_RESOLVE_TIMEOUT_MS = 300;
-/** One press gets more time (providers may do real work), but not unbounded. */
+/**
+ * One press gets more time (providers may do real work), but not unbounded.
+ * The press runs with its own `AbortSignal` (handed to `handle()` as
+ * `context.signal`), which is aborted when the budget runs out.
+ */
 export const WORKSPACE_SWITCH_OPTION_HANDLE_TIMEOUT_MS = 8_000;
 /** Card callback value prefix: `<prefix>:<providerId>:<optionKey>`. */
 export const WORKSPACE_SWITCH_OPTION_ACTION_PREFIX = 'workspace_switch_opt';
@@ -55,6 +66,22 @@ function invalid(message) {
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * The per-call context handed to a provider.
+ *
+ * The object itself and `paths` are both frozen: `paths` is copied first, so a
+ * provider that writes to the array (`context.paths.push(...)`) changes neither
+ * the caller's array nor what the card renders — it throws in strict mode
+ * instead of smuggling a fake workspace button past the 8-option cap.
+ */
+function freezeContext(context) {
+  const source = isRecord(context) ? context : {};
+  return Object.freeze({
+    ...source,
+    paths: Object.freeze(Array.isArray(source.paths) ? [...source.paths] : []),
+  });
 }
 
 function normalizeLabel(value) {
@@ -73,8 +100,13 @@ function normalizeDescription(value) {
   return [...normalized].slice(0, 120).join('');
 }
 
-/** Bound one operation and swallow its rejection into a typed failure. */
-async function settledWithin(operation, timeoutMs, label) {
+/**
+ * Bound one operation and swallow its rejection into a typed failure.
+ *
+ * `cancel` is an optional `AbortController` aborted when the budget runs out, so
+ * a provider that is still working can stop instead of being left running.
+ */
+async function settledWithin(operation, timeoutMs, label, cancel = null) {
   let timer = null;
   const deadline = new Promise((resolve) => {
     timer = setTimeout(() => resolve({ status: 'timeout', value: null }), timeoutMs);
@@ -85,7 +117,13 @@ async function settledWithin(operation, timeoutMs, label) {
     .then((value) => ({ status: 'ok', value }), (error) => ({ status: 'error', error }));
   try {
     const outcome = await Promise.race([work, deadline]);
-    if (outcome.status === 'timeout') return { ok: false, reason: 'timeout', label };
+    if (outcome.status === 'timeout') {
+      // The race is settled for us, but the provider's promise is not: tell it
+      // to give up. A throwing abort listener is the provider's own bug and
+      // surfaces as an uncaught listener error, never as a failure here.
+      cancel?.abort();
+      return { ok: false, reason: 'timeout', label };
+    }
     if (outcome.status === 'error') return { ok: false, reason: 'error', error: outcome.error, label };
     return { ok: true, value: outcome.value };
   } finally {
@@ -98,23 +136,29 @@ async function settledWithin(operation, timeoutMs, label) {
  *
  * Accepted shapes: an array of items, or `{ options: [...] }`. A malformed item
  * is dropped (the rest of the provider's items still count); a duplicate key
- * inside one provider keeps the first.
+ * inside one provider keeps the first. `dropped` counts every discarded entry
+ * (and a return value of neither shape) so the caller can log one debug line
+ * instead of losing the fact silently.
  */
 function normalizeItems(value, providerId) {
-  const raw = Array.isArray(value) ? value : (isRecord(value) && Array.isArray(value.options) ? value.options : []);
+  const raw = Array.isArray(value)
+    ? value
+    : (isRecord(value) && Array.isArray(value.options) ? value.options : null);
+  if (raw === null) return { items: [], dropped: 1 };
   const items = [];
   const seen = new Set();
+  let dropped = 0;
   for (const entry of raw) {
-    if (!isRecord(entry)) continue;
+    if (!isRecord(entry)) { dropped += 1; continue; }
     const key = typeof entry.key === 'string' ? entry.key : null;
-    if (!key || !WORKSPACE_SWITCH_OPTION_KEY_PATTERN.test(key)) continue;
+    if (!key || !WORKSPACE_SWITCH_OPTION_KEY_PATTERN.test(key)) { dropped += 1; continue; }
     const label = normalizeLabel(entry.label);
-    if (!label) continue;
-    if (seen.has(key)) continue;
+    if (!label) { dropped += 1; continue; }
+    if (seen.has(key)) { dropped += 1; continue; }
     const kind = entry.kind === undefined ? 'button' : entry.kind;
-    if (!WORKSPACE_SWITCH_OPTION_KINDS.includes(kind)) continue;
+    if (!WORKSPACE_SWITCH_OPTION_KINDS.includes(kind)) { dropped += 1; continue; }
     const style = entry.style === undefined ? 'default' : entry.style;
-    if (!WORKSPACE_SWITCH_OPTION_STYLES.includes(style)) continue;
+    if (!WORKSPACE_SWITCH_OPTION_STYLES.includes(style)) { dropped += 1; continue; }
     seen.add(key);
     items.push(Object.freeze({
       providerId,
@@ -125,7 +169,7 @@ function normalizeItems(value, providerId) {
       description: normalizeDescription(entry.description),
     }));
   }
-  return items;
+  return { items, dropped };
 }
 
 /**
@@ -221,18 +265,31 @@ export function createWorkspaceSwitchProviders({
    *
    * Fail-open in both directions: a provider that throws, times out or returns
    * garbage loses only its own entries, and the result always carries a
-   * well-formed list. `context` is a frozen, per-call object.
+   * well-formed list. `context` is a frozen, per-call object whose `paths` is a
+   * frozen copy (a provider cannot inject a workspace button).
+   *
+   * The budget is one deadline for the whole card: each provider gets whatever
+   * is left of `resolveBudget`, so three 200ms providers cannot hold the picker
+   * for 600ms — the ones that no longer fit simply lose their options.
    */
   async function collect(context = {}) {
     const orderedProviders = ordered();
     if (orderedProviders.length === 0) return Object.freeze({ options: Object.freeze([]) });
-    const frozen = Object.freeze({ ...context });
+    const frozen = freezeContext(context);
+    const deadlineAt = Date.now() + resolveBudget;
     const options = [];
     for (const provider of orderedProviders) {
       if (options.length >= WORKSPACE_SWITCH_OPTION_MAX_OPTIONS) break;
+      const remaining = deadlineAt - Date.now();
+      if (remaining <= 0) {
+        logger?.debug?.(
+          `[dsh-im] workspace switch option provider timeout: ${provider.id}`,
+        );
+        continue;
+      }
       const outcome = await settledWithin(
         () => provider.resolve(frozen),
-        resolveBudget,
+        remaining,
         provider.id,
       );
       if (!outcome.ok) {
@@ -241,14 +298,19 @@ export function createWorkspaceSwitchProviders({
         );
         continue;
       }
-      let items;
+      let normalized;
       try {
-        items = normalizeItems(outcome.value, provider.id);
+        normalized = normalizeItems(outcome.value, provider.id);
       } catch (error) {
         logger?.warn?.(`[dsh-im] ignored workspace switch options from ${provider.id}:`, error?.message ?? error);
         continue;
       }
-      for (const item of items) {
+      if (normalized.dropped > 0) {
+        logger?.debug?.(
+          `[dsh-im] dropped ${normalized.dropped} invalid workspace switch option(s) from ${provider.id}`,
+        );
+      }
+      for (const item of normalized.items) {
         if (options.length >= WORKSPACE_SWITCH_OPTION_MAX_OPTIONS) break;
         options.push(item);
       }
@@ -260,7 +322,10 @@ export function createWorkspaceSwitchProviders({
    * Run one provider's `handle()` for a press.
    *
    * Returns `{ ok: true, text }` on success and a typed failure otherwise; it
-   * never throws, so a broken plugin can only fail its own button.
+   * never throws, so a broken plugin can only fail its own button. The press
+   * gets its own `AbortController`: its signal is the frozen context's
+   * `signal`, and it is aborted when the press budget runs out so a provider
+   * doing real work can stop instead of running on after dsh-im gave up.
    */
   async function dispatch(providerId, optionKey, context = {}) {
     const provider = get(providerId);
@@ -268,11 +333,19 @@ export function createWorkspaceSwitchProviders({
     if (typeof optionKey !== 'string' || !WORKSPACE_SWITCH_OPTION_KEY_PATTERN.test(optionKey)) {
       return { ok: false, reason: 'unknown-option' };
     }
-    const frozen = Object.freeze({ ...context, providerId: provider.id, optionKey });
+    const controller = new AbortController();
+    const frozen = freezeContext({
+      ...(isRecord(context) ? context : {}),
+      providerId: provider.id,
+      optionKey,
+      // This press's cancel token, not the caller's card-data signal.
+      signal: controller.signal,
+    });
     const outcome = await settledWithin(
       () => provider.handle(frozen),
       handleBudget,
       provider.id,
+      controller,
     );
     if (!outcome.ok) {
       logger?.warn?.(
