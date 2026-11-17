@@ -2,7 +2,16 @@
 
 本文件记录 dsh-im 各正式版本的重要变化。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [Semantic Versioning](https://semver.org/lang/zh-CN/)。
 
-This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/).
+This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
+
+## [5.8.40] - 2026-11-17
+
+### Added / 新增
+
+- **任务完成通知新增主会话性能字段**：完成通知（✅[完成]）的字段块在「耗时」之后追加四行——`模型`（provider/model/推理 effort）、`步数·工具调用`、`Token`（入/出/缓存读/缓存写/推理累计）、`上下文`（prompt 侧已用 token / 上下文窗口，四舍五入百分比）。任一缺值落「—」，与超时通知字段约定一致；失败通知不变。
+  - `plugin-src/host/workspace-notifier.mjs`：`turn/start` state 新增 `contextWindow`（来自 agent-loop 的 `request/context` 事件 `data.contextWindow`，只接受正安全整数）与 `pressureTokens`（`assistant/message` 里按 `inputTokens + cacheReadTokens + cacheWriteTokens` 采样最近一次模型调用的 prompt 侧占用，与 harness `dsh-token-meter` 的 `pressureFrom` 同口径；被中断消息也计入）。抽出共享 `tokenUsageLine(usage)` 供超时/完成通知复用；新增 `completionMetricsLines(...)`；`completedNotice` 接受 `metrics` 并在耗时行后展开，`composeTurnNotice` 用回合 state 生成，族级压发的冻结快照因此一并带上这些字段。Token 缩写 `formatTokens` 的万位统一为 2 位小数。
+  - **Task-completion notices now carry four main-session performance fields** appended after the elapsed-time line: `模型` (provider/model/effort), `步数·工具调用`, `Token` (input/output/cache-read/cache-write/reasoning totals) and `上下文` (prompt-side used tokens / context window, rounded percentage). Missing values render as 「—」, matching the timeout-notice convention; failure notices are unchanged. `request/context` supplies the window and `assistant/message` samples prompt-side occupancy; the frozen family-suppression snapshot carries the fields too.
+  - 测试：`test/workspace-notification.test.mjs` 新增 3 例（四行数值正确 / 缺数据落「—」/ 既有 timeout 断言保持），全量测试通过。
 
 ## [5.8.39] - 2026-11-17
 
