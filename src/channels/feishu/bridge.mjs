@@ -175,6 +175,9 @@ import {
   ASSISTANT_OPTION_ACTION_PREFIX,
   ASSISTANT_OPTION_PICK_ACTION,
 } from '../shared/assistant-options.mjs';
+import {
+  WORKSPACE_SWITCH_OPTION_ACTION_PREFIX,
+} from '../shared/workspace-switch-options.mjs';
 import { buildImPlanningStatus, imPlanningStatusLines } from '../shared/im-status.mjs';
 import { MAX_WATCHES_PER_KEY } from './state-store.mjs';
 import {
@@ -930,6 +933,13 @@ export class FeishuHarnessBridge {
    * menu card renders exactly as before it existed.
    */
   #assistantOptions = null;
+  /**
+   * Host-owned workspace-switch option registry
+   * (`ctx.dshIm.registerWorkspaceSwitchProvider`). Injected by the channel
+   * production layer; null means the extension point is unavailable and the
+   * workspace list card renders exactly as before it existed.
+   */
+  #workspaceSwitchOptions = null;
   #cardDataTimeoutMs;
   #requestTimeoutMs;
   /** When true, approval/question interactions render as Feishu cards (buttons). */
@@ -967,6 +977,7 @@ export class FeishuHarnessBridge {
     runningSessionsFor = null,
     resolveNotificationProvider = null,
     assistantOptions = null,
+    workspaceSwitchOptions = null,
     logger = console,
     voice = null,
     signal,
@@ -1042,6 +1053,9 @@ export class FeishuHarnessBridge {
       : null;
     this.#assistantOptions = assistantOptions && typeof assistantOptions.collect === 'function'
       ? assistantOptions
+      : null;
+    this.#workspaceSwitchOptions = workspaceSwitchOptions && typeof workspaceSwitchOptions.collect === 'function'
+      ? workspaceSwitchOptions
       : null;
     this.#logger = logger;
     this.#approvals = new HarnessApprovalQueue({ label: 'Feishu', logger });
@@ -4410,6 +4424,14 @@ export class FeishuHarnessBridge {
       });
       return;
     }
+    // 其它插件注入的工作区切换选项：按钮 `workspace_switch_opt:<providerId>:<key>`。
+    // 找不到提供者 / 抛错 / 超时都只影响这一次点击，绝不影响列表卡。
+    if (action.startsWith(`${WORKSPACE_SWITCH_OPTION_ACTION_PREFIX}:`)) {
+      await this.#handleWorkspaceSwitchOptionPress(action, {
+        chatId, key, messageId, actor,
+      });
+      return;
+    }
     if (action === 'help') {
       await this.#showHelpCard(key, chatId, { updateMessageId: messageId });
       return;
@@ -4531,6 +4553,63 @@ export class FeishuHarnessBridge {
     await this.#sendMenuCard(key, chatId, { updateMessageId: messageId, replyTo: messageId })
       .catch((error) => this.#logger.warn?.(
         '[dsh-feishu] could not refresh the menu after a plugin option press:',
+        error?.message ?? error,
+      ));
+  }
+
+  /**
+   * One injected workspace-switch option press.
+   *
+   * Mirrors the assistant-hub option press: the provider gets a frozen context
+   * (where the press happened, the picker's `paths`/`current`, and who pressed)
+   * plus `providerId`/`optionKey`, and may answer with one line of text. Every
+   * failure mode — unknown provider, malformed action, throw, timeout — answers
+   * one explicit line instead of silently swallowing the press. The workspace
+   * list card is then refreshed so a provider whose option list changed is shown
+   * as it now is.
+   */
+  async #handleWorkspaceSwitchOptionPress(action, { chatId, key, messageId = null, actor = null } = {}) {
+    const rest = action.slice(WORKSPACE_SWITCH_OPTION_ACTION_PREFIX.length + 1);
+    const separator = rest.indexOf(':');
+    const providerId = separator > 0 ? rest.slice(0, separator) : '';
+    const optionKey = separator > 0 ? rest.slice(separator + 1) : '';
+    const reply = (text) => this.#send(chatId, text, { replyTo: messageId });
+    const unavailable = t('这个插件选项已不可用，请重新发送 /ws。');
+    if (!this.#workspaceSwitchOptions || !providerId || !optionKey) {
+      await reply(unavailable);
+      return;
+    }
+    // The picker remembered the exact snapshot it rendered, so the provider sees
+    // the same paths/current the user did. A stale/unknown picker degrades to the
+    // live conversation workspace rather than blocking the press.
+    const menu = this.#menus.get(key);
+    const fromPicker = menu?.kind === 'workspaces';
+    const paths = fromPicker && Array.isArray(menu.paths) ? menu.paths : [];
+    const current = fromPicker
+      ? (menu.current ?? null)
+      : (this.#conversationWorkspace(key) ?? null);
+    const outcome = await this.#workspaceSwitchOptions.dispatch(providerId, optionKey, {
+      channel: 'feishu',
+      botId: this.#botId,
+      botName: this.#botName,
+      conversationKey: key,
+      workspace: this.#conversationWorkspace(key) ?? null,
+      sessionId: typeof this.#state?.sessionFor === 'function' ? this.#state.sessionFor(key) : null,
+      actor: typeof actor === 'string' && actor ? actor : null,
+      signal: null,
+      paths,
+      current,
+    });
+    if (!outcome?.ok) {
+      await reply(outcome?.reason === 'unknown-provider' || outcome?.reason === 'unknown-option'
+        ? unavailable
+        : t('插件选项执行失败，请稍后重试。'));
+      return;
+    }
+    if (outcome.text) await reply(outcome.text);
+    await this.#showWorkspaces({ chatId, key, replyTo: messageId }, { updateMessageId: messageId })
+      .catch((error) => this.#logger.warn?.(
+        '[dsh-feishu] could not refresh the workspace list after a plugin option press:',
         error?.message ?? error,
       ));
   }
@@ -4750,14 +4829,20 @@ export class FeishuHarnessBridge {
 
   async #showWorkspaces({ chatId, key, replyTo = null }, { updateMessageId = null, includeConversationDirectories = false, page = 0 } = {}) {
     try {
+      const dataSignal = this.#cardDataSignal();
       const { current, paths, titles } = await workspacePathSnapshot(
         this.#harness,
-        { signal: this.#cardDataSignal(), includeTitles: true, includeConversationDirectories },
+        { signal: dataSignal, includeTitles: true, includeConversationDirectories },
       );
-      this.#rememberMenu(key, { kind: 'workspaces', paths });
+      // Remember the snapshot so a later injected-option press can hand the
+      // provider the same paths/current the user actually saw on this card.
+      this.#rememberMenu(key, { kind: 'workspaces', paths, current });
+      const workspaceSwitchOptions = await this.#collectWorkspaceSwitchOptions(
+        key, { paths, current, signal: dataSignal },
+      );
       await this.#sendCard(
         chatId,
-        workspaceListCard(paths, current, titles, { page }),
+        workspaceListCard(paths, current, titles, { page, workspaceSwitchOptions }),
         { key, updateMessageId, replyTo, workspacePage: page },
       );
     } catch (error) {
@@ -5186,6 +5271,40 @@ export class FeishuHarnessBridge {
       this.#noticeCards.delete(oldest);
     }
     return messageId;
+  }
+
+  /**
+   * Injected workspace-switch options for this conversation's picker card.
+   *
+   * Returns the normalized option list, or null when the extension point is
+   * not wired (old build / tests) — an empty list also becomes null so the
+   * card stays byte-identical when nobody registered a provider. `collect()`
+   * already applies the per-provider fail-open budget; the outer catch only
+   * covers a registry that is not a registry.
+   */
+  async #collectWorkspaceSwitchOptions(key, { paths = [], current = null, signal = null } = {}) {
+    if (!this.#workspaceSwitchOptions) return null;
+    try {
+      const collected = await this.#workspaceSwitchOptions.collect({
+        channel: 'feishu',
+        botId: this.#botId,
+        botName: this.#botName,
+        conversationKey: key,
+        workspace: this.#conversationWorkspace(key) ?? null,
+        sessionId: typeof this.#state?.sessionFor === 'function' ? this.#state.sessionFor(key) : null,
+        signal: signal ?? null,
+        paths,
+        current,
+      });
+      const options = Array.isArray(collected?.options) ? collected.options : [];
+      return options.length > 0 ? options : null;
+    } catch (error) {
+      this.#logger.warn?.(
+        '[dsh-feishu] could not collect plugin workspace switch options:',
+        error?.message ?? error,
+      );
+      return null;
+    }
   }
 
   /**

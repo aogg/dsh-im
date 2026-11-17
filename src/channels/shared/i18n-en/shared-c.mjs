@@ -262,4 +262,8 @@ export default {
     'That plugin option is no longer available. Reply /m to reopen the menu.',
   '插件选项执行失败，请稍后重试。':
     'The plugin option could not be executed. Try again shortly.',
+  // workspace-switch-options / feishu-cards.mjs + bridge.mjs — injected 工作区切换 options.
+  '**🧩 插件工作区选项**': '**🧩 Plugin workspace options**',
+  '这个插件选项已不可用，请重新发送 /ws。':
+    'That plugin option is no longer available. Send /ws again.',
 };

@@ -20,6 +20,10 @@ import {
   ASSISTANT_OPTION_MAX_OPTIONS,
   ASSISTANT_OPTION_PICK_ACTION,
 } from '../shared/assistant-options.mjs';
+import {
+  WORKSPACE_SWITCH_OPTION_ACTION_PREFIX,
+  WORKSPACE_SWITCH_OPTION_MAX_OPTIONS,
+} from '../shared/workspace-switch-options.mjs';
 import { imPlanningStatusRows } from '../shared/im-status.mjs';
 import { sessionRuntimeState } from '../shared/session-runtime-state.mjs';
 import { SESSION_CHANNEL_LABELS } from '../shared/session-channel-labels.mjs';
@@ -341,6 +345,24 @@ function assistantOptionElements(options) {
       })),
       behaviors: [{ type: 'callback', value: { action: ASSISTANT_OPTION_PICK_ACTION } }],
     });
+  }
+  return elements;
+}
+
+/**
+ * 其它插件注入的工作区切换选项（`ctx.dshIm.registerWorkspaceSwitchProvider`）。
+ *
+ * 形态只有一种：`kind: 'button'` 渲染成一行按钮（动作
+ * `workspace_switch_opt:<providerId>:<optionKey>`）。卡片元素总量随选项数线性
+ * 增长，超过上限的选项一律丢弃（provider 侧已按同一上限截断）。没有选项时返回
+ * 空数组，调用方整块不渲染 —— 工作区列表卡与扩展前逐字节一致。
+ */
+function workspaceSwitchOptionElements(options) {
+  const items = Array.isArray(options) ? options.slice(0, WORKSPACE_SWITCH_OPTION_MAX_OPTIONS) : [];
+  const elements = [];
+  for (const item of items) {
+    if (item?.kind !== 'button') continue;
+    elements.push(button(item.label, `${WORKSPACE_SWITCH_OPTION_ACTION_PREFIX}:${item.providerId}:${item.key}`));
   }
   return elements;
 }
@@ -1209,7 +1231,7 @@ export function sessionListCard(workspace, sessions, page, total, watchedSession
  * (page 2 starts at "11."), so the number-reply fallback and the
  * `/workspace 序号` text command keep resolving against the full list.
  */
-export function workspaceListCard(paths, current, titles = {}, { page = 0 } = {}) {
+export function workspaceListCard(paths, current, titles = {}, { page = 0, workspaceSwitchOptions = undefined } = {}) {
   const labels = workspaceLabels(paths, titles);
   const pages = Math.max(1, Math.ceil(paths.length / MENU_PAGE_SIZE));
   const selectedPage = Number.isSafeInteger(page) && page >= 0 ? Math.min(page, pages - 1) : 0;
@@ -1218,9 +1240,15 @@ export function workspaceListCard(paths, current, titles = {}, { page = 0 } = {}
   const currentLabel = current != null
     ? (labels[paths.indexOf(current)]?.label ?? current)
     : null;
+  // 插件注入选项：没有选项时整块不渲染，卡片与此前逐字节一致。
+  const injected = workspaceSwitchOptionElements(workspaceSwitchOptions);
+  const injectedElements = injected.length > 0
+    ? [{ tag: 'div', text: markdown(t('**🧩 插件工作区选项**')) }, ...injected]
+    : [];
   const elements = paths.length === 0
     ? [
         { tag: 'div', text: markdown(t('当前 Host 上没有已登记的工作区。')) },
+        ...injectedElements,
         backButton(),
       ]
     : [
@@ -1249,6 +1277,7 @@ export function workspaceListCard(paths, current, titles = {}, { page = 0 } = {}
               selectedPage + 1 < pages ? `workspaces:${selectedPage + 1}` : `workspaces:${pages - 1}`,
             )]
           : []),
+        ...injectedElements,
         { tag: 'hr' },
         backButton(),
       ];

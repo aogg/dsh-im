@@ -100,15 +100,17 @@ test('Host composes IM channels and the AI Office connector inside one plugin co
     'credentials',
     'typertGateway',
   ]);
-  // Feishu additionally receives the process-wide assistant-hub option
-  // registry (the additive extension point); every other channel config keeps
-  // the exact shape it had before that capability existed.
+  // Feishu additionally receives the process-wide assistant-hub option and
+  // workspace-switch option registries (the additive extension points); every
+  // other channel config keeps the exact shape it had before those existed.
   const [feishuCall, ...otherCalls] = calls;
   assert.equal(feishuCall[0], 'feishu');
   assert.equal(feishuCall[1], ctx);
-  const { assistantOptions, ...feishuConfig } = feishuCall[2];
+  const { assistantOptions, workspaceSwitchOptions, ...feishuConfig } = feishuCall[2];
   assert.equal(typeof assistantOptions?.collect, 'function');
   assert.equal(typeof assistantOptions?.register, 'function');
+  assert.equal(typeof workspaceSwitchOptions?.collect, 'function');
+  assert.equal(typeof workspaceSwitchOptions?.register, 'function');
   assert.deepEqual(feishuConfig, {
     groupByAgentPreset: true, ...config.feishu, rpcAuthority: 'trusted-host', deliveryService,
   });

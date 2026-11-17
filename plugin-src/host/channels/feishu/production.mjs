@@ -419,6 +419,9 @@ export async function createProductionController(ctx, config = {}, internals = {
         // 助手中心注入选项：进程内单例注册表由 Host 插件创建并传进来，渠道只负责
         // 渲染选项并把点击分派回提供者。未传时为 null，菜单卡与扩展前一致。
         assistantOptions: config.assistantOptions ?? null,
+        // 工作区切换注入选项：进程内单例注册表由 Host 插件创建并传进来，飞书渠道
+        // 只负责渲染选项并把点击分派回提供者。未传时为 null，列表卡与扩展前一致。
+        workspaceSwitchOptions: config.workspaceSwitchOptions ?? null,
         ownerOpenIds: botConfig.ownerOpenIds ?? [botConfig.ownerOpenId],
         harness: workspaceScope.harness,
         state: workspaceScope.state,

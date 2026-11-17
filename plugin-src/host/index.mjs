@@ -43,6 +43,7 @@ import { installUpdateRpc } from './update-rpc.mjs';
 import { createNotificationActionProviders } from './notification-action-providers.mjs';
 import { createNotificationProviders } from './notification-providers.mjs';
 import { createAssistantOptionProviders } from '../../src/channels/shared/assistant-options.mjs';
+import { createWorkspaceSwitchProviders } from '../../src/channels/shared/workspace-switch-options.mjs';
 
 export const name = 'dsh-im-host';
 export const inject = [
@@ -51,7 +52,7 @@ export const inject = [
   'typertGateway',
 ];
 
-function channelConfig(config, name, deliveryService, assistantOptions = null) {
+function channelConfig(config, name, deliveryService, assistantOptions = null, workspaceSwitchOptions = null) {
   const channel = {
     ...(config.dshHome ? { dshHome: config.dshHome } : {}),
     ...(config.groupByAgentPreset === undefined ? {} : { groupByAgentPreset: config.groupByAgentPreset }),
@@ -61,8 +62,14 @@ function channelConfig(config, name, deliveryService, assistantOptions = null) {
     ? channel
     : { ...channel, rpcAuthority: config.rpcAuthority };
   const resolved = name === 'office' ? withAuthority : { ...withAuthority, deliveryService };
-  // 助手中心注入选项只有渲染它的渠道需要拿到注册表；其它渠道的 config 形状不变。
-  return name === 'feishu' && assistantOptions ? { ...resolved, assistantOptions } : resolved;
+  // 助手中心 / 工作区切换注入选项只有渲染它们的渠道（飞书）需要拿到注册表；
+  // 其它渠道的 config 形状不变。注册表缺失时不加键，卡片与扩展前逐字节一致。
+  if (name !== 'feishu') return resolved;
+  return {
+    ...resolved,
+    ...(assistantOptions ? { assistantOptions } : {}),
+    ...(workspaceSwitchOptions ? { workspaceSwitchOptions } : {}),
+  };
 }
 
 export function createImHostPlugin(internals = {}) {
@@ -165,6 +172,13 @@ export function createImHostPlugin(internals = {}) {
         resolveTimeoutMs: config.assistantOptions?.resolveTimeoutMs,
         handleTimeoutMs: config.assistantOptions?.handleTimeoutMs,
       });
+      // 工作区切换扩展点：进程内单例注册表。没有任何提供者时 collect() 返回空列表，
+      // 工作区列表卡与扩展前逐字节一致（有单测守护）。
+      const workspaceSwitchProviders = createWorkspaceSwitchProviders({
+        logger,
+        resolveTimeoutMs: config.workspaceSwitchOptions?.resolveTimeoutMs,
+        handleTimeoutMs: config.workspaceSwitchOptions?.handleTimeoutMs,
+      });
       /** Sessions already reported, so the log stays one line per session. */
       const describedSessions = new Set();
       const describeConversationLogged = async (sessionId) => {
@@ -197,6 +211,10 @@ export function createImHostPlugin(internals = {}) {
           // (其它插件向助手中心注入额外选项并接收点击): consumers check
           // `assistantOptionsVersion === 1` before using the two members below.
           assistantOptionsVersion: 1,
+          // Additive capability marker for the workspace-switch option providers
+          // (其它插件向工作区切换列表注入额外选项并接收点击): consumers check
+          // `workspaceSwitchVersion === 1` before using the two members below.
+          workspaceSwitchVersion: 1,
           consumeInbound: (botId, options) => deliveryService.consumeInbound(botId, options),
           historyChecked: (botId, route, query, options) => deliveryService.historyChecked(botId, route, query, options),
           replyChecked: (botId, route, text, options) => deliveryService.replyChecked(botId, route, text, options),
@@ -222,6 +240,10 @@ export function createImHostPlugin(internals = {}) {
           // list() 绝不返回 resolve/handle，注册表只活在进程内存里。
           registerAssistantOptionProvider: (provider) => assistantOptionProviders.register(provider),
           listAssistantOptionProviders: () => assistantOptionProviders.list(),
+          // 工作区切换扩展选项：注册（返回幂等 disposer）与只读元数据列表；
+          // list() 绝不返回 resolve/handle，注册表只活在进程内存里。
+          registerWorkspaceSwitchProvider: (provider) => workspaceSwitchProviders.register(provider),
+          listWorkspaceSwitchProviders: () => workspaceSwitchProviders.list(),
         }));
       }
       // 会话完成总结技能（runtime、仅模型可见）：注册进宿主 SkillRegistry。
@@ -420,7 +442,8 @@ export function createImHostPlugin(internals = {}) {
       }
       const activate = async (readyCtx) => {
         await activateChannels(
-          readyCtx, config, deliveryService, botSessionArchive, assistantOptionProviders,
+          readyCtx, config, deliveryService, botSessionArchive,
+          assistantOptionProviders, workspaceSwitchProviders,
         );
       };
       if (typeof ctx?.inject === 'function') {
@@ -442,6 +465,7 @@ export function createImHostPlugin(internals = {}) {
 
   async function activateChannels(
     ctx, config, deliveryService, botSessionRegistry = null, assistantOptions = null,
+    workspaceSwitchOptions = null,
   ) {
     // Bind the bot message language before any channel connects, so the first
     // command menu a platform stores is already in the interface language.
@@ -565,7 +589,7 @@ export function createImHostPlugin(internals = {}) {
     // Start them together so a slow channel cannot leave later routes absent.
     await Promise.all(channels.map(async ([channel, start]) => {
       try {
-        await start(ctx, channelConfig(config, channel, deliveryService, assistantOptions));
+        await start(ctx, channelConfig(config, channel, deliveryService, assistantOptions, workspaceSwitchOptions));
       } catch (error) {
         failures.push(error);
         logger.error?.(`[dsh-im] failed to activate ${channel}; continuing with the remaining channels`, error);

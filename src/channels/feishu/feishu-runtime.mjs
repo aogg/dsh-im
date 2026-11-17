@@ -135,6 +135,8 @@ export class FeishuRuntime {
   #resolveNotificationProvider = null;
   /** In-process assistant-hub option registry (host plugin extension point). */
   #assistantOptions = null;
+  /** In-process workspace-switch option registry (host plugin extension point). */
+  #workspaceSwitchOptions = null;
   #ownerOpenIds;
   #harness;
   #state;
@@ -193,6 +195,7 @@ export class FeishuRuntime {
     runningSessionsFor = null,
     resolveNotificationProvider = null,
     assistantOptions = null,
+    workspaceSwitchOptions = null,
     ownerOpenId,
     ownerOpenIds,
     harness,
@@ -253,6 +256,9 @@ export class FeishuRuntime {
       : null;
     this.#assistantOptions = assistantOptions && typeof assistantOptions.collect === 'function'
       ? assistantOptions
+      : null;
+    this.#workspaceSwitchOptions = workspaceSwitchOptions && typeof workspaceSwitchOptions.collect === 'function'
+      ? workspaceSwitchOptions
       : null;
     this.#ownerOpenIds = normalizedOwners;
     this.#harness = harness;
@@ -418,6 +424,7 @@ export class FeishuRuntime {
         runningSessionsFor: this.#runningSessionsFor,
         resolveNotificationProvider: this.#resolveNotificationProvider,
         assistantOptions: this.#assistantOptions,
+        workspaceSwitchOptions: this.#workspaceSwitchOptions,
         repair: this.#repair,
         requestTimeoutMs: this.#requestTimeoutMs,
         replyTimeoutMs: this.#replyTimeoutMs,
