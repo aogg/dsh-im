@@ -255,6 +255,9 @@ export default {
     '❓ Waiting for you: {count} (questions {questions} · approvals {approvals})',
   '📤 待推送结果：{count} 条': '📤 Results pending delivery: {count}',
   '🛰️ 其它运行中会话：{count} 个': '🛰️ Other running sessions: {count}',
+  '🖥 当前会话状态：{state}': '🖥 Current session state: {state}',
+  '异常·疑似超时（已静默 {silent}）': 'Stale·likely timed out (silent for {silent})',
+  '异常·疑似超时': 'Stale·likely timed out',
   // assistant-options / feishu-cards.mjs — injected 助手中心 options.
   '**🧩 插件选项**': '**🧩 Plugin options**',
   '插件功能': 'Plugin action',

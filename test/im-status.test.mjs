@@ -18,6 +18,7 @@ import {
   imPlanningStatusLines,
   imPlanningStatusRows,
   imPlanningTaskLabel,
+  imSessionStateText,
 } from '../src/channels/shared/im-status.mjs';
 import { runStatusCommand } from '../src/channels/shared/status-command.mjs';
 
@@ -84,6 +85,9 @@ test('a running turn reports 运行中 with its title and elapsed time', () => {
   assert.equal(status.tasks[0].elapsedText, '1 分 5 秒');
   assert.deepEqual(imPlanningStatusLines(status), [
     '🧭 IM 规划状态：运行中',
+    // 绑定了会话（sessionId 非空）时，「🖥 当前会话状态」行出现在 phase 与
+    // queued 行之间；本快照未提供 runningUpdatedAt，判定降级为「运行中」。
+    '🖥 当前会话状态：运行中',
     '📥 排队消息：0 条',
     '▶️ 运行中任务：修复飞书卡片（已运行 1 分 5 秒）',
     '❓ 等待回答：0 个（提问 0 · 审批 0）',
@@ -299,6 +303,93 @@ test('a stale session without a readable activity time degrades to the plain hin
   assert.equal(status.tasks[0].state, 'running', 'missing updatedAt never invents staleness');
   assert.equal(status.tasks[0].silentText, null);
   assert.ok(imPlanningStatusLines(status).includes('▶️ 运行中任务：session-stal…'));
+});
+
+// 「🖥 当前会话状态」行的唯一判定源是快照的 sessionState 四态：asking（提问/
+// 审批挂起）优先于 running/stale——等回答永远最该被看见；stale 带已静默时长；
+// 未运行为 idle，且任何非 stale 态都不携带静默时长。
+test('the bound session state ranks asking first, then stale with silence, running, idle', () => {
+  const asking = buildImPlanningStatus({
+    now: NOW,
+    running: true,
+    runningSince: NOW - 1_000,
+    runningUpdatedAt: NOW - 30 * 60_000,
+    questions: 1,
+  });
+  assert.equal(asking.sessionState, 'asking', 'a waiting question wins over running and stale');
+  assert.equal(asking.sessionSilentText, null, 'asking never reports a silent duration');
+  assert.equal(asking.phase, IM_PLANNING_PHASE.WAITING);
+
+  const stale = buildImPlanningStatus({
+    now: NOW,
+    running: true,
+    runningSince: NOW - 120_000,
+    runningUpdatedAt: NOW - 30 * 60_000,
+  });
+  assert.equal(stale.sessionState, 'stale');
+  assert.equal(stale.sessionSilentText, '30 分 0 秒', 'the stale state carries its silence duration');
+
+  const running = buildImPlanningStatus({
+    now: NOW, running: true, runningSince: NOW - 1_000, runningUpdatedAt: NOW - 1_000,
+  });
+  assert.equal(running.sessionState, 'running');
+  assert.equal(running.sessionSilentText, null);
+
+  const idle = buildImPlanningStatus({ now: NOW });
+  assert.equal(idle.sessionState, 'idle');
+  assert.equal(idle.sessionSilentText, null);
+});
+
+// 行集与顺序契约：绑定了会话时 session-state 行严格位于 phase 与 queued 之间；
+// 未绑定（或 sessionId 非字符串）时该行整体消失，其余行序不变。
+test('the session-state row sits between phase and queued only while a session is bound', () => {
+  const bound = imPlanningStatusRows(buildImPlanningStatus({
+    now: NOW, running: true, runningSince: NOW - 1_000, runningUpdatedAt: NOW - 1_000,
+    sessionId: 'session-bound-1',
+  }));
+  assert.deepEqual(bound.map((row) => row.id),
+    ['phase', 'session-state', 'queued', 'running', 'waiting', 'deferred']);
+  assert.equal(bound[1].text, '🖥 当前会话状态：运行中');
+
+  const unbound = imPlanningStatusRows(buildImPlanningStatus({
+    now: NOW, running: true, runningSince: NOW - 1_000, sessionId: '',
+  }));
+  assert.deepEqual(unbound.map((row) => row.id),
+    ['phase', 'queued', 'running', 'waiting', 'deferred'],
+    'no bound session means no session-state row');
+
+  const nonString = imPlanningStatusRows(buildImPlanningStatus({ now: NOW, sessionId: 42 }));
+  assert.equal(nonString.some((row) => row.id === 'session-state'), false,
+    'a non-string session id never binds a session-state row');
+});
+
+// imSessionStateText 是「🖥 当前会话状态」行与 QQ 助手中心共用的唯一文案源，
+// 四个分支（含未知态降级）与 stale 的两条退化路径都要钉住。
+test('imSessionStateText words every runtime state branch from one source', () => {
+  assert.equal(imSessionStateText('asking'), '等回答');
+  assert.equal(imSessionStateText('stale', { silentText: '30 分 0 秒' }), '异常·疑似超时（已静默 30 分 0 秒）');
+  assert.equal(imSessionStateText('stale', {}), '异常·疑似超时', 'a missing silent duration keeps the plain warning');
+  assert.equal(imSessionStateText('stale'), '异常·疑似超时');
+  assert.equal(imSessionStateText('running'), '运行中');
+  assert.equal(imSessionStateText('idle'), '空闲');
+  assert.equal(imSessionStateText('anything-else'), '空闲', 'unknown states degrade to idle');
+});
+
+// 手工快照（旧生产者、部分构建）没有 sessionSilentText 字段时，stale 行退化为
+// 不带时长的「异常·疑似超时」，绝不出第二个判定路径或凭空造时长。
+test('a stale snapshot without sessionSilentText degrades to the plain suspected-timeout wording', () => {
+  const lines = imPlanningStatusLines({
+    phase: IM_PLANNING_PHASE.RUNNING,
+    sessionId: 'session-stale-9',
+    sessionState: 'stale',
+    counts: {
+      queued: 0, running: 1, questions: 0, approvals: 0, waiting: 0, deferred: 0, otherRunning: 0,
+    },
+    tasks: [],
+  });
+  assert.ok(lines.includes('🖥 当前会话状态：异常·疑似超时'));
+  assert.equal(lines.some((line) => line.includes('已静默')), false,
+    'no silent duration is invented when the snapshot carries none');
 });
 
 test('status command reports the stale bound session and its silence duration', async () => {

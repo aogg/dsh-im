@@ -980,9 +980,11 @@ export function modelCard(catalog, { offset } = {}) {
  *
  * The planning block answers what the IM is doing right now (queue, running
  * task with its elapsed time, waiting question/approval, background results
- * still to push). Each signal keeps its own card block so the state is scanned
- * rather than read as one blob; the workspace/model the snapshot refers to are
- * already the two lines above it.
+ * still to push). It also reports the bound session's own runtime state as a
+ * 「🖥 当前会话状态」 block (等回答/运行中/异常·疑似超时（含已静默时长）/空闲),
+ * which appears only while a session is bound. Each signal keeps its own card
+ * block so the state is scanned rather than read as one blob; the
+ * workspace/model the snapshot refers to are already the two lines above it.
  */
 export function statusCard(info) {
   const elements = [

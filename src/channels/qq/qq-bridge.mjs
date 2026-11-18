@@ -956,6 +956,8 @@ export class QqHarnessBridge {
     const view = pageView ?? await qqMenuView(name, this.#harness, this.#state, key, {
       signal: this.#signal, busy: this.#queues.has(key)
         || this.#pendingInteractions.has(key) || this.#approvals.hasPending(key),
+      // 「🖥 当前会话状态」的 asking 信号：会话挂在未回答提问/审批上即算。
+      asking: this.#pendingInteractions.has(key) || this.#approvals.hasPending(key),
     });
     this.#signal?.throwIfAborted();
     this.#harness.assertWorkspaceScope?.();

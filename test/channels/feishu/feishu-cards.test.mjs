@@ -1589,3 +1589,50 @@ test('the status card renders the planning state as separate blocks, not one blo
   // one paragraph.
   assert.equal(contents.filter((value) => value.includes('IM 规划状态')).length, 1);
 });
+
+test('the status card renders the bound session state block only while a session is bound', () => {
+  const bound = JSON.parse(statusCard({
+    connected: true,
+    workspace: '/work',
+    preset: 'Preset Two',
+    model: 'provider/model-two',
+    sessionCount: 2,
+    planning: buildImPlanningStatus({
+      now: 1_000_000,
+      running: true,
+      runningSince: 940_000,
+      // 静默 600_001ms > 阈值 600_000ms：真实走到 stale 分支并带已静默时长。
+      runningUpdatedAt: 399_999,
+      sessionId: 'session-card-bound',
+    }),
+  }));
+  const boundContents = bound.body.elements
+    .map((element) => element.text?.content)
+    .filter((value) => typeof value === 'string');
+  const stateIndex = boundContents.findIndex((value) => value.includes('当前会话状态'));
+  assert.ok(stateIndex > 0, 'the bound session state block is rendered');
+  assert.match(boundContents[stateIndex], /🖥 当前会话状态：异常·疑似超时（已静默 10 分 0 秒）/u);
+  assert.ok(
+    boundContents.findIndex((value) => value.includes('IM 规划状态')) < stateIndex
+    && stateIndex < boundContents.findIndex((value) => value.includes('排队消息')),
+    'the session state block sits between the phase block and the queued block',
+  );
+
+  const unbound = JSON.parse(statusCard({
+    connected: true,
+    workspace: '/work',
+    preset: 'Preset Two',
+    model: 'provider/model-two',
+    sessionCount: 2,
+    planning: buildImPlanningStatus({
+      now: 1_000_000,
+      running: true,
+      runningSince: 940_000,
+    }),
+  }));
+  const unboundContents = unbound.body.elements
+    .map((element) => element.text?.content)
+    .filter((value) => typeof value === 'string');
+  assert.equal(unboundContents.some((value) => value.includes('当前会话状态')), false,
+    'no bound session means no session state block');
+});

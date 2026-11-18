@@ -406,3 +406,56 @@ test('QQ workspaces page offers workspace creation through /wsnew', async (t) =>
   assert.ok(gated.calls.length === 0 || gated.calls.every(([op]) => op !== 'workspace'),
     'a gated bot cannot trigger workspace creation');
 });
+
+// 「🖥 当前会话状态」行：助手中心 main 视图在「任务状态」行后追加绑定会话的
+// 真实运行态。绑定+读取成功如实显示；asking 优先显示「等回答」；未绑定或任一
+// 读取被拒整行消失；能力缺失按降级口径判定（无 isRunning → 未运行；无
+// sessionUpdatedAt → 二态），绝不抛错、绝不造时间。
+test('QQ assistant center reports the bound session state with honest degradation', async (t) => {
+  const f = await fixture(t);
+  await f.send('/m');
+  const main = f.latestMenu().text;
+  assert.match(main, /🖥 当前会话状态：空闲/,
+    'the fixture session is not running, so the degraded judgment is idle');
+  assert.ok(main.indexOf('任务状态') < main.indexOf('当前会话状态'),
+    'the session state line follows the task status line');
+
+  const sessions = [{ sessionId: 'session-bound', title: '绑定会话', archived: false }];
+  const baseHarness = (overrides = {}) => ({
+    currentWorkspace: () => '/work',
+    listWorkspaceSessions: async () => ({ sessions }),
+    agentPresetSettings: async () => ({ agentPreset: null, agentPresetCatalog: { items: [] } }),
+    workspaceSession: () => ({ isRunning: async () => true }),
+    sessionUpdatedAt: async () => Date.now() - 1_000,
+    ...overrides,
+  });
+  const bound = { sessionFor: () => 'session-bound' };
+  const running = await qqMenuView('main', baseHarness(), bound, key);
+  assert.match(running.detail, /🖥 当前会话状态：运行中/);
+
+  const asking = await qqMenuView('main', baseHarness(), bound, key, { asking: true });
+  assert.match(asking.detail, /🖥 当前会话状态：等回答/,
+    'a session suspended on a question outranks running');
+
+  const unbound = await qqMenuView('main', baseHarness(), { sessionFor: () => null }, key);
+  assert.doesNotMatch(unbound.detail, /当前会话状态/u,
+    'the line never appears without a bound session');
+
+  const rejectedIsRunning = await qqMenuView('main', baseHarness({
+    workspaceSession: () => ({ isRunning: async () => { throw new Error('run-state rpc failed'); } }),
+  }), bound, key);
+  assert.doesNotMatch(rejectedIsRunning.detail, /当前会话状态/u,
+    'a rejected isRunning read hides the whole line instead of guessing a state');
+
+  const rejectedUpdatedAt = await qqMenuView('main', baseHarness({
+    sessionUpdatedAt: async () => { throw new Error('updatedAt rpc failed'); },
+  }), bound, key);
+  assert.doesNotMatch(rejectedUpdatedAt.detail, /当前会话状态/u,
+    'a rejected sessionUpdatedAt read hides the whole line too');
+
+  const degraded = await qqMenuView('main', baseHarness({
+    workspaceSession: undefined, sessionUpdatedAt: undefined,
+  }), bound, key);
+  assert.match(degraded.detail, /🖥 当前会话状态：空闲/,
+    'missing harness APIs degrade to the honest two-state judgment without erroring');
+});

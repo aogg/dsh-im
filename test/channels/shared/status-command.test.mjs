@@ -113,6 +113,7 @@ test('status reports connection, workspace, session, model, preset and a running
     '当前模型：deepseek-official/deepseek-v4-pro',
     'Agent Preset（预设）：营销预设（marketing-jeep）',
     '🧭 IM 规划状态：运行中',
+    '🖥 当前会话状态：运行中',
     '📥 排队消息：0 条',
     '▶️ 运行中任务：session-abcd…（已运行 0 秒）',
     '❓ 等待回答：0 个（提问 0 · 审批 0）',
@@ -158,6 +159,9 @@ test('a failing status field degrades independently instead of failing the comma
     `工作区：${WORKSPACE}`,
     '绑定会话：session-abcd…',
     '🧭 IM 规划状态：空闲',
+    // isRunning 读取失败按未运行判定、活动时间缺省降级为二态：绑定会话仍在，
+    // 因此该行以「空闲」如实出现（行本身不因单次读取失败而消失）。
+    '🖥 当前会话状态：空闲',
     '📥 排队消息：0 条',
     '▶️ 运行中任务：无',
     '❓ 等待回答：0 个（提问 0 · 审批 0）',
@@ -185,6 +189,7 @@ test('status localizes every added line', async (t) => {
     'Current model: deepseek-official/deepseek-v4-pro',
     'Agent Preset: Marketing Preset（marketing-jeep）',
     '🧭 IM planning: Running',
+    '🖥 Current session state: Running',
     '📥 Queued messages: 0',
     '▶️ Running task: session-abcd… (0s elapsed)',
     '❓ Waiting for you: 0 (questions 0 · approvals 0)',
@@ -333,4 +338,65 @@ test('an uncooperative /status field still resolves the same reply twice is impo
   assert.equal(first.message, second.message);
   assert.match(first.message, /运行中任务：有/, 'a cooperating read still lands');
   assert.doesNotMatch(first.message, /当前模型/);
+});
+
+// 「🖥 当前会话状态」行（/status 集成）：绑定会话时该行出现在 phase 与 queued
+// 行之间，四态文案与规划快照共用同一判定源；not-running 报空闲、活动时间静默
+// 超阈值报异常（含已静默时长）。
+test('/status inserts the session state row between phase and queue while a session is bound', async () => {
+  const freshUpdatedAt = Date.now() - 1_000;
+  const runningHarness = harnessFixture();
+  runningHarness.sessionUpdatedAt = async () => freshUpdatedAt;
+  const runningText = await askStatus({ harness: runningHarness, state: stateWithSession(SESSION_ID) });
+  const runningLines = runningText.split('\n');
+  assert.ok(runningLines.includes('🖥 当前会话状态：运行中'));
+  assert.ok(
+    runningLines.indexOf('🧭 IM 规划状态：运行中') < runningLines.indexOf('🖥 当前会话状态：运行中')
+    && runningLines.indexOf('🖥 当前会话状态：运行中') < runningLines.indexOf('📥 排队消息：0 条'),
+    'the row sits exactly between the phase row and the queued row',
+  );
+
+  const idleHarness = harnessFixture({ session: { async isRunning() { return false; } } });
+  idleHarness.sessionUpdatedAt = async () => freshUpdatedAt;
+  const idleText = await askStatus({ harness: idleHarness, state: stateWithSession(SESSION_ID) });
+  assert.ok(idleText.split('\n').includes('🖥 当前会话状态：空闲'),
+    'not running reports idle even with a fresh activity time');
+
+  const staleHarness = harnessFixture();
+  staleHarness.sessionUpdatedAt = async () => Date.now() - 30 * 60_000;
+  const staleText = await askStatus({ harness: staleHarness, state: stateWithSession(SESSION_ID) });
+  assert.match(staleText, /🖥 当前会话状态：异常·疑似超时（已静默 30 分 \d+ 秒）/u,
+    'a silent bound session is reported as a suspected timeout with its silence duration');
+});
+
+test('/status omits the session state row when no session is bound', async () => {
+  const text = await askStatus({
+    harness: harnessFixture({ sessionId: null }),
+    state: stateWithSession(null),
+  });
+  assert.doesNotMatch(text, /当前会话状态/u,
+    'the row never appears without a bound session');
+  assert.match(text, /绑定会话：未绑定（发送消息后自动创建）/, 'the binding line still reports the absence');
+});
+
+// 既有约定：不传 planning（快照源缺失/降级）时输出逐字节保持旧行为——绑定会话
+// 也绝不出现「🖥 当前会话状态」行，fallback 三行的口径不变。
+test('without a planning snapshot the bound-session reply keeps the legacy wording byte for byte', async () => {
+  const harness = harnessFixture();
+  harness.sessionUpdatedAt = async () => Date.now() - 1_000;
+  const result = await runStatusCommand({
+    descriptor: { label: 'Telegram' },
+    harness,
+    state: stateWithSession(SESSION_ID),
+    conversationKey: 'direct:chat-a',
+  });
+  assert.deepEqual(result.message.split('\n'), [
+    'Telegram机器人与 DeepSeek Harness 连接正常。',
+    `工作区：${WORKSPACE}`,
+    '绑定会话：session-abcd…',
+    '当前模型：deepseek-official/deepseek-v4-pro',
+    'Agent Preset（预设）：营销预设（marketing-jeep）',
+    '运行中任务：有（发送 /stop 可停止）',
+  ], 'no planning block means no session-state row: exactly the legacy lines');
+  assert.doesNotMatch(result.message, /当前会话状态/u);
 });

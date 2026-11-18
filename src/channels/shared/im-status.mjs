@@ -116,6 +116,18 @@ export function buildImPlanningStatus({
   const silentText = runtimeState === 'stale'
     ? formatQueueElapsed(runningUpdatedAt, clock)
     : null;
+  // 绑定会话自身的四态（「🖥 当前会话状态」行的唯一判定源）：与 tasks[].state
+  // 是两个口径——asking（会话挂在提问/审批上）是会话态，不是任务的一种运行态，
+  // 任务行不出现它；这里 asking 优先于 running/stale，等回答永远最该被看见。
+  const sessionState = sessionRuntimeState({
+    running: isRunning,
+    asking: waitingCount > 0,
+    updatedAt: runningUpdatedAt,
+    now: clock,
+  });
+  const sessionSilentText = sessionState === 'stale'
+    ? formatQueueElapsed(runningUpdatedAt, clock)
+    : null;
   const tasks = isRunning
     ? [Object.freeze({
       sessionId: shortenedSessionId(sessionId),
@@ -137,6 +149,13 @@ export function buildImPlanningStatus({
         : IM_PLANNING_PHASE.IDLE;
   return Object.freeze({
     phase,
+    // 绑定会话与本会话运行态：sessionId 为非空字符串时，「🖥 当前会话状态」
+    // 行才会出现（imPlanningStatusRows 以此为准）；未绑定时两者照常存在，
+    // 但任何呈现面都不得在没有绑定会话时展示该行。
+    sessionId: typeof sessionId === 'string' && sessionId ? sessionId : null,
+    sessionState,
+    // 仅 stale（判定本身保证 updatedAt 可读）时给出已静默时长，其余为 null。
+    sessionSilentText,
     counts: Object.freeze({
       queued: queuedCount,
       running: isRunning ? 1 : 0,
@@ -173,6 +192,26 @@ export function imPlanningPhaseIcon(phase) {
 }
 
 /**
+ * The localized text of the bound session's own runtime state (the four states
+ * of {@link sessionRuntimeState}). The 「🖥 当前会话状态」 row and the QQ
+ * assistant center share this one wording source, so no presentation invents
+ * its own state names. `silentText` is the pre-formatted silent duration from
+ * the snapshot; the stale judgment guarantees a readable updatedAt, so the
+ * plain hint below is a defensive fallback, never a second judgment path.
+ */
+export function imSessionStateText(state, { silentText = null } = {}) {
+  switch (state) {
+    case 'asking': return t('等回答');
+    case 'stale':
+      return silentText
+        ? t('异常·疑似超时（已静默 {silent}）', { silent: silentText })
+        : t('异常·疑似超时');
+    case 'running': return t('运行中');
+    default: return t('空闲');
+  }
+}
+
+/**
  * The best one-line name of a running task: session title first, then the
  * prompt summary, then the shortened Session id. Never invents text.
  */
@@ -191,17 +230,37 @@ export function imPlanningTaskLabel(task) {
  * {@link imPlanningStatusLines}, the Feishu status card puts each row in its own
  * card block (so it never collapses into one wall of text). `id` is a stable
  * semantic key a renderer may style differently; it is never shown.
+ *
+ * When the snapshot carries a bound session (`sessionId` is a non-empty
+ * string), a 「🖥 当前会话状态」 row (`id: 'session-state'`) sits between the
+ * phase row and the queued row, reporting the bound session's real runtime
+ * state; with no bound session the row is omitted entirely.
  */
 export function imPlanningStatusRows(status) {
   if (!status || typeof status !== 'object') return [];
   const counts = status.counts ?? {};
+  const boundSessionId = typeof status.sessionId === 'string' && status.sessionId
+    ? status.sessionId
+    : null;
   const rows = [{
     id: 'phase',
     text: t('🧭 IM 规划状态：{phase}', { phase: imPlanningPhaseText(status.phase) }),
-  }, {
+  }];
+  if (boundSessionId) {
+    // 会话已绑定才出现：绑定会话的真实运行态（四态），stale 带已静默时长。
+    rows.push({
+      id: 'session-state',
+      text: t('🖥 当前会话状态：{state}', {
+        state: imSessionStateText(status.sessionState, {
+          silentText: status.sessionSilentText ?? null,
+        }),
+      }),
+    });
+  }
+  rows.push({
     id: 'queued',
     text: t('📥 排队消息：{count} 条', { count: normalizedCount(counts.queued) }),
-  }];
+  });
   if (status.queuedPreview) {
     rows.push({ id: 'queued-preview', text: t('下一条：{preview}', { preview: status.queuedPreview }) });
   }

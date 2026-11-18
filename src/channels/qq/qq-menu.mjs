@@ -2,6 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { ApiError } from '@tencent-connect/qqbot-nodejs';
 import { conversationSessionWorkspace, workspacePathSnapshot } from '../shared/workspace-command.mjs';
 import { t } from '../shared/i18n.mjs';
+import { imSessionStateText } from '../shared/im-status.mjs';
+import { formatQueueElapsed } from '../shared/queue-notice.mjs';
+import { sessionRuntimeState } from '../shared/session-runtime-state.mjs';
 
 export const QQ_MENU_TTL_MS = 15 * 60_000;
 const PAGE_SIZE = 6;
@@ -86,7 +89,46 @@ async function catalogFor(harness, sessionId, key, options) {
   return typeof session?.models === 'function' ? session.models(options) : harness.listModels(options);
 }
 
-export async function qqMenuView(name, harness, state, key, { signal, busy = false } = {}) {
+/**
+ * The 「🖥 当前会话状态」 detail line of the assistant-center main/status views:
+ * the bound session's real runtime state (four states of
+ * {@link sessionRuntimeState}), worded by the shared
+ * {@link imSessionStateText} so no presentation invents state names.
+ *
+ * Only a bound session gets the line. Every read is best-effort in this file's
+ * non-throwing style: a rejected read hides the whole line instead of guessing
+ * a state, and a harness without an API degrades the way /status does
+ * (`sessionUpdatedAt` missing → the honest two-state judgment, `isRunning`
+ * missing → not running), never inventing an activity time.
+ */
+async function qqSessionStateLine({ harness, sessionId, key, options, asking = false }) {
+  if (typeof sessionId !== 'string' || !sessionId) return '';
+  const reads = await Promise.allSettled([
+    (async () => {
+      const session = typeof harness?.workspaceSession === 'function'
+        ? await harness.workspaceSession(sessionId, key)
+        : null;
+      return typeof session?.isRunning === 'function' ? await session.isRunning(options) : false;
+    })(),
+    typeof harness?.sessionUpdatedAt === 'function'
+      ? harness.sessionUpdatedAt(sessionId, options)
+      : Promise.resolve(null),
+  ]);
+  if (reads.some((read) => read.status === 'rejected')) return '';
+  const [running, updatedAt] = reads.map((read) => read.value);
+  const state = sessionRuntimeState({
+    running: running === true,
+    asking: asking === true,
+    updatedAt,
+  });
+  return t('🖥 当前会话状态：{state}', {
+    state: imSessionStateText(state, {
+      silentText: state === 'stale' ? formatQueueElapsed(updatedAt) : null,
+    }),
+  });
+}
+
+export async function qqMenuView(name, harness, state, key, { signal, busy = false, asking = false } = {}) {
   const workspace = harness.currentWorkspace?.();
   const sessionWorkspace = await conversationSessionWorkspace(harness, key, { signal });
   const sessionId = state.sessionFor(key);
@@ -112,6 +154,9 @@ export async function qqMenuView(name, harness, state, key, { signal, busy = fal
     const preset = settings?.agentPresetCatalog?.items?.find((item) => item.id === presetId);
     const model = catalog?.groups?.find((group) => group.id === catalog.current?.provider)
       ?.models?.find((item) => item.id === catalog.current?.model);
+    // 「🖥 当前会话状态」：绑定会话的真实运行态，紧跟「任务状态」行之后；
+    // 未绑定或读取失败时为空串，被下面的 filter(Boolean) 整行滤掉。
+    const sessionStateLine = await qqSessionStateLine({ harness, sessionId, key, options, asking });
     const detail = [
       name === 'status' ? t('QQ 机器人与 DeepSeek Harness 连接正常。') : '',
       t('工作区：{workspace}', { workspace: clean(workspace) || t('未设置') }),
@@ -120,6 +165,7 @@ export async function qqMenuView(name, harness, state, key, { signal, busy = fal
       t('当前模型：{model}', { model: clean(model?.name || catalog?.current?.model) || t('暂不可用') }),
       t('归档会话：{state}', { state: archived ? t('显示') : t('隐藏') }),
       t('任务状态：{state}', { state: busy ? t('处理中') : t('空闲') }),
+      sessionStateLine,
       results.some((r) => r.status === 'rejected') ? t('部分设置暂未加载，可进入对应列表重试。') : '',
     ].filter(Boolean).join('\n');
     return { title: name === 'main' ? t('🤖 助手中心') : t('📊 状态'), detail,
