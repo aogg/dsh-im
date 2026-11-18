@@ -4,6 +4,19 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.41] - 2026-11-18
+
+### Added / 新增
+
+- **所有 IM 的「📊 状态」呈现面新增「🖥 当前会话状态」字段**：展示当前绑定 Harness 会话的真实运行态（共享 `sessionRuntimeState()` 四态口径——`asking` 等回答 / `running` 运行中 / `stale` 异常·疑似超时（附「（已静默 X）」，X 复用 `formatQueueElapsed`，`updatedAt` 缺失时天然不判 stale）/ `idle` 空闲）；**仅在会话已绑定时出现，未绑定时完全不出现该行**。asking 信号 = 该会话 pendingInteractions/approvals 计数 > 0。
+  - `src/channels/shared/im-status.mjs`：`buildImPlanningStatus()` 在归一化 counts 之后新增 `sessionState = sessionRuntimeState({ running, asking: waitingCount > 0, updatedAt, now })`，冻结快照新增 `sessionId`（非空字符串归一，否则 null）、`sessionState`、`sessionSilentText`（仅 stale 时为已静默时长）三个字段；`tasks[].state` 保持现状口径（不含 asking 的 sessionRuntimeState 结果，任务行不出现「asking」）。抽出可导出纯 helper `imSessionStateText(state, { silentText })`（等回答/运行中/异常·疑似超时（含已静默时长）/空闲 唯一文案源）；`imPlanningStatusRows()` 在 `status.sessionId` 为非空字符串时于 phase 行之后、queued 行之前插入 `{ id: 'session-state', text: t('🖥 当前会话状态：{state}', { state }) }` 行。
+  - `src/channels/shared/text-harness-bridge.mjs` / `src/channels/feishu/bridge.mjs`：两处 `#imPlanningStatus` 均已传 `questions`/`approvals`（asking 由 `buildImPlanningStatus` 内部推导），调用链确认无需改参数；飞书状态卡 `statusCard()`（`src/channels/feishu/feishu-cards.mjs`）渲染共享 `imPlanningStatusRows`，新行自动出现（doc 注释补一句新行说明）。
+  - `src/channels/shared/status-command.mjs`：不改代码——无 planning 快照时的既有三行 fallback 保持逐字节不变；planning 存在时新行走共享 rows 自然出现。
+  - QQ 助手中心（`src/channels/qq/qq-menu.mjs`）：`qqMenuView()` main/status 两视图在「任务状态」行之后新增同字段行；取数全部 best-effort（`workspaceSession(sessionId, key)?.isRunning(options)` / `sessionUpdatedAt(sessionId, options)` / 新增可选参数 `asking`，由 `src/channels/qq/qq-bridge.mjs` 调用处传 `#pendingInteractions.has(key) || #approvals.hasPending(key)`），以文件内一致的 `Promise.allSettled` 非抛错风格包读取——任一读取被拒整行不显示，`sessionUpdatedAt`/`isRunning` 能力缺失按 /status 同口径降级（二态判定 / 视为未运行），绝不猜；仅当 sessionId 已绑定时才尝试取数与显示。
+  - i18n：新增中文键 `'🖥 当前会话状态：{state}'`、`'异常·疑似超时（已静默 {silent}）'`、`'异常·疑似超时'`（en/ru 均入 `src/channels/shared/i18n-{en,ru}/shared-c.mjs`，占位符逐字节保留）；`'等回答'`/`'运行中'`/`'空闲'` 复用既有字典键。
+  - **Every IM 「📊 状态」 presentation gains a 「🖥 当前会话状态」 field showing the bound Harness session's real runtime state** (the shared `sessionRuntimeState()` four states — `asking` 等回答, `running` 运行中, `stale` 异常·疑似超时 with a 「（已静默 X）」 duration from `formatQueueElapsed`, `idle` 空闲); **the row appears only while a session is bound and is omitted entirely otherwise**. `buildImPlanningStatus()` carries `sessionId` / `sessionState` / `sessionSilentText` in the frozen snapshot and exposes the shared `imSessionStateText()` wording helper; `imPlanningStatusRows()` inserts the `session-state` row between the phase and queued rows. The Feishu status card and text fallbacks render it through the shared rows, every text channel's `/status` inherits it, the QQ assistant center main/status views show the same field on best-effort reads (any rejected read hides the row; missing capabilities degrade exactly like /status), and the legacy three-line /status fallback without a planning snapshot stays byte-identical.
+  - 测试：`test/channels/shared/i18n-coverage.test.mjs` 全绿；既有用例中断言绑定会话精确行序/行集的两处（`test/im-status.test.mjs` 的「已运行」行集、QQ 菜单精确 detail 断言）预期由测试角色随后按新行更新，本轮未改动任何 test/ 文件。
+
 ## [5.8.40] - 2026-11-17
 
 ### Added / 新增
