@@ -56,6 +56,9 @@ function channelConfig(config, name, deliveryService, assistantOptions = null, w
   const channel = {
     ...(config.dshHome ? { dshHome: config.dshHome } : {}),
     ...(config.groupByAgentPreset === undefined ? {} : { groupByAgentPreset: config.groupByAgentPreset }),
+    // 工作区切换会话绑定影响范围的回滚开关（'topic' 默认 / 'all' 旧行为）：
+    // 全局配置从这里下发到每个渠道；机器人级配置在渠道内优先。
+    ...(config.workspaceSwitchScope === undefined ? {} : { workspaceSwitchScope: config.workspaceSwitchScope }),
     ...config[name],
   };
   const withAuthority = config.rpcAuthority === undefined

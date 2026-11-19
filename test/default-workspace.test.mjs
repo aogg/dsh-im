@@ -325,7 +325,9 @@ test('card saves, workspace commands and conversation clear prepare only the sel
   await state.setSession('direct:chat', 'old-session');
   await controller.updateWorkspace('bot', workspace);
   assert.equal(workspaces.workspaceFor('bot'), workspace);
-  assert.equal(state.sessionFor('direct:chat'), null);
+  // 管理页改目录没有发起话题：已有会话绑定原地保留（旧语义在这里清空全部
+  // 绑定）。只有在该话题里执行 /workspace 才会清掉它自己的绑定。
+  assert.equal(state.sessionFor('direct:chat'), 'old-session');
   assert.equal((await stat(workspace)).isDirectory(), true);
   await controller.updateWorkspace('bot', project);
   await rm(workspace, { recursive: true });

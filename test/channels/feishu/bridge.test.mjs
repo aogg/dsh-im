@@ -15549,3 +15549,55 @@ test('an IM-origin notification card is threaded into the managed topic', async 
   assert.equal(replies[0].data.msg_type, 'interactive');
   assert.equal(sends.length, 0, 'no main-feed card when the topic reply succeeds');
 });
+
+test('a /ws text switch only clears the Feishu conversations the initiating message owns', async () => {
+  const workspaceDir = join(tmpdir(), `dsh-im-ws-scope-${Math.random().toString(36).slice(2)}`);
+  mkdirSync(workspaceDir, { recursive: true });
+  const captured = [];
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async () => {}, async () => ({ code: 0 })),
+    channel: {},
+    harness: {
+      ...sessionsHarness(0),
+      currentWorkspace: () => '/tmp/dsh-im-current-workspace',
+      switchWorkspace: async (path, options) => { captured.push({ path, options }); return path; },
+    },
+    state: stateFixture().state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+  });
+  const send = async (messageId, text, overrides = {}) => {
+    await bridge.accept(event(messageId, text, { senderOpenId: 'ou_owner', ...overrides }));
+    await bridge.waitForIdle();
+  };
+
+  // 1) 群话题 thread 内：只清本话题的 thread 键。
+  await send('ws-in-thread', `/ws ${workspaceDir}`, {
+    chat_type: 'group', chat_id: 'oc_group', thread_id: 'omt_thread',
+    mentions: [{ id: { open_id: 'ou_bot' } }],
+  });
+  // 2) 私聊主界面 mention：合成 managed 话题键，chat 级 scope 键也要一起清。
+  await send('om_managed_root', `/ws ${workspaceDir}`, {
+    mentions: [{ id: { open_id: 'ou_bot' } }],
+  });
+  // 3) 普通私聊键（没有 managed 话题维度）：只有这一个键。
+  await send('ws-plain', `/ws ${workspaceDir}`);
+
+  assert.deepEqual(captured.map((call) => call.path), [workspaceDir, workspaceDir, workspaceDir]);
+  assert.deepEqual(captured[0].options.clearScopes, ['group:oc_group:thread:omt_thread']);
+  assert.deepEqual(captured[1].options.clearScopes, [
+    'p2p:ou_owner:managed:om_managed_root',
+    'p2p:ou_owner',
+  ]);
+  assert.deepEqual(captured[2].options.clearScopes, ['p2p:ou_owner']);
+  // 事件日志的发起者字段：聊天 id 与触发这条命令的消息 id。
+  assert.equal(captured[1].options.actorChatId, 'oc_chat');
+  assert.equal(captured[1].options.actorMessageId, 'om_managed_root');
+  assert.equal(captured[0].options.source, 'command:/ws');
+  // 每个键都带发起者信息，事件日志才能回答「谁切了谁」。
+  assert.deepEqual(captured.map((call) => call.options.conversationKey), [
+    'group:oc_group:thread:omt_thread',
+    'p2p:ou_owner:managed:om_managed_root',
+    'p2p:ou_owner',
+  ]);
+});

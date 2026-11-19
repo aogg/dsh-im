@@ -77,8 +77,11 @@ async function runTurn(notifier, session, {
   await notifier.whenIdle();
 }
 
-/** 工作区/会话字段块（历史顺序），与通知正文的前七行逐字对应。 */
-function expectedHeader({ firstPrompt, prompt }) {
+/**
+ * 工作区/会话字段块（历史顺序），与通知正文逐字对应。
+ * 默认七行（失败/中断通知）；完成通知额外带四行性能字段，传 withCompletionMetrics=true。
+ */
+function expectedHeader({ firstPrompt, prompt }, withCompletionMetrics = false) {
   return [
     '工作区：demo（/code/www/demo）',
     '会话：修复登录',
@@ -87,6 +90,12 @@ function expectedHeader({ firstPrompt, prompt }) {
     `本条提示词：${prompt}`,
     STAMP,
     '耗时：0秒',
+    ...(withCompletionMetrics ? [
+      '模型：—',
+      '步数：— · 工具调用 —',
+      'Token：—',
+      '上下文：—',
+    ] : []),
   ].join('\n');
 }
 
@@ -169,20 +178,20 @@ test('completed turn: success notice, no banner, flat text keeps the legacy layo
   const { text, options } = delivered[0];
   assert.equal(options.format, 'markdown');
   // noticeId（通知实例 id，randomUUID 生成、同事件多目标共用）只断言形状；
-  // 其余字段保持逐字 deepEqual。
+  // 其余字段保持逐字 deepEqual（完成通知字段块比旧版多四行性能字段，缺值落「—」）。
   const { noticeId, ...notice } = options.notice;
   assert.equal(typeof noticeId, 'string');
   assert.deepEqual(notice, {
     title: '✅[完成] 任务完成',
     severity: 'success',
-    header: expectedHeader({ firstPrompt: '实现登录', prompt: '实现登录' }),
+    header: expectedHeader({ firstPrompt: '实现登录', prompt: '实现登录' }, true),
     body: '最终回复：做完了',
   });
   assert.equal(Object.hasOwn(options.notice, 'banner'), false, 'success 不属于异常组');
-  // 扁平全文：标题、字段块、空行、正文——与旧版 completedText 的 join('\n') 逐字一致。
+  // 扁平全文：标题、字段块（含四行性能字段）、空行、正文——逐字一致。
   assert.equal(text, [
     '✅[完成] 任务完成',
-    expectedHeader({ firstPrompt: '实现登录', prompt: '实现登录' }),
+    expectedHeader({ firstPrompt: '实现登录', prompt: '实现登录' }, true),
     '',
     '最终回复：做完了',
   ].join('\n'));

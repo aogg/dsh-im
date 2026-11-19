@@ -96,6 +96,7 @@ import {
   resolveSessionListWorkspace,
   runWorkspaceCommand,
   workspacePathSnapshot,
+  workspaceSwitchNotice,
 } from '../shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
 import { createDeferredDeliveryCoordinator, deferredOutcomeText } from '../shared/deferred-delivery-coordinator.mjs';
@@ -2471,7 +2472,16 @@ export class FeishuHarnessBridge {
     }
     if (/^\/session(?:\s|$)/iu.test(commandText)) {
       const result = await runWorkspaceCommand(
-        commandText, this.#harness, key, this.#workspaceCommandOptions(key),
+        commandText, this.#harness, key, {
+          ...this.#workspaceCommandOptions(key),
+          privateChat: this.#isPrivateChatKey(key),
+          // 通知卡按钮复放的 /session 也是「采纳会话 = 切换工作区」：
+          // 与其它卡片入口共用同一份判定（私聊主界面的 managed 话题键连
+          // chat 级 scope key 一起清），这里同样拿不到原始事件。
+          clearScopes: this.#workspaceSwitchClearScopes(key),
+          ...(chatId ? { actorChatId: String(chatId) } : {}),
+          ...(messageId ? { actorMessageId: String(messageId) } : {}),
+        },
       );
       for (const reply of result?.messages ?? [result?.message]) {
         if (reply) await this.#send(chatId, reply, { replyTo: messageId });
@@ -3159,7 +3169,16 @@ export class FeishuHarnessBridge {
     const workspaceCommand = commandText === null
       ? null
       : await runWorkspaceCommand(
-        text, this.#harness, key, this.#workspaceCommandOptions(key),
+        text, this.#harness, key, {
+          ...this.#workspaceCommandOptions(key),
+          privateChat: this.#isPrivateChatKey(key),
+          clearScopes: this.#workspaceSwitchClearScopes(key, {
+            threadId: event?.message?.thread_id,
+            messageId: event?.message?.message_id,
+          }),
+          ...(event.message.chat_id ? { actorChatId: String(event.message.chat_id) } : {}),
+          ...(event.message.message_id ? { actorMessageId: String(event.message.message_id) } : {}),
+        },
       );
     if (workspaceCommand) {
       for (const reply of workspaceCommand.messages ?? [workspaceCommand.message]) {
@@ -4132,6 +4151,12 @@ export class FeishuHarnessBridge {
     menuContext = null,
     newSessionActionId = null,
     fromMessageQueue = false,
+    // 原始发起消息（只有「编号回复」这类手里还有事件的入口才传）：切换工作区
+    // / 采纳会话时据此判断发起处是不是私聊主界面，见
+    // #workspaceSwitchClearScopes。真正的卡片按压不传——卡片自身的 messageId
+    // 不是发起消息，拿它判定会把话题内的切换误判成主界面切换。
+    originThreadId = null,
+    originMessageId = null,
   }) {
     // Confirmations triggered by a card interaction stay anchored to the
     // card's message so they land inside the same Feishu topic.
@@ -4274,7 +4299,18 @@ export class FeishuHarnessBridge {
         await this.#send(chatId, t('当前机器人未绑定工作区，暂不能切换。'), { replyTo: messageId });
         return;
       }
-      const workspaceCommand = await runWorkspaceCommand('/wsnew', this.#harness, key);
+      const workspaceCommand = await runWorkspaceCommand('/wsnew', this.#harness, key, {
+        ...this.#workspaceCommandOptions(key),
+        privateChat: this.#isPrivateChatKey(key),
+        // 菜单按钮同样是一次切换：私聊主界面的 managed 话题键要把 chat 级
+        // scope 键一起清，否则主界面下一条消息仍在旧目录复用旧会话。
+        clearScopes: this.#workspaceSwitchClearScopes(key, {
+          threadId: originThreadId,
+          messageId: originMessageId,
+        }),
+        ...(chatId ? { actorChatId: String(chatId) } : {}),
+        ...(messageId ? { actorMessageId: String(messageId) } : {}),
+      });
       for (const reply of workspaceCommand?.messages ?? (workspaceCommand?.message ? [workspaceCommand.message] : [])) {
         await this.#send(chatId, reply, { replyTo: messageId });
       }
@@ -4493,11 +4529,21 @@ export class FeishuHarnessBridge {
         await reply(t('这个菜单已过期，请回复 /m 重新打开。'));
         return;
       }
-      await this.#bindSession(key, chatId, action.slice('use:'.length), { updateMessageId: messageId, replyTo: messageId });
+      await this.#bindSession(key, chatId, action.slice('use:'.length), {
+        updateMessageId: messageId,
+        replyTo: messageId,
+        originThreadId,
+        originMessageId,
+      });
       return;
     }
     if (action.startsWith('workspace:')) {
-      await this.#switchWorkspace(key, chatId, action.slice('workspace:'.length), { updateMessageId: messageId, replyTo: messageId });
+      await this.#switchWorkspace(key, chatId, action.slice('workspace:'.length), {
+        updateMessageId: messageId,
+        replyTo: messageId,
+        originThreadId,
+        originMessageId,
+      });
       return;
     }
     if (action.startsWith('unwatch:')) {
@@ -4783,6 +4829,13 @@ export class FeishuHarnessBridge {
   async #handleMenuPick(menu, number, { chatId, key, event }) {
     const replyTo = event?.message?.message_id ?? null;
     const reply = (text) => this.#send(chatId, text, { replyTo });
+    // 编号回复手里还有原始事件：把发起消息的 thread/消息 id 一起交给卡片入口，
+    // 「该清哪些会话键」就能用回文本命令那份判定（私聊主界面 = managed 话题键
+    // + chat 级 scope 键），而不是把编号回复当成一次普通卡片按压。
+    const origin = {
+      originThreadId: nonEmptyString(event?.message?.thread_id) ?? null,
+      originMessageId: nonEmptyString(event?.message?.message_id) ?? null,
+    };
     if (menu.kind === 'menu') {
       // Number fallback for the total menu:
       // 1=工作区列表 2=新会话 3=会话列表 4=状态 5=修复 6=帮助
@@ -4809,7 +4862,7 @@ export class FeishuHarnessBridge {
       }
       // The number label sits on the session (bind) button of the row.
       await this.#handleCardAction(`use:${session.sessionId}`, {
-        chatId, key, messageId: replyTo, conversationWorkspace: menu.conversationWorkspace,
+        chatId, key, messageId: replyTo, conversationWorkspace: menu.conversationWorkspace, ...origin,
       });
       return;
     }
@@ -4819,7 +4872,7 @@ export class FeishuHarnessBridge {
         await reply(t('只有 {count} 个工作区，回复 /workspacelist 重新查看。', { count: menu.paths.length }));
         return;
       }
-      await this.#handleCardAction(`workspace:${workspace}`, { chatId, key, messageId: replyTo });
+      await this.#handleCardAction(`workspace:${workspace}`, { chatId, key, messageId: replyTo, ...origin });
       return;
     }
     if (menu.kind === 'watches') {
@@ -4968,13 +5021,45 @@ export class FeishuHarnessBridge {
     }
   }
 
-  async #bindSession(key, chatId, sessionId, { updateMessageId = null, replyTo = null } = {}) {
+  /**
+   * `/session` 的卡片入口（会话列表卡上的「使用该会话」）。
+   *
+   * 跨目录采纳属于「切换工作区」的一种，所以和文本命令共用同一份「该清哪些
+   * 会话键」判定（#workspaceSwitchClearScopes）：私聊主界面的 managed 话题键
+   * 连 `p2p:<openId>` 一起清，话题内只清本键。卡片按压拿不到原始事件，
+   * `originThreadId` / `originMessageId` 只有编号回复这类入口才传（发起消息
+   * 的 id，绝不是卡片自身的 id）。
+   */
+  async #bindSession(key, chatId, sessionId, {
+    updateMessageId = null,
+    replyTo = null,
+    originThreadId = null,
+    originMessageId = null,
+  } = {}) {
     try {
-      const bound = await this.#harness.bindWorkspaceSession(key, sessionId);
+      const bound = await this.#harness.bindWorkspaceSession(key, sessionId, {
+        // 卡片上的「使用该会话」= /session 的卡片入口，来源沿用命令名，
+        // 事件日志里按同一类切换统计。
+        source: 'command:/session',
+        clearScopes: this.#workspaceSwitchClearScopes(key, {
+          threadId: originThreadId,
+          messageId: originMessageId,
+        }),
+        ...(chatId ? { actorChatId: String(chatId) } : {}),
+        ...(replyTo ? { actorMessageId: String(replyTo) } : {}),
+      });
       const title = String(bound?.title ?? '').replace(/\s+/gu, ' ').trim() || t('暂无标题');
+      // 跨目录采纳 Session 会连带改变机器人默认目录：补上只影响本话题的说明。
+      const switched = bound?.botWorkspaceChanged === true ? workspaceSwitchNotice({
+        switchScope: bound?.switchScope,
+        clearedKeys: bound?.clearedKeys,
+        fromWorkspace: bound?.previousWorkspace ?? null,
+        toWorkspace: bound?.workspace,
+      }, { privateChat: this.#isPrivateChatKey(key) }) : null;
       await this.#send(chatId, [
         t('已绑定会话「{title}」\nID：{id}', { title, id: bound?.sessionId ?? sessionId }),
         t('发送 /history 查看最近对话。'),
+        ...(switched ? ['', switched] : []),
       ].join('\n'), { replyTo });
       await this.#sendMenuCard(key, chatId, { updateMessageId, replyTo });
     } catch (error) {
@@ -4986,10 +5071,37 @@ export class FeishuHarnessBridge {
     }
   }
 
-  async #switchWorkspace(key, chatId, workspace, { updateMessageId = null, replyTo = null } = {}) {
+  /**
+   * 卡片/菜单的「切到该目录」入口。
+   *
+   * `clearScopes` 与文本命令共用 #workspaceSwitchClearScopes：私聊主界面的
+   * managed 话题键必须连 `p2p:<openId>` 一起清，否则下一条主界面消息（不 @
+   * 机器人）仍复用旧目录的旧会话——用户看到的就是「切了没生效」。同上，
+   * `originThreadId` / `originMessageId` 只由手里还有原始事件的入口传。
+   */
+  async #switchWorkspace(key, chatId, workspace, {
+    updateMessageId = null,
+    replyTo = null,
+    originThreadId = null,
+    originMessageId = null,
+  } = {}) {
     try {
-      const current = await this.#harness.switchWorkspace(workspace);
-      await this.#send(chatId, t('工作区已切换为：{workspace}', { workspace: current }), { replyTo });
+      let summary = null;
+      const current = await this.#harness.switchWorkspace(workspace, {
+        conversationKey: key,
+        clearScopes: this.#workspaceSwitchClearScopes(key, {
+          threadId: originThreadId,
+          messageId: originMessageId,
+        }),
+        source: 'card:workspace',
+        privateChat: this.#isPrivateChatKey(key),
+        ...(chatId ? { actorChatId: String(chatId) } : {}),
+        ...(replyTo ? { actorMessageId: String(replyTo) } : {}),
+        onCommitted: (value) => { summary = value; },
+      });
+      // 只在发起处发通知，其他话题完全静默（新语义）；旧行为下沿用原文案。
+      const notice = workspaceSwitchNotice(summary, { privateChat: this.#isPrivateChatKey(key) });
+      await this.#send(chatId, notice ?? t('工作区已切换为：{workspace}', { workspace: current }), { replyTo });
       await this.#sendMenuCard(key, chatId, { updateMessageId, replyTo });
     } catch (error) {
       await this.#sendFailure(chatId, error, {
@@ -5443,6 +5555,50 @@ export class FeishuHarnessBridge {
   #workspaceCommandOptions(key, signal = null) {
     const excludeWorkspacePaths = this.#workspaceExcludePaths(key, signal);
     return excludeWorkspacePaths ? { excludeWorkspacePaths } : {};
+  }
+
+  /**
+   * 私聊会话键（`p2p:`）与群话题的区别：只影响「切换通知」里写「本私聊」还是
+   * 「本话题」，不参与任何访问判定。
+   */
+  #isPrivateChatKey(key) {
+    return typeof key === 'string' && key.startsWith('p2p:');
+  }
+
+  /**
+   * 这条切换（`/ws`、`/wsnew`、`/session` 的文本与卡片/菜单入口）该清哪些会话
+   * 键：默认只有发起处这一个 key；与 `/new` 同一口径
+   * （见 #clearChatScopeForNewCommand）——主界面消息被合成成一个 managed 话题
+   * 键时，chat 级 scope key 也一起清，否则「私聊主界面」看起来没受这次切换
+   * 影响（下一条不 @ 机器人的消息仍在旧目录复用旧会话），而别的话题又被误伤。
+   * 话题 thread 里的切换只清本话题。
+   *
+   * 两个调用形态共用这一份判定，只是能提供的证据不同：
+   * - 文本命令（以及编号回复这类手里还有原始事件的入口）传 `threadId` /
+   *   `messageId`（本条消息的 id）：thread 里的切换只清本话题；只有「本条消息
+   *   就是 managed 话题的根」（主界面消息）才把 chat 级 scope key 一起清。
+   * - 卡片/菜单按钮拿不到原始事件（`messageId` 是卡片自身的消息 id，不能用它
+   *   判定发起处），两个参数都不传：私聊的 managed 话题键把它的
+   *   `p2p:<openId>` 也一起清——私聊里主界面与机器人开的话题共用同一个 chat
+   *   级会话，不一起清就是「切了没生效」。群里的 managed 话题键只清本键：群
+   *   主界面的共享会话不是这次切换的发起处，清它才是误伤。
+   *
+   * `messageId` 缺省即「拿不到发起消息」，因此卡片路径绝不能把卡片 id 传进来。
+   */
+  #workspaceSwitchClearScopes(key, { threadId = null, messageId = null } = {}) {
+    const scopes = [key];
+    // 话题 thread 内：只清本话题这一个键。
+    if (nonEmptyString(threadId)) return scopes;
+    const scopeKey = conversationScopeOfKey(key);
+    // 普通键（scopeKey === key）与 thread 键（没有 managed 根）都只有本键。
+    if (!scopeKey || scopeKey === key || !managedTopicRoot(key)) return scopes;
+    const originMessageId = nonEmptyString(messageId);
+    if (originMessageId) {
+      // 文本命令：发起处必须正是这个 managed 话题的根消息。
+      return managedTopicRoot(key) === originMessageId ? [...scopes, scopeKey] : scopes;
+    }
+    // 卡片/菜单按钮：只有私聊能把 chat 级 scope key 视为同一个发起处。
+    return scopeKey.startsWith('p2p:') ? [...scopes, scopeKey] : scopes;
   }
 
   /**

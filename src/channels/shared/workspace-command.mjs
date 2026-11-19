@@ -34,6 +34,46 @@ function commandResult(message, messages = [message], extra = {}) {
   return { handled: true, message, messages, ...extra };
 }
 
+/**
+ * 「切换成功」的通知文案：切到哪、影响范围只有发起处、其他话题不受影响、
+ * 发起处下一条消息新建会话——四要素缺一不可。
+ *
+ * 只在「只影响发起处」的新语义下返回文案；回滚开关置回旧行为（清空全部绑定）
+ * 或这次切换没有清任何绑定时返回 null，由调用方沿用原来的回执，保证旧行为
+ * 下的输出逐字节不变。
+ */
+export function workspaceSwitchNotice(summary, { privateChat = false } = {}) {
+  if (!summary || summary.switchScope !== 'topic') return null;
+  const cleared = Array.isArray(summary.clearedKeys) ? summary.clearedKeys : [];
+  if (cleared.length === 0) return null;
+  const scope = privateChat ? t('本私聊') : t('本话题');
+  const head = summary.fromWorkspace
+    ? t('已切换工作区：{from} → {to}', { from: summary.fromWorkspace, to: summary.toWorkspace })
+    : t('已切换工作区：{to}', { to: summary.toWorkspace });
+  return [
+    head,
+    t('影响范围：仅{scope}。其他话题的对话不受影响，继续在各自目录里进行。', { scope }),
+    t('{scope}下一条消息将新建会话（使用新目录）。', { scope }),
+  ].join('\n');
+}
+
+/** `/ws`、`/wsnew`、`/session` 共用的发起者信息（事件日志用）。 */
+function switchRequestOptions(conversationKey, source, options = {}) {
+  if (typeof conversationKey !== 'string' || !conversationKey) return { source };
+  return {
+    conversationKey,
+    source,
+    // 桥可以显式指定要清的会话键（例如主界面消息合成出来的 managed 话题键：
+    // 除了话题键，还要清它的 chat 级 scope key），缺省由 scope 用
+    // [conversationKey]。
+    ...(Array.isArray(options.clearScopes) ? { clearScopes: options.clearScopes } : {}),
+    ...(typeof options.actorChatId === 'string' && options.actorChatId
+      ? { actorChatId: options.actorChatId } : {}),
+    ...(typeof options.actorMessageId === 'string' && options.actorMessageId
+      ? { actorMessageId: options.actorMessageId } : {}),
+  };
+}
+
 function normalizedWorkspacePath(value) {
   if (typeof value !== 'string' || value.length > MAX_WORKSPACE_PATH_LENGTH
     || !isAbsolute(value) || UNSAFE_DISPLAY_TEXT.test(value)) return null;
@@ -409,7 +449,7 @@ function sessionBindErrorMessage(error) {
   return t('暂时无法绑定会话，请稍后重试。');
 }
 
-async function runSessionBindCommand(command, harness, conversationKey) {
+async function runSessionBindCommand(command, harness, conversationKey, options = {}) {
   const match = SESSION_BIND_COMMAND.exec(command);
   let sessionId = match?.[1];
   if (typeof sessionId === 'string' && /^\d+$/u.test(sessionId)) {
@@ -453,7 +493,17 @@ async function runSessionBindCommand(command, harness, conversationKey) {
     return commandResult(t('当前消息缺少可绑定的会话上下文。'));
   }
   try {
-    const bound = await harness.bindWorkspaceSession(conversationKey, sessionId);
+    const bound = await harness.bindWorkspaceSession(conversationKey, sessionId, {
+      source: 'command:/session',
+      // 跨目录采纳属于「切换工作区」的一种，同样只清发起处；桥可以显式指定
+      // 要清的会话键（私聊主界面的 managed 话题键还要带上 chat 级 scope key），
+      // 缺省由 scope 用 [conversationKey]。
+      ...(Array.isArray(options.clearScopes) ? { clearScopes: options.clearScopes } : {}),
+      ...(typeof options.actorChatId === 'string' && options.actorChatId
+        ? { actorChatId: options.actorChatId } : {}),
+      ...(typeof options.actorMessageId === 'string' && options.actorMessageId
+        ? { actorMessageId: options.actorMessageId } : {}),
+    });
     harness.assertWorkspaceScope?.();
     const workspace = normalizedWorkspacePath(bound?.workspace);
     const boundSessionId = safeDisplayText(bound?.sessionId);
@@ -461,6 +511,14 @@ async function runSessionBindCommand(command, harness, conversationKey) {
       throw new TypeError('Harness returned an invalid bound session');
     }
     const title = safeDisplayText(bound?.title) || t('暂无标题');
+    // 跨目录采纳 Session 会连带改变机器人默认目录：按新语义只影响本话题，
+    // 回执里补上「其他话题不受影响 / 下一条消息新建会话」的说明。
+    const switched = bound?.botWorkspaceChanged === true ? workspaceSwitchNotice({
+      switchScope: bound?.switchScope,
+      clearedKeys: bound?.clearedKeys,
+      fromWorkspace: bound?.previousWorkspace ?? null,
+      toWorkspace: workspace,
+    }, { privateChat: options.privateChat === true }) : null;
     const message = [
       t('当前聊天已绑定会话：'),
       t('工作区：{workspace}', { workspace }),
@@ -468,6 +526,7 @@ async function runSessionBindCommand(command, harness, conversationKey) {
       `ID：${boundSessionId}`,
       t('归档：{archived}', { archived: bound?.archived === true ? t('是') : t('否') }),
       t('发送 /history 查看最近对话。'),
+      ...(switched ? ['', switched] : []),
     ].join('\n');
     return commandResult(message, splitWorkspaceCommandMessage(message));
   } catch (error) {
@@ -596,7 +655,7 @@ function isValidWorkspaceDirectoryName(name) {
     && WORKSPACE_NAME_PATTERN.test(name);
 }
 
-async function runWorkspaceNewCommand(match, harness) {
+async function runWorkspaceNewCommand(match, harness, conversationKey, options = {}) {
   if (typeof harness?.switchWorkspace !== 'function') {
     return commandResult(t('当前机器人暂不支持新建工作区。'));
   }
@@ -623,10 +682,17 @@ async function runWorkspaceNewCommand(match, harness) {
     return commandResult(t('创建目录失败：{message}', { message: error?.message ?? String(error) }));
   }
   try {
-    const current = await harness.switchWorkspace(target);
-    return commandResult(existed
+    let summary = null;
+    const current = await harness.switchWorkspace(target, {
+      ...switchRequestOptions(conversationKey, 'command:/wsnew', options),
+      onCommitted: (value) => { summary = value; },
+    });
+    const notice = workspaceSwitchNotice(summary, { privateChat: options.privateChat === true });
+    const receipt = existed
       ? t('目录已存在，已切换工作区：{workspace}', { workspace: current })
-      : t('已创建并切换工作区：{workspace}', { workspace: current }));
+      : t('已创建并切换工作区：{workspace}', { workspace: current });
+    const message = notice ? `${receipt}\n\n${notice}` : receipt;
+    return commandResult(message, splitWorkspaceCommandMessage(message));
   } catch (error) {
     const failure = workspaceSwitchFailureText(error);
     return commandResult(failure ?? t('暂时无法切换工作区，请稍后重试。'));
@@ -658,7 +724,7 @@ export async function runWorkspaceCommand(text, harness, conversationKey, option
     return runConversationWorkspaceCommand(command, harness, conversationKey);
   }
   if (SESSION_BIND_PREFIX.test(command)) {
-    return runSessionBindCommand(command, harness, conversationKey);
+    return runSessionBindCommand(command, harness, conversationKey, options);
   }
   const sessionListMatch = SESSION_LIST_COMMAND.exec(command);
   if (sessionListMatch) {
@@ -669,7 +735,7 @@ export async function runWorkspaceCommand(text, harness, conversationKey, option
   const match = WORKSPACE_COMMAND.exec(command);
   if (!match) {
     const newMatch = NEW_WORKSPACE_COMMAND.exec(command);
-    if (newMatch) return runWorkspaceNewCommand(newMatch, harness);
+    if (newMatch) return runWorkspaceNewCommand(newMatch, harness, conversationKey, options);
     return null;
   }
   const workspace = match[1]?.trim();
@@ -692,8 +758,15 @@ export async function runWorkspaceCommand(text, harness, conversationKey, option
       }
       selected = paths[position - 1];
     }
-    const current = await harness.switchWorkspace(selected);
-    return commandResult(t('工作区已切换为：{workspace}', { workspace: current }));
+    let summary = null;
+    const current = await harness.switchWorkspace(selected, {
+      ...switchRequestOptions(conversationKey, 'command:/ws', options),
+      onCommitted: (value) => { summary = value; },
+    });
+    // 新语义下回执换成四要素通知（切到哪 / 只影响发起处 / 其他话题不受影响 /
+    // 本话题下一条消息新建会话）；旧行为（回滚开关 'all'）保持原来的文案。
+    const notice = workspaceSwitchNotice(summary, { privateChat: options.privateChat === true });
+    return commandResult(notice ?? t('工作区已切换为：{workspace}', { workspace: current }));
   } catch (error) {
     const failure = workspaceSwitchFailureText(error);
     if (failure) return commandResult(failure);

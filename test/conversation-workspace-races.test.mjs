@@ -78,12 +78,14 @@ async function fixture(t, overrides = {}) {
   return { workspaceA, workspaceB, workspaces, state, scope, created, asked, selected, sessions };
 }
 
-test('an explicitly adopted session cannot be written back after a bot workspace switch', async (t) => {
+test('an explicitly adopted session cannot be written back after its conversation switches', async (t) => {
   const { scope, state, workspaceB } = await fixture(t);
   await scope.harness.bindWorkspaceSession(KEY, 'session-existing');
   const oldId = scope.state.sessionFor(KEY);
 
-  await scope.harness.switchWorkspace(workspaceB);
+  // 只有「发起处」的切换才作废在飞的句柄；不带发起键的切换现在什么都不动
+  // （见 workspace-switch-scope.test.mjs）。
+  await scope.harness.switchWorkspace(workspaceB, { conversationKey: KEY });
 
   assert.equal(await scope.state.setSession(KEY, oldId), false);
   assert.equal(state.sessionFor(KEY), null);

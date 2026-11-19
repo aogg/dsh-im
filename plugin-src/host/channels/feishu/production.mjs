@@ -215,6 +215,8 @@ export async function createProductionController(ctx, config = {}, internals = {
     workspaces,
     botIds: configuredBots.map((bot) => bot.id),
     clearSessionsFor: (botId) => stateForBotId(botId).then((state) => state.clearSessions()),
+    // 归位按新语义不清任何已有绑定（只影响后续新建会话）；旧行为由开关打开。
+    switchScope: config.workspaceSwitchScope,
     logger,
   });
   /**
@@ -380,6 +382,9 @@ export async function createProductionController(ctx, config = {}, internals = {
       const workspaceScope = createBotWorkspaceScope(harness, {
         dsBot: config.deliveryService?.dsBot,
         botId: id, workspaces, state, agentPresetCatalog,
+        // 切换工作区时只影响发起处（默认）还是清空全部绑定（回滚开关）：
+        // bot 配置优先，兜底渠道/全局配置。
+        workspaceSwitchScope: botConfig.workspaceSwitchScope ?? config.workspaceSwitchScope,
       });
       // 语音是可选渠道能力:凭据读取失败时静默禁用,不阻断机器人连接。
       let voiceSource = null;
@@ -457,6 +462,7 @@ export async function createProductionController(ctx, config = {}, internals = {
     stateFor: stateForBotId,
     agentPresetCatalog,
     modelCatalog,
+    workspaceSwitchScope: config.workspaceSwitchScope,
     validateAccessPolicyForBot(botId, policy) {
       const botOpenId = configStore.getBot(botId)?.botOpenId;
       if (!botOpenId) return;

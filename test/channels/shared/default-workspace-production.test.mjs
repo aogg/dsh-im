@@ -6,6 +6,7 @@ import test from 'node:test';
 import { BotWorkspaceStore } from '../../../src/channels/shared/bot-workspace-store.mjs';
 
 const channels = ['weixin', 'wecom', 'wecom-app', 'feishu', 'dingtalk', 'qq', 'slack', 'telegram', 'discord', 'whatsapp', 'imessage'];
+const NOTIFICATION_BINDING = { events: { completed: true }, workspaces: [], directories: ['/'] };
 
 for (const channel of channels) {
   test(channel + ' creates the IM directory only for bots that select it, including after reload', async (t) => {
@@ -27,7 +28,13 @@ for (const channel of channels) {
       let configuredBots = mode === 'saved' ? [bot, secondBot] : [];
       if (mode === 'saved') {
         const saved = await new BotWorkspaceStore(workspacesPath).load();
-        for (const item of configuredBots) await saved.ensure(item.botId, { workspace });
+        for (const item of configuredBots) {
+          await saved.ensure(item.botId, { workspace });
+          // 保存下来的工作目录只有在机器人「绑定了通知工作区」时才不会被启动
+          // 归位拉回默认 IM 目录（未绑定的漂移记录本来就会被 constrain 拉回）。
+          // 这里模拟一个配置合法的已保存机器人。
+          await saved.setNotification(item.botId, NOTIFICATION_BINDING);
+        }
       }
       let controllerOptions;
       let harnessOptions;
@@ -36,7 +43,13 @@ for (const channel of channels) {
         async load() { return this; }
         list() { return configuredBots; }
       }
-      class StateStore { async load() { return this; } }
+      class StateStore {
+        async load() { return this; }
+        // 与真实 state store 同形：渠道启动归位在回滚开关 'all' 下会清空全部
+        // 绑定，逐键清理则走 clearSession。缺这两个方法会让归位静默失败。
+        async clearSessions() {}
+        async clearSession() {}
+      }
       class Harness {
         constructor(options) { harnessOptions = options; }
         stopManagedProcess() {}

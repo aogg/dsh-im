@@ -5,6 +5,7 @@ import { normalizeFeishuGroupResponseMode } from './group-response-mode.mjs';
 import { normalizeFeishuStepPushMode, normalizeFeishuStepCardPanels } from './step-push-mode.mjs';
 import { normalizeFeishuVoiceConfig } from './voice-config.mjs';
 import { normalizeSlashPanelConfig } from './slash-command-panel.mjs';
+import { normalizeWorkspaceSwitchScope } from '../shared/workspace-switch-scope.mjs';
 
 export const LEGACY_FEISHU_SECRET_REF = 'DSH_FEISHU_APP_SECRET';
 
@@ -55,6 +56,11 @@ function normalizeBot(value, { legacy = false } = {}) {
     stepCardPanels: normalizeFeishuStepCardPanels(value.stepCardPanels),
     voice: normalizeFeishuVoiceConfig(value.voice),
     slashPanel: normalizeSlashPanelConfig(value.slashPanel),
+    // 工作区切换的回滚开关（机器人级优先于渠道/全局配置）：只在显式配置时
+    // 落盘，缺省时不写这个键，保证既有配置文档的持久化形状不变。
+    ...(typeof value.workspaceSwitchScope === 'string' && value.workspaceSwitchScope.trim()
+      ? { workspaceSwitchScope: normalizeWorkspaceSwitchScope(value.workspaceSwitchScope) }
+      : {}),
     groupMessagePermissionGranted: value.groupMessagePermissionGranted === true,
     deletionPending: value.deletionPending === true,
     connectedAt: cleanString(value.connectedAt),

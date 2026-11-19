@@ -411,7 +411,7 @@ test('workspace validation rejects relative, missing, and file paths', async (t)
   await assert.rejects(validateWorkspacePath(file), { code: 'workspace-not-directory' });
 });
 
-test('bot-scoped Harness creates sessions in each bot workspace and switching clears sessions', async (t) => {
+test('bot-scoped Harness creates sessions in each bot workspace and a scoped switch clears only that conversation', async (t) => {
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await Promise.all([workspaces.ensure('bot_one'), workspaces.ensure('bot_two')]);
@@ -422,15 +422,22 @@ test('bot-scoped Harness creates sessions in each bot workspace and switching cl
     async ensureRunning() { return true; },
   };
   let cleared = 0;
-  const state = { async clearSessions() { cleared += 1; } };
+  const clearedKeys = [];
+  const state = {
+    async clearSessions() { cleared += 1; },
+    async clearSession(key) { clearedKeys.push(key); },
+  };
   const one = createBotScopedHarness(harness, { botId: 'bot_one', workspaces, state });
   const two = createBotScopedHarness(harness, { botId: 'bot_two', workspaces, state });
 
   await one.createSession();
-  await one.switchWorkspace(alternateWorkspace);
+  // 旧语义：任何一次 switchWorkspace 都清空该机器人的全部会话绑定（cleared=1）。
+  // 新语义：只有带发起键的切换才清绑定，且只清发起处那一个键。
+  await one.switchWorkspace(alternateWorkspace, { conversationKey: 'conversation' });
   await Promise.all([one.createSession(), two.createSession()]);
 
-  assert.equal(cleared, 1);
+  assert.equal(cleared, 0, 'clearSessions belongs to the "all" rollback switch only');
+  assert.deepEqual(clearedKeys, ['conversation']);
   assert.deepEqual(calls.map((call) => call.workspace), [
     defaultWorkspace,
     alternateWorkspace,
@@ -438,7 +445,7 @@ test('bot-scoped Harness creates sessions in each bot workspace and switching cl
   ]);
 });
 
-test('an old session cannot be written back while RPC switches the bot workspace', async (t) => {
+test('an old session cannot be written back while its conversation switches workspace', async (t) => {
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_race');
@@ -456,19 +463,17 @@ test('an old session cannot be written back while RPC switches the bot workspace
   };
   let persistedSession = null;
   const state = {
+    async clearSession() { persistedSession = null; },
     async clearSessions() { persistedSession = null; },
     async setSession(_key, sessionId) { persistedSession = sessionId; },
   };
   const scope = createBotWorkspaceScope(harness, { botId: 'bot_race', workspaces, state });
-  const controller = createWorkspaceAwareController({
-    status() { return { bots: [{ botId: 'bot_race' }] }; },
-  }, {
-    workspaces,
-    stateFor: async () => state,
-  });
 
+  // 作废正在进行的建会话属于「发起处」的作用：管理页改目录（没有发起键）不再
+  // 推进代际，也不会作废任何句柄（见 workspace-switch-scope.test.mjs 的
+  // 「updateWorkspace 不推进代际」用例）。
   const oldSession = scope.harness.createSession();
-  await controller.updateWorkspace('bot_race', alternateWorkspace);
+  await scope.harness.switchWorkspace(alternateWorkspace, { conversationKey: 'conversation' });
   finishCreation('session-from-old-workspace');
   const sessionId = await oldSession;
 
@@ -476,7 +481,7 @@ test('an old session cannot be written back while RPC switches the bot workspace
   assert.equal(persistedSession, null);
 
   const oldSessionForLookup = scope.harness.createSession();
-  await controller.updateWorkspace('bot_race', defaultWorkspace);
+  await scope.harness.switchWorkspace(defaultWorkspace, { conversationKey: 'conversation' });
   finishCreation('second-session-from-old-workspace');
   assert.equal(await scope.harness.sessionExists(await oldSessionForLookup), false);
   assert.equal(existenceChecks, 0, 'stale sessions are rejected before asking Harness');
@@ -496,16 +501,14 @@ test('an old workspace session handle cannot read history, list, select, stop, o
     async stopActiveTurn(...args) { targetCalls.push(['stop', ...args]); },
     async steerActiveTurn(...args) { targetCalls.push(['steer', ...args]); },
   };
-  const state = { async clearSessions() {} };
+  const state = { async clearSession() {}, async clearSessions() {} };
   const scope = createBotWorkspaceScope(harness, {
     botId: 'bot_session_controls', workspaces, state,
   });
   const oldSession = scope.harness.workspaceSession('session-old');
-  const controller = createWorkspaceAwareController({
-    status() { return { bots: [{ botId: 'bot_session_controls' }] }; },
-  }, { workspaces, stateFor: async () => state });
 
-  await controller.updateWorkspace('bot_session_controls', alternateWorkspace);
+  // 句柄作废只发生在「发起处」：这里由本话题发起切换，因此旧句柄全部作废。
+  await scope.harness.switchWorkspace(alternateWorkspace, { conversationKey: 'direct:one' });
   const control = { owner: {}, key: 'direct:one' };
   for (const operation of [
     () => oldSession.readHistory(),
@@ -533,16 +536,13 @@ test('history results cannot escape a workspace change that happens while readin
       return new Promise((resolve) => { finishRead = resolve; });
     },
   };
-  const state = { async clearSessions() {} };
+  const state = { async clearSession() {}, async clearSessions() {} };
   const scope = createBotWorkspaceScope(harness, { botId: 'bot_history', workspaces, state });
-  const session = scope.harness.workspaceSession('history-session');
+  const session = scope.harness.workspaceSession('history-session', 'direct:one');
   const options = { maxMessages: 50 };
   const pending = session.readHistory(options);
   const rejected = assert.rejects(pending, { code: WORKSPACE_SESSION_STALE });
-  const controller = createWorkspaceAwareController({
-    status() { return { bots: [{ botId: 'bot_history' }] }; },
-  }, { workspaces, stateFor: async () => state });
-  await controller.updateWorkspace('bot_history', alternateWorkspace);
+  await scope.harness.switchWorkspace(alternateWorkspace, { conversationKey: 'direct:one' });
   finishRead({ events: [], hasMore: false });
   await rejected;
   assert.deepEqual(calls, [{ sessionId: 'history-session', options }]);
@@ -610,12 +610,10 @@ test('a prompt retries in the new workspace when switching after session creatio
         await firstSetGate;
       }
     },
+    async clearSession() { persistedSession = null; },
     async clearSessions() { persistedSession = null; },
   };
   const scope = createBotWorkspaceScope(harness, { botId: 'bot_prompt', workspaces, state });
-  const controller = createWorkspaceAwareController({
-    status() { return { bots: [{ botId: 'bot_prompt' }] }; },
-  }, { workspaces, stateFor: async () => state });
 
   const prompting = askInWorkspaceSession({
     harness: scope.harness,
@@ -624,7 +622,8 @@ test('a prompt retries in the new workspace when switching after session creatio
     text: 'hello',
   });
   await firstSet;
-  await controller.updateWorkspace('bot_prompt', alternateWorkspace);
+  // 切换由这个话题自己发起：它那条还没写完的绑定被作废，重试到新目录。
+  await scope.harness.switchWorkspace(alternateWorkspace, { conversationKey: 'conversation' });
   releaseFirstSet();
 
   const result = await prompting;
@@ -666,14 +665,12 @@ test('a workspace switch lets an already-started reply finish and moves the next
   const state = {
     sessionFor() { return persistedSession; },
     async setSession(_key, sessionId) { persistedSession = sessionId; },
+    async clearSession() { persistedSession = null; },
     async clearSessions() { persistedSession = null; },
   };
   const scope = createBotWorkspaceScope(harness, {
     botId: 'bot_started_prompt', workspaces, state,
   });
-  const controller = createWorkspaceAwareController({
-    status() { return { bots: [{ botId: 'bot_started_prompt' }] }; },
-  }, { workspaces, stateFor: async () => state });
 
   const first = askInWorkspaceSession({
     harness: scope.harness,
@@ -682,7 +679,9 @@ test('a workspace switch lets an already-started reply finish and moves the next
     text: 'first',
   });
   await firstAskStarted;
-  await controller.updateWorkspace('bot_started_prompt', alternateWorkspace);
+  // 已经在跑的回复保留它的结果，但这次切换（由本话题发起）清掉了本话题的绑定，
+  // 所以下一条消息要新建会话（在新目录里）。
+  await scope.harness.switchWorkspace(alternateWorkspace, { conversationKey: 'conversation' });
   assert.equal(workspaces.workspaceFor('bot_started_prompt'), alternateWorkspace);
   releaseFirstAsk();
 
@@ -863,30 +862,35 @@ test('a workspace update for an old incarnation cannot mutate a same-id rebound 
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_update_aba');
-  let markStateRequested;
-  let releaseState;
-  const stateRequested = new Promise((resolveRequested) => { markStateRequested = resolveRequested; });
-  const stateGate = new Promise((resolveState) => { releaseState = resolveState; });
+  // 切换放行需要通知绑定（否则「未绑定机器人只能停在默认目录」会先拒绝）。
+  await workspaces.setNotification('bot_update_aba', { events: { completed: true }, workspaces: [], directories: ['/'] });
+  let markStatusRequested;
+  let releaseStatus;
+  const statusRequested = new Promise((resolveRequested) => { markStatusRequested = resolveRequested; });
+  const statusGate = new Promise((resolveStatus) => { releaseStatus = resolveStatus; });
   let clears = 0;
+  // 旧的竞态窗口是「先 await stateFor 再写」；新实现不再读会话状态，于是把
+  // 窗口挪到管理页本来就有的 status() 读取上：它同样是 setWorkspace 之前的
+  // 一个 await，同-id 重建可以在这个间隙里发生。
   const controller = createWorkspaceAwareController({
-    status() { return { bots: [{ botId: 'bot_update_aba' }] }; },
+    async status() {
+      markStatusRequested();
+      await statusGate;
+      return { bots: [{ botId: 'bot_update_aba' }] };
+    },
   }, {
     workspaces,
-    stateFor: async () => {
-      markStateRequested();
-      await stateGate;
-      return { async clearSessions() { clears += 1; } };
-    },
+    stateFor: async () => ({ async clearSessions() { clears += 1; } }),
   });
 
   const updating = controller.updateWorkspace('bot_update_aba', alternateWorkspace);
-  await stateRequested;
+  await statusRequested;
   await workspaces.retireAfterConfigCommit('bot_update_aba');
   await workspaces.ensure('bot_update_aba', { workspace: defaultWorkspace });
-  releaseState();
+  releaseStatus();
 
   await assert.rejects(updating, { code: 'workspace-bot-not-found' });
-  assert.equal(clears, 0);
+  assert.equal(clears, 0, 'a stale update must not clear any session binding');
   assert.equal(workspaces.has('bot_update_aba'), true);
   assert.equal(workspaces.workspaceFor('bot_update_aba'), defaultWorkspace);
 });
@@ -900,10 +904,13 @@ test('a blocked workspace switch for one bot does not block another bot session'
   let releaseClear;
   const clearStarted = new Promise((resolveClear) => { markClearStarted = resolveClear; });
   const clearGate = new Promise((resolveClear) => { releaseClear = resolveClear; });
+  // 切换路径上现在会 await 的是逐键的 clearSession（clearSessions 只在回滚
+  // 开关 'all' 下才走），所以闸门必须挂在 clearSession 上。
   const stateSlow = {
-    async clearSessions() { markClearStarted(); await clearGate; },
+    async clearSession() { markClearStarted(); await clearGate; },
+    async clearSessions() {},
   };
-  const stateReady = { async clearSessions() {} };
+  const stateReady = { async clearSession() {}, async clearSessions() {} };
   const created = [];
   const harness = {
     async createSession({ workspace }) { created.push(workspace); return 'ready-session'; },
@@ -915,7 +922,7 @@ test('a blocked workspace switch for one bot does not block another bot session'
     botId: 'bot_ready', workspaces, state: stateReady,
   });
 
-  const switching = slow.switchWorkspace(alternateWorkspace);
+  const switching = slow.switchWorkspace(alternateWorkspace, { conversationKey: 'conversation' });
   await clearStarted;
   assert.equal(await ready.createSession(), 'ready-session');
   assert.deepEqual(created, [defaultWorkspace]);
@@ -972,7 +979,9 @@ test('workspace-aware controller decorates status and updates one bot', async (t
   const updated = await controller.updateWorkspace('bot_one', alternateWorkspace);
   assert.equal(updated.bots[0].workspace, alternateWorkspace);
   assert.equal(updated.bots[1].workspace, defaultWorkspace);
-  assert.deepEqual(cleared, ['bot_one']);
+  // 管理页改目录没有「发起话题」：旧语义清空该机器人全部会话绑定，新语义
+  // 一个都不清（连 stateFor 都不再读取），已有话题继续复用原会话。
+  assert.deepEqual(cleared, []);
 
   await assert.rejects(controller.updateWorkspace('missing_bot', alternateWorkspace), {
     code: 'workspace-bot-not-found',

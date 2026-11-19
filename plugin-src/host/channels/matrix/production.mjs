@@ -146,6 +146,9 @@ export async function createProductionController(ctx, config = {}, internals = {
       });
       const workspaceScope = createBotWorkspaceScope(harness, {
         botId, workspaces, state, agentPresetCatalog,
+        // 切换工作区时只影响发起处（默认）还是清空全部绑定（回滚开关）：
+        // bot 配置优先，兜底渠道/全局配置。
+        workspaceSwitchScope: botConfig.workspaceSwitchScope ?? config.workspaceSwitchScope,
       });
       const e2eeMode = String(botConfig?.e2eeMode ?? 'optional').trim().toLowerCase();
       const cryptoStore = e2eeMode === 'off' ? null : await cryptoFor(botId);
@@ -218,6 +221,7 @@ export async function createProductionController(ctx, config = {}, internals = {
     stateFor,
     agentPresetCatalog,
     modelCatalog,
+    workspaceSwitchScope: config.workspaceSwitchScope,
   });
   const supervisor = createSupervisor({
     channel: 'matrix',

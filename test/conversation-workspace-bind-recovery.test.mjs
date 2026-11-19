@@ -85,7 +85,9 @@ for (const changesDefault of [false, true]) {
     if (changesDefault) assert.notEqual(workspaces.generationFor(BOT), oldGeneration);
     else assert.equal(workspaces.generationFor(BOT), oldGeneration);
     assert.equal(state.sessionFor(KEY), null);
-    assert.equal(state.sessionFor(OTHER_KEY), changesDefault ? null : 'session-a');
+    // 发起处（KEY）的映射被清；另一个会话键的映射原地保留——旧语义的「清空
+    // 全部绑定」会把它一起清掉。
+    assert.equal(state.sessionFor(OTHER_KEY), 'session-a');
     assert.equal(await oldHandle.sessionExists(), false);
     assert.equal(await scope.state.setSession(KEY, 'session-b'), false);
     assert.equal(await readFile(join(savedDirectory, 'workspaces.json'), 'utf8'), savedDocument);

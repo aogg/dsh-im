@@ -42,6 +42,11 @@ import {
   validateModelSelection,
 } from './model-setting.mjs';
 import { WORKSPACE_SESSION_STALE } from './workspace-session.mjs';
+import { appendWorkspaceEvent, createWorkspaceEventId, workspaceEventLogPath } from './workspace-event-log.mjs';
+import {
+  DEFAULT_WORKSPACE_SWITCH_SCOPE,
+  normalizeWorkspaceSwitchScope,
+} from './workspace-switch-scope.mjs';
 import { configValidationError, withConfigResource } from './config-read-error.mjs';
 import {
   DEFAULT_CONVERSATION_DIRECTORY,
@@ -764,13 +769,28 @@ export class BotWorkspaceStore {
   #dirtyRemovals = new Set();
   #writeQueue = Promise.resolve();
   #botQueues = new Map();
+  // 工作区切换事件日志（一行一条 JSON，见 workspace-event-log.mjs）。路径在
+  // 构造时定死：日志位置不受切换过程中 CWD / 环境变量变化影响。
+  #workspaceEventsPath;
+  #logger;
 
-  constructor(path, { defaultWorkspace = defaultImWorkspace(), ungroupedWorkspace, groupByAgentPreset = false } = {}) {
+  constructor(path, {
+    defaultWorkspace = defaultImWorkspace(),
+    ungroupedWorkspace,
+    groupByAgentPreset = false,
+    workspaceEventsPath = null,
+    logger = null,
+  } = {}) {
     if (typeof path !== 'string' || !path) throw new TypeError('workspace store path is required');
     this.#path = path;
     this.#defaultWorkspace = resolve(defaultWorkspace);
     this.#ungroupedWorkspace = ungroupedWorkspace;
     this.#groupByAgentPreset = groupByAgentPreset === true;
+    this.#workspaceEventsPath = workspaceEventLogPath({
+      path: workspaceEventsPath ?? undefined,
+      storePath: this.#path,
+    });
+    this.#logger = logger;
   }
 
   async load() {
@@ -1404,7 +1424,29 @@ export class BotWorkspaceStore {
     });
   }
 
-  async setWorkspace(botId, value, { clearSessions, incarnation } = {}) {
+  /**
+   * 切换机器人工作目录。
+   *
+   * 会话绑定处置由 `switchScope` / `clearScopes` 决定（见 #transitionSessionBindings）：
+   * - 传了 `switchScope: 'topic'`（默认新行为）时，只有 `clearScopes` 里的会话键
+   *   被清掉；`clearScopes` 为空 = 一个都不清（GUI 改目录、启动归位），此时连
+   *   代际都不推进——所有已有绑定保持有效，各自继续在原目录里聊；
+   * - 传了键时，代际推进，其余绑定通过 `carryRetainedBindings` 原地保留；
+   * - `switchScope: 'all'` = 旧行为（清空该机器人全部会话绑定）；
+   * - 两个新参数都不传 = 老调用方，也走旧行为，行为与改动前逐字节一致。
+   */
+  async setWorkspace(botId, value, {
+    clearSessions,
+    clearSession,
+    clearScopes,
+    carryRetainedBindings,
+    switchScope,
+    source,
+    actorChatId,
+    actorMessageId,
+    onCommitted,
+    incarnation,
+  } = {}) {
     const id = botIdOf(botId);
     if (this.conversationDirectoryFor(id).enabled) throw workspaceManualEditDisabled();
     if (!this.has(id)
@@ -1429,20 +1471,70 @@ export class BotWorkspaceStore {
       }
       if (workspace === this.workspaceFor(id)) return workspace;
       const previous = this.#workspaces[id];
-      // Advance first so a session creation that started before this queued
-      // transition can never be written back after the clear.
-      this.#generations.set(id, this.#freshGeneration());
-      // Clear the old session mapping before publishing the new workspace.
-      // A crash can then lose conversation continuity, but can never pair the
-      // new workspace with sessions created in the old one.
-      await clearSessions?.();
-      this.#workspaces[id] = workspace;
+      const eventId = createWorkspaceEventId();
+      // fromWorkspace / toWorkspace 必须在推进代际之前取值（日志与通知都靠它）。
+      const event = {
+        source,
+        botId: id,
+        fromWorkspace: previous ?? null,
+        toWorkspace: workspace,
+        actorChatId,
+        actorMessageId,
+        eventId,
+      };
+      const mode = this.#switchModeOf({ switchScope, clearScopes });
+      let transition;
       try {
+        transition = await this.#transitionSessionBindings({
+          id,
+          mode,
+          clearKeys: clearScopes,
+          clearSessions,
+          clearSession,
+          carryRetainedBindings,
+          onTransitionStarted: ({ generationBefore, generationAfter, clearKeys }) => (
+            this.#logSwitchEvent('workspace.switch.begin', {
+              ...event,
+              stage: 'clear',
+              generationBefore,
+              generationAfter,
+              clearedKeys: clearKeys,
+              // 保留数量只有 carry 之后才知道，begin 行留空不臆造。
+              retainedCount: null,
+            })
+          ),
+        });
+        this.#workspaces[id] = workspace;
         await this.#persist();
       } catch (error) {
         this.#workspaces[id] = previous;
+        await this.#logSwitchEvent('workspace.switch.rollback', {
+          ...event,
+          stage: 'persist',
+          generationBefore: transition?.generationBefore ?? null,
+          generationAfter: transition?.generationAfter ?? null,
+          clearedKeys: transition?.clearedKeys,
+          retainedCount: transition?.retainedCount,
+        });
         throw error;
       }
+      await this.#logSwitchEvent('workspace.switch.commit', {
+        ...event,
+        stage: 'persist',
+        generationBefore: transition.generationBefore,
+        generationAfter: transition.generationAfter,
+        clearedKeys: transition.clearedKeys,
+        retainedCount: transition.retainedCount,
+      });
+      this.#notifyCommitted(onCommitted, {
+        botId: id,
+        fromWorkspace: previous ?? null,
+        toWorkspace: workspace,
+        switchScope: transition.mode,
+        clearedKeys: transition.clearedKeys,
+        retainedCount: transition.retainedCount,
+        eventId,
+      });
       return workspace;
     });
   }
@@ -1450,12 +1542,23 @@ export class BotWorkspaceStore {
   /**
    * 启动时的工作区归位（门禁自愈）：未绑定通知工作区的机器人固定使用默认
    * IM 工作区（默认即 $DSH_HOME/im；渠道显式配置 workspace 时以配置为准）。
-   * 历史记录漂移到其他目录时，这里把记录拉回默认目录并清空旧工作区的会话
-   * 绑定——否则重启后旧绑定会把新回合继续带去旧目录。已绑定通知工作区的
-   * 机器人不受影响；已在默认目录时是 no-op。返回 { from, to } 表示发生了
-   * 归位，null 表示无需调整。
+   * 历史记录漂移到其他目录时，这里把记录拉回默认目录。
+   *
+   * 归位没有「发起话题」，因此按新语义**不清任何已有绑定、也不推进代际**：
+   * 代际原地不动 → scope 里所有会话句柄照旧有效（不会做废会话、不会让老话题
+   * 的下一条消息新建会话），绑定原地保留，只有「下次新建会话」才落到归位后的
+   * 目录（每次归位都写事件日志，代际前后相等即表示没有绑定被作废）。想把旧
+   * 行为整回来时用 `switchScope: 'all'`（回滚开关），行为与改动前一致。已绑定
+   * 通知工作区的机器人不受影响；已在默认目录时是 no-op。返回 { from, to } 表示
+   * 发生了归位，null 表示无需调整。
    */
-  async constrainBotWorkspace(botId, { clearSessions } = {}) {
+  async constrainBotWorkspace(botId, {
+    clearSessions,
+    clearSession,
+    carryRetainedBindings,
+    switchScope,
+    source = 'startup:constrain',
+  } = {}) {
     const id = botIdOf(botId);
     const locked = resolve(this.#defaultWorkspace);
     return this.#enqueue(id, async () => {
@@ -1463,16 +1566,57 @@ export class BotWorkspaceStore {
       if (this.hasNotificationBinding(id)) return null;
       if (await sameWorkspacePath(this.workspaceFor(id), locked)) return null;
       const previous = this.#workspaces[id];
-      // 与 setWorkspace 相同的顺序：先推进代际再清绑定，最后落盘。
-      this.#generations.set(id, this.#freshGeneration());
-      await clearSessions?.();
-      this.#workspaces[id] = locked;
+      const eventId = createWorkspaceEventId();
+      const event = {
+        source,
+        botId: id,
+        fromWorkspace: previous ?? null,
+        toWorkspace: locked,
+        eventId,
+      };
+      const mode = this.#switchModeOf({ switchScope, clearScopes: [] });
+      let transition;
       try {
+        transition = await this.#transitionSessionBindings({
+          id,
+          mode,
+          clearKeys: [],
+          clearSessions,
+          clearSession,
+          carryRetainedBindings,
+          onTransitionStarted: ({ generationBefore, generationAfter, clearKeys }) => (
+            this.#logSwitchEvent('workspace.switch.begin', {
+              ...event,
+              stage: 'constrain',
+              generationBefore,
+              generationAfter,
+              clearedKeys: clearKeys,
+              retainedCount: null,
+            })
+          ),
+        });
+        this.#workspaces[id] = locked;
         await this.#persist();
       } catch (error) {
         this.#workspaces[id] = previous;
+        await this.#logSwitchEvent('workspace.switch.rollback', {
+          ...event,
+          stage: 'constrain',
+          generationBefore: transition?.generationBefore ?? null,
+          generationAfter: transition?.generationAfter ?? null,
+          clearedKeys: transition?.clearedKeys,
+          retainedCount: transition?.retainedCount,
+        });
         throw error;
       }
+      await this.#logSwitchEvent('workspace.switch.commit', {
+        ...event,
+        stage: 'constrain',
+        generationBefore: transition.generationBefore,
+        generationAfter: transition.generationAfter,
+        clearedKeys: transition.clearedKeys,
+        retainedCount: transition.retainedCount,
+      });
       return { from: previous, to: locked };
     });
   }
@@ -1724,6 +1868,9 @@ export class BotWorkspaceStore {
     token,
     clearSession,
     sessionMatchesWorkspace,
+    source = 'command:/conv',
+    actorChatId,
+    actorMessageId,
     incarnation,
   } = {}) {
     const id = botIdOf(botId);
@@ -1788,6 +1935,25 @@ export class BotWorkspaceStore {
           return overrides;
         })()
         : { ...previousOverrides, [key]: workspace };
+      // /conv 有意只影响当前对话：它只清这一个话题/私聊的会话键
+      // （clearSession 自带 key），从不碰其它话题的绑定——因此这里不需要
+      // setWorkspace 那套 carry/保留机制，也不会推进机器人级代际。
+      const eventId = createWorkspaceEventId();
+      const event = {
+        source,
+        botId: id,
+        fromWorkspace: this.conversationWorkspaceFor(id, key),
+        toWorkspace: workspace ?? this.workspaceFor(id),
+        actorChatId,
+        actorMessageId,
+        eventId,
+        generationBefore: this.generationFor(id),
+        generationAfter: this.generationFor(id),
+        clearedKeys: [key],
+        // /conv 不动机器人级绑定，保留数量对它无意义，留空而不是造数。
+        retainedCount: null,
+      };
+      await this.#logSwitchEvent('workspace.switch.begin', { ...event, stage: 'conversation' });
       await clearSession?.();
       assertCurrentSwitch();
       if (Object.keys(next).length > 0) this.#conversationWorkspaces[id] = next;
@@ -1806,8 +1972,10 @@ export class BotWorkspaceStore {
         } else {
           delete this.#conversationWorkspaces[id];
         }
+        await this.#logSwitchEvent('workspace.switch.rollback', { ...event, stage: 'conversation' });
         throw error;
       }
+      await this.#logSwitchEvent('workspace.switch.commit', { ...event, stage: 'conversation' });
       return this.conversationWorkspaceFor(id, key);
     });
   }
@@ -1817,6 +1985,12 @@ export class BotWorkspaceStore {
     sessionId,
     clearSessions,
     clearSession,
+    clearScopes,
+    carryRetainedBindings,
+    switchScope,
+    source = 'command:/session',
+    actorChatId,
+    actorMessageId,
     setSession,
     onConversationGeneration,
     incarnation,
@@ -1889,6 +2063,9 @@ export class BotWorkspaceStore {
         };
       }
       const sameWorkspace = await sameWorkspacePath(workspace, this.workspaceFor(id));
+      const botWorkspaceBefore = this.#workspaces[id];
+      // 跨目录采纳（!sameWorkspace）时的绑定处置结果；返回值要带出去给回执用。
+      let transition = null;
       const previousOverrides = this.#conversationWorkspaces[id];
       const override = previousOverrides?.[conversationKey];
       const clearsOverride = override !== undefined && !(await sameWorkspacePath(workspace, override));
@@ -1897,7 +2074,17 @@ export class BotWorkspaceStore {
         if (sameWorkspace && typeof clearSession !== 'function') {
           throw new TypeError('clearSession is required to reconcile a conversation workspace');
         }
-        const previous = this.#workspaces[id];
+        const previous = botWorkspaceBefore;
+        const eventId = createWorkspaceEventId();
+        const event = {
+          source,
+          botId: id,
+          fromWorkspace: previous ?? null,
+          toWorkspace: workspace,
+          actorChatId,
+          actorMessageId,
+          eventId,
+        };
         if (clearsOverride) {
           // /session keeps its bot-default semantics, but cannot leave this
           // conversation pinned to a different cwd from the adopted Session.
@@ -1905,9 +2092,28 @@ export class BotWorkspaceStore {
           conversationGeneration = this.publishConversationWorkspaceSwitch(id, conversationKey);
           onConversationGeneration?.(conversationGeneration);
         }
+        assertConversationCurrent();
         if (!sameWorkspace) {
-          this.#generations.set(id, this.#freshGeneration());
-          await clearSessions();
+          // 跨目录采纳 /session：采纳会话本身要换 bot 默认目录，但会话绑定
+          // 仍按「只影响发起处」处理——只清本话题，其余绑定原地保留。
+          transition = await this.#transitionSessionBindings({
+            id,
+            mode: this.#switchModeOf({ switchScope, clearScopes: [conversationKey] }),
+            clearKeys: clearScopes ?? [conversationKey],
+            clearSessions,
+            clearSession,
+            carryRetainedBindings,
+            onTransitionStarted: ({ generationBefore, generationAfter, clearKeys }) => (
+              this.#logSwitchEvent('workspace.switch.begin', {
+                ...event,
+                stage: 'adopt',
+                generationBefore,
+                generationAfter,
+                clearedKeys: clearKeys,
+                retainedCount: null,
+              })
+            ),
+          });
         } else {
           await clearSession(conversationKey);
         }
@@ -1927,7 +2133,27 @@ export class BotWorkspaceStore {
           // transition whose durable outcome is unknown.
           this.#workspaces[id] = previous;
           if (clearsOverride) this.#conversationWorkspaces[id] = previousOverrides;
+          if (transition) {
+            await this.#logSwitchEvent('workspace.switch.rollback', {
+              ...event,
+              stage: 'adopt',
+              generationBefore: transition.generationBefore,
+              generationAfter: transition.generationAfter,
+              clearedKeys: transition.clearedKeys,
+              retainedCount: transition.retainedCount,
+            });
+          }
           throw error;
+        }
+        if (transition) {
+          await this.#logSwitchEvent('workspace.switch.commit', {
+            ...event,
+            stage: 'adopt',
+            generationBefore: transition.generationBefore,
+            generationAfter: transition.generationAfter,
+            clearedKeys: transition.clearedKeys,
+            retainedCount: transition.retainedCount,
+          });
         }
       }
 
@@ -1941,20 +2167,49 @@ export class BotWorkspaceStore {
         sessionId,
         generation: this.#generations.get(id),
         conversationGeneration,
+        // 采纳的会话落在另一个目录时 bot 默认目录也跟着换了：回执据此补上
+        // 「影响范围仅本话题 / 下一条消息新建会话」的说明。
+        botWorkspaceChanged: !sameWorkspace,
+        previousWorkspace: botWorkspaceBefore ?? null,
+        switchScope: transition?.mode ?? null,
+        clearedKeys: transition?.clearedKeys ?? null,
       };
     });
   }
 
-  async invalidateSessions(botId, { clearSessions } = {}) {
+  /**
+   * 显式作废该机器人的全部会话绑定（不是工作区切换）：这里清空是语义本身，
+   * 因此保留旧行为，只补一条事件日志说明「不是切换清掉的」。
+   */
+  async invalidateSessions(botId, { clearSessions, source = 'invalidate:sessions' } = {}) {
     const id = botIdOf(botId);
     return this.#enqueue(id, async () => {
+      const generationBefore = this.generationFor(id);
       this.#generations.set(id, this.#freshGeneration());
       await clearSessions?.();
+      await this.#logSwitchEvent('workspace.switch.commit', {
+        source,
+        stage: 'invalidate',
+        botId: id,
+        fromWorkspace: this.#workspaces[id] ?? null,
+        toWorkspace: this.#workspaces[id] ?? null,
+        generationBefore,
+        generationAfter: this.generationFor(id),
+        clearedKeys: ['*'],
+        retainedCount: 0,
+        eventId: createWorkspaceEventId(),
+      });
     });
   }
 
-  /** Fence one lifecycle and return the opaque token required to abort/finish it. */
-  async beginRemoval(botId, { clearSessions } = {}) {
+  /**
+   * Fence one lifecycle and return the opaque token required to abort/finish it.
+   *
+   * 删除机器人时清空它的全部会话绑定是语义本身（机器人已不存在），所以这里
+   * 保持旧行为，只记录一条事件日志：事后排查「某话题为什么变新会话」时，
+   * 必须能把「机器人被删除 → 绑定被清」和「切换把别人的绑定清了」区分开。
+   */
+  async beginRemoval(botId, { clearSessions, source = 'bot:remove' } = {}) {
     const id = botIdOf(botId);
     return this.#enqueue(id, async () => {
       const existing = this.#removals.get(id);
@@ -1965,6 +2220,7 @@ export class BotWorkspaceStore {
         botId: id,
         incarnation: this.incarnationFor(id),
       });
+      const generationBefore = this.generationFor(id);
       this.#generations.set(id, this.#freshGeneration());
       try {
         await clearSessions?.();
@@ -1972,6 +2228,18 @@ export class BotWorkspaceStore {
         if (this.#removals.get(id) === transaction) this.#removals.delete(id);
         throw error;
       }
+      await this.#logSwitchEvent('workspace.switch.commit', {
+        source,
+        stage: 'remove',
+        botId: id,
+        fromWorkspace: this.#workspaces[id] ?? null,
+        toWorkspace: null,
+        generationBefore,
+        generationAfter: this.generationFor(id),
+        clearedKeys: ['*'],
+        retainedCount: 0,
+        eventId: createWorkspaceEventId(),
+      });
       return transaction;
     });
   }
@@ -2096,6 +2364,123 @@ export class BotWorkspaceStore {
     const generation = this.#nextConversationGeneration;
     this.#nextConversationGeneration += 1;
     return generation;
+  }
+
+  /**
+   * 切换工作区时对「已登记会话绑定」的处置，是「切换只影响发起处」这条语义的
+   * 核心动作，必须在 #persist 之前完成。按「本次有没有键要清」分两条路：
+   *
+   * A. 一个键都不用清（mode='topic' 且 clearKeys 为空——GUI 改目录、启动归位
+   *    这类没有「发起话题」的切换）：**完全不动代际**，不推进、不 carry，直接
+   *    返回 generationBefore === generationAfter 的结果。理由：没有要失效的键
+   *    = 没有任何会话需要作废；代际只用来让「切换前解析出来的句柄」失效
+   *    （见 scope 里 sessionExists 的 isCurrentSession 代理），而这里一个绑定
+   *    都不该失效。推进代际只会让该机器人所有已有绑定「无故失效」——scope 的
+   *    sessionExists / sessionFor 一律按 entry.generation !== 当前代际 判过期，
+   *    于是每条老话题的下一条消息都新建会话，换个机制重演「切一个地方、别的
+   *    全变新会话」的 bug，与「只影响发起处」冲突。begin/commit 事件照写，
+   *    两个代际字段相等，日志消费方据此区分「无绑定受影响」与「没发生切换」。
+   *
+   * B. 有键要清：走原来的三步——
+   *   1. 先推进代际——代际一变，任何在本次切换之前解析出来的会话句柄都自动失效，
+   *      排队中的旧写入无法把旧目录的会话写回新目录；
+   *   2. 再把「不受影响」的绑定原地重戳到新代际（carryRetainedBindings）：否则
+   *      代际一变它们的绑定就等同被清掉——这正是旧实现「切一个话题、别的全变
+   *      新会话」的根因；
+   *   3. 最后只清掉发起处的那几个 key（mode='topic'），或清空全部绑定
+   *      （mode='all'，旧行为，由回滚开关打开）。
+   *
+   * 回滚语义（与调用方的 workspace 回滚配套）：只有 #workspaces 记录会回滚；
+   * 代际不回退、已重戳的保留绑定不回退——「代际已推进」是防止旧会话写回的
+   * 唯一保证，而保留绑定本来就应该继续有效。发起处被清掉的绑定同样不回滚
+   * （旧行为也是如此：清理完成但落盘失败时只回滚 workspace）。
+   *
+   * `onTransitionStarted` 只在「切换真的开始了」这一刻通知一次（无论代际变没变），
+   * 名字是中性的：A 分支里代际并没有推进，叫 onGenerationAdvanced 会误导。
+   */
+  async #transitionSessionBindings({
+    id,
+    mode,
+    clearKeys,
+    clearSessions,
+    clearSession,
+    carryRetainedBindings,
+    onTransitionStarted,
+  }) {
+    const generationBefore = this.generationFor(id);
+    const keys = [...new Set((clearKeys ?? []).filter((key) => typeof key === 'string' && key))];
+    if (mode !== 'all' && keys.length === 0) {
+      // 无键要清：代际原地不动（generationAfter === generationBefore），绑定全部
+      // 继续有效，下一条消息仍然复用原会话。保留数量填 null 而不是 0：0 会被
+      // 读成「全都清掉了」，而这里实际是「本次切换没触碰任何绑定」；代际未变
+      // 也就不需要统计谁被保留（人人都是原样保留），故不再回调 carry。
+      await onTransitionStarted?.({
+        generationBefore, generationAfter: generationBefore, mode, clearKeys: [],
+      });
+      return {
+        mode,
+        generationBefore,
+        generationAfter: generationBefore,
+        clearedKeys: [],
+        retainedCount: null,
+      };
+    }
+    // 有键要清：先推进代际，和旧实现同一顺序与理由（见 setWorkspace 的原注释）。
+    this.#generations.set(id, this.#freshGeneration());
+    const generationAfter = this.generationFor(id);
+    // begin 事件在「代际已推进、绑定尚未动」这一刻写：既拿到切换前后两个代际，
+    // 又能证明切换真的开始了（而不是只在落盘阶段失败）。
+    await onTransitionStarted?.({
+      generationBefore, generationAfter, mode,
+      clearKeys: mode === 'all' ? ['*'] : keys,
+    });
+    if (mode === 'all') {
+      await clearSessions?.();
+      return {
+        mode, generationBefore, generationAfter, clearedKeys: ['*'], retainedCount: 0,
+      };
+    }
+    const carried = await carryRetainedBindings?.({ generation: generationAfter, clearedKeys: keys });
+    for (const key of keys) {
+      await clearSession?.(key);
+    }
+    return {
+      mode,
+      generationBefore,
+      generationAfter,
+      clearedKeys: keys,
+      retainedCount: Number.isSafeInteger(carried?.retainedCount) ? carried.retainedCount : null,
+    };
+  }
+
+  /**
+   * 解析这次切换的处置模式。两个新参数都没传 = 老调用方，保持旧行为（清空
+   * 全部绑定），这样仓库外的调用方与既有测试不受影响。
+   */
+  #switchModeOf({ switchScope, clearScopes } = {}) {
+    if (switchScope === undefined && clearScopes === undefined) return 'all';
+    return normalizeWorkspaceSwitchScope(switchScope ?? DEFAULT_WORKSPACE_SWITCH_SCOPE);
+  }
+
+  /** 一行一条的工作区切换事件日志（写失败只 warn，见 workspace-event-log.mjs）。 */
+  async #logSwitchEvent(event, entry) {
+    await appendWorkspaceEvent({ event, ...entry }, {
+      path: this.#workspaceEventsPath,
+      logger: this.#logger,
+    });
+  }
+
+  /** 事件回调属于旁路通知：失败只记录，绝不影响已经提交的切换。 */
+  #notifyCommitted(onCommitted, summary) {
+    if (typeof onCommitted !== 'function') return;
+    try {
+      onCommitted(summary);
+    } catch (error) {
+      const warn = typeof this.#logger?.warn === 'function'
+        ? this.#logger.warn.bind(this.#logger)
+        : console.warn;
+      warn(`[dsh-im] workspace switch listener failed for bot ${summary?.botId ?? 'unknown'}: ${error?.message ?? error}`);
+    }
   }
 
   #removalDetailsFor(transaction) {
@@ -2397,10 +2782,13 @@ export function observeBotWorkspaceRemovals(
 
 export function createBotWorkspaceScope(
   harness,
-  { botId, workspaces, state, agentPresetCatalog, dsBot } = {},
+  { botId, workspaces, state, agentPresetCatalog, dsBot, workspaceSwitchScope } = {},
 ) {
   if (!harness || !workspaces || !state) throw new TypeError('harness, workspaces, and state are required');
   const incarnation = workspaces.incarnationFor(botId);
+  // 切换工作区时「只影响发起处」还是「清空全部」（回滚开关）。默认新行为；
+  // 值由调用方按「bot 配置 > 渠道/全局配置 > 默认」解析后传进来。
+  const switchScope = normalizeWorkspaceSwitchScope(workspaceSwitchScope);
   const isCurrentScope = () => workspaces.has(botId)
     && workspaces.incarnationFor(botId) === incarnation;
   // 该机器人的「可选模型列表」；未配置为 null。过期的 scope 一律视为未配置：
@@ -2496,6 +2884,45 @@ export function createBotWorkspaceScope(
       && ((entry.generation !== undefined && entry.generation !== workspaces.generationFor(botId))
         || (entry.conversationKey === conversationKey
           && conversationGenerationIsStale(conversationKey, entry.conversationGeneration)));
+  }
+
+  /**
+   * 把「不受本次切换影响」的会话绑定原地重戳到新代际——这是「其他话题保留
+   * 原目录」真正落地的动作（store 侧的 #transitionSessionBindings 在推进代际
+   * 之后、清掉发起处之前调用它）。
+   *
+   * 为什么必须重戳：scope 的会话句柄按 (sessionId → {generation, ...}) 记账，
+   * `sessionExists` / `sessionFor` 只要发现 entry.generation 和机器人当前代际
+   * 不一致就判定为过期——不重戳的话，代际一推进，所有绑定都等同被清掉，
+   * 「保留」就只是一句空话。
+   *
+   * 判定为保留的绑定只重戳 generation / conversationGeneration / conversationKey
+   * 这三个记账字段：保留的是「这个会话句柄对这条对话仍然有效」，而不是复制一份
+   * 目录归属——store 里根本没有 per-binding 的 workspace 字段可写，绑定的目录
+   * 由它指向的会话自己决定。
+   *
+   * 只动内存：绑定的持久形态（state.sessions: key → sessionId）一个字都不改，
+   * 因此不需要新增 state 白名单字段，也就没有「下次 persist 丢字段」的风险。
+   */
+  function carryRetainedBindings({ generation, clearedKeys = [] } = {}) {
+    if (!isCurrentScope() || !Number.isSafeInteger(generation)) return { retainedCount: 0 };
+    const snapshot = typeof state.snapshot === 'function' ? state.snapshot() : null;
+    const sessions = snapshot?.sessions;
+    if (!sessions || typeof sessions !== 'object') return { retainedCount: 0 };
+    const cleared = new Set(Array.isArray(clearedKeys) ? clearedKeys : []);
+    let retainedCount = 0;
+    for (const [key, sessionId] of Object.entries(sessions)) {
+      if (cleared.has(key) || typeof sessionId !== 'string' || !sessionId) continue;
+      const entry = sessionGenerations.get(sessionId);
+      sessionGenerations.set(sessionId, {
+        ...(entry ?? {}),
+        generation,
+        conversationKey: entry?.conversationKey ?? key,
+        conversationGeneration: currentConversationGeneration(key),
+      });
+      retainedCount += 1;
+    }
+    return { retainedCount };
   }
 
   /**
@@ -2738,7 +3165,17 @@ export function createBotWorkspaceScope(
         };
       }
       if (property === 'switchWorkspace') {
-        return (workspace) => {
+        // `options` 是本次语义的唯一入口（全部可选，不传 = 旧行为）：
+        //   conversationKey —— 发起切换的话题/私聊；只有它的绑定会被清掉，
+        //                      其余绑定被 carryRetainedBindings 保留；
+        //   clearScopes     —— 显式指定要清的会话键（桥可以在
+        //                      「主界面合成话题键」场景补上 chat 级 scope key），
+        //                      缺省为 [conversationKey]；
+        //   onCommitted     —— 提交成功后的摘要回调（回执文案/事件用）；
+        //   source / actorChatId / actorMessageId —— 事件日志的来源与发起者。
+        // clearScopes 为空数组 = 一个键都不清：这时连代际都不推进（见
+        // #transitionSessionBindings 的 A 分支），所有绑定保持有效。
+        return (workspace, options = {}) => {
           if (workspaces.conversationDirectoryFor(botId).enabled) {
             return Promise.reject(workspaceManualEditDisabled());
           }
@@ -2750,8 +3187,25 @@ export function createBotWorkspaceScope(
             error.code = 'workspace-bot-not-found';
             return Promise.reject(error);
           }
+          const conversationKey = typeof options?.conversationKey === 'string'
+            && options.conversationKey
+            ? options.conversationKey
+            : null;
+          const clearScopes = Array.isArray(options?.clearScopes)
+            ? options.clearScopes
+            : (conversationKey ? [conversationKey] : []);
           return workspaces.setWorkspace(botId, workspace, {
             clearSessions: () => state.clearSessions(),
+            clearSession: (key) => state.clearSession(key),
+            // 没有发起话题的入口（GUI 改目录、启动归位走别的 API）到这里也是
+            // 空数组：不清任何绑定、也不动代际，已有绑定原样保留。
+            clearScopes,
+            carryRetainedBindings,
+            switchScope,
+            source: options?.source,
+            actorChatId: options?.actorChatId,
+            actorMessageId: options?.actorMessageId,
+            onCommitted: options?.onCommitted,
             incarnation,
           });
         };
@@ -2918,7 +3372,7 @@ export function createBotWorkspaceScope(
         };
       }
       if (property === 'bindWorkspaceSession') {
-        return async (conversationKey, sessionId) => {
+        return async (conversationKey, sessionId, options = {}) => {
           assertNoDsBinding(conversationKey);
           if (typeof conversationKey !== 'string' || !conversationKey
             || typeof sessionId !== 'string' || !sessionId) {
@@ -2971,6 +3425,17 @@ export function createBotWorkspaceScope(
             sessionId,
             clearSessions: () => state.clearSessions(),
             clearSession: (key) => state.clearSession(key),
+            // 跨目录采纳 /session：同样只清发起处的绑定，其余保留；桥可以把
+            // 「私聊主界面合成出来的 managed 话题键 + chat 级 scope key」一起
+            // 传进来，缺省只清本话题。
+            clearScopes: Array.isArray(options?.clearScopes)
+              ? options.clearScopes
+              : [conversationKey],
+            carryRetainedBindings,
+            switchScope,
+            source: options?.source,
+            actorChatId: options?.actorChatId,
+            actorMessageId: options?.actorMessageId,
             setSession: (key, selectedSessionId) => state.setSession(key, selectedSessionId),
             onConversationGeneration: (generation) => maskConversationSwitch(conversationKey, generation),
             incarnation,
@@ -3000,6 +3465,10 @@ export function createBotWorkspaceScope(
             ...adopted,
             workspace: bound.workspace,
             sessionId: bound.sessionId,
+            botWorkspaceChanged: bound.botWorkspaceChanged === true,
+            previousWorkspace: bound.previousWorkspace ?? null,
+            switchScope: bound.switchScope ?? null,
+            clearedKeys: bound.clearedKeys ?? null,
           };
         };
       }
@@ -3339,11 +3808,15 @@ export function createWorkspaceAwareController(controller, {
   stateFor,
   agentPresetCatalog,
   modelCatalog,
+  workspaceSwitchScope,
   validateAccessPolicyForBot,
 } = {}) {
   if (!controller || !workspaces || typeof stateFor !== 'function') {
     throw new TypeError('controller, workspaces, and stateFor are required');
   }
+  // 管理页的「改工作目录」与命令同一个回滚开关：默认新行为（只影响后续新建
+  // 会话），置 'all' 时退回旧行为（清空该机器人全部会话绑定）。
+  const switchScopeValue = normalizeWorkspaceSwitchScope(workspaceSwitchScope);
   const transitions = new Map();
   const withBotTransition = (botId, operation) => {
     const previous = transitions.get(botId) ?? Promise.resolve();
@@ -3371,9 +3844,16 @@ export function createWorkspaceAwareController(controller, {
         error.code = 'workspace-bot-not-found';
         throw error;
       }
-      const state = await stateFor(botId);
+      // 管理页改机器人工作目录没有「发起话题」：按新语义**不清任何已有绑定、
+      // 也不推进代际**（clearScopes 为空时 #transitionSessionBindings 直接
+      // 早返回，代际前后相等）。因此该机器人所有已有会话句柄继续有效，每条
+      // 老话题的下一条消息仍然复用原会话（在原目录里聊），只有新建会话才用
+      // 新目录。不再需要 stateFor / carryRetainedBindings —— 代际没变，没有
+      // 绑定需要重戳，也就没有「保留数量」要统计。
       await workspaces.setWorkspace(botId, workspace, {
-        clearSessions: () => state.clearSessions(),
+        switchScope: switchScopeValue,
+        clearScopes: [],
+        source: 'gui:bot-workspace',
         incarnation,
       });
       return decorate(await controller.status());
@@ -3634,21 +4114,27 @@ export function createWorkspaceAwareController(controller, {
 
 /**
  * 渠道启动时的批量工作区归位：对每个已配置机器人调用 constrainBotWorkspace，
- * 未绑定通知工作区的机器人被拉回默认 IM 工作区并清空旧会话绑定。逐台容错：
- * 单台失败（磁盘/状态损坏等）只记录日志，不阻断渠道启动，下次启动重试。
- * 返回实际发生归位的 [{ botId, from, to }] 列表。
+ * 未绑定通知工作区的机器人被拉回默认 IM 工作区；默认（topic）不清任何会话
+ * 绑定、也不推进代际，已有会话原样保留，只有新建会话才用归位后的目录。
+ * 逐台容错：单台失败（磁盘/状态损坏等）只记录日志，不阻断渠道启动，下次启动
+ * 重试。返回实际发生归位的 [{ botId, from, to }] 列表。
  */
 export async function constrainConfiguredBotWorkspaces({
   workspaces,
   botIds,
   clearSessionsFor,
+  switchScope,
   logger,
 } = {}) {
   if (!workspaces || typeof workspaces.constrainBotWorkspace !== 'function') return [];
   const moved = [];
   for (const botId of botIds ?? []) {
     try {
+      // 归位没有「发起话题」：默认一个绑定都不清（只影响后续新建会话），
+      // 只有回滚开关置 'all' 时才沿用旧的「清空全部绑定」。
       const result = await workspaces.constrainBotWorkspace(botId, {
+        switchScope,
+        source: 'startup:constrain',
         clearSessions: () => clearSessionsFor?.(botId),
       });
       if (result) {

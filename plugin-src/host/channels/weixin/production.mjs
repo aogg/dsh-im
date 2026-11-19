@@ -177,6 +177,9 @@ export async function createProductionController(ctx, config = {}, internals = {
       const workspaceScope = createBotWorkspaceScope(harness, {
         dsBot: config.deliveryService?.dsBot,
         botId, workspaces, state, agentPresetCatalog,
+        // 切换工作区时只影响发起处（默认）还是清空全部绑定（回滚开关）：
+        // bot 配置优先，兜底渠道/全局配置。
+        workspaceSwitchScope: accountConfig.workspaceSwitchScope ?? config.workspaceSwitchScope,
       });
       return new Runtime({
         diagnostics,
@@ -219,6 +222,7 @@ export async function createProductionController(ctx, config = {}, internals = {
     stateFor,
     agentPresetCatalog,
     modelCatalog,
+    workspaceSwitchScope: config.workspaceSwitchScope,
   });
   const controller = new Proxy(workspaceController, {
     get(target, property) {

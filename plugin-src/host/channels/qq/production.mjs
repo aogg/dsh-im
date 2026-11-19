@@ -91,6 +91,8 @@ export async function createProductionController(ctx, config = {}, internals = {
     workspaces,
     botIds: configuredBots.map((bot) => bot.botId),
     clearSessionsFor: (botId) => stateFor(botId).then((state) => state.clearSessions()),
+    // 归位按新语义不清任何已有绑定（只影响后续新建会话）；旧行为由开关打开。
+    switchScope: config.workspaceSwitchScope,
     logger,
   });
   const commandExecutor = createHarnessCommandExecutor(ctx, internals.commandExecutor);
@@ -135,6 +137,9 @@ export async function createProductionController(ctx, config = {}, internals = {
       const workspaceScope = createBotWorkspaceScope(harness, {
         dsBot: config.deliveryService?.dsBot,
         botId, workspaces, state, agentPresetCatalog,
+        // 切换工作区时只影响发起处（默认）还是清空全部绑定（回滚开关）：
+        // bot 配置优先，兜底渠道/全局配置。
+        workspaceSwitchScope: botConfig.workspaceSwitchScope ?? config.workspaceSwitchScope,
       });
       return new Runtime({
         config: botConfig,
@@ -176,6 +181,7 @@ export async function createProductionController(ctx, config = {}, internals = {
     stateFor,
     agentPresetCatalog,
     modelCatalog,
+    workspaceSwitchScope: config.workspaceSwitchScope,
   });
   const supervisor = createSupervisor({
     controller,

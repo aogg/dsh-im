@@ -64,6 +64,7 @@ async function within(promise, timeoutMs, message) {
 function memoryState(initial = {}) {
   let sessions = { ...initial };
   let clears = 0;
+  const keyClears = [];
   let sets = 0;
   return {
     sessionFor(key) { return sessions[key] ?? null; },
@@ -71,17 +72,25 @@ function memoryState(initial = {}) {
       sets += 1;
       sessions[key] = sessionId;
     },
+    // 「切换只影响发起处」之后，真实 state store 的 clearSession(key) 是切换
+    // 路径上唯一的清除动作；clearSessions（清空全部）只在回滚开关 'all' 下
+    // 才会被调用。假 state 必须同样提供两个方法，否则切换路径会 TypeError。
+    async clearSession(key) {
+      keyClears.push(key);
+      delete sessions[key];
+    },
     async clearSessions() {
       clears += 1;
       sessions = {};
     },
     snapshot() { return { ...sessions }; },
     get clears() { return clears; },
+    get keyClears() { return [...keyClears]; },
     get sets() { return sets; },
   };
 }
 
-test('binding across workspaces clears old mappings, fences the generation, and binds one conversation', async (t) => {
+test('binding across workspaces clears only the adopting conversation, fences the generation, and binds it', async (t) => {
   const { path, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const workspaces = await new BotWorkspaceStore(path, { defaultWorkspace }).load();
   await workspaces.ensure('bot_bind');
@@ -109,11 +118,19 @@ test('binding across workspaces clears old mappings, fences the generation, and 
     workspace: alternateWorkspace,
     title: 'Existing conversation',
     archived: true,
+    // 跨目录采纳顺带换了机器人默认目录：回执靠这四个字段说明「只影响本话题」。
+    botWorkspaceChanged: true,
+    previousWorkspace: defaultWorkspace,
+    switchScope: 'topic',
+    clearedKeys: ['direct:one'],
   });
   assert.equal(workspaces.workspaceFor('bot_bind'), alternateWorkspace);
   assert.notEqual(workspaces.generationFor('bot_bind'), previousGeneration);
-  assert.deepEqual(state.snapshot(), { 'direct:one': 'session-target' });
-  assert.equal(state.clears, 1);
+  // 旧语义把「切换」当成机器人级事件：清空全部映射（group:two 也丢）。
+  // 新语义只清发起处，另一个话题的绑定原地保留、继续在它自己的目录里聊。
+  assert.deepEqual(state.snapshot(), { 'group:two': 'old-two', 'direct:one': 'session-target' });
+  assert.equal(state.clears, 0, 'the rollback switch "all" is the only path that clears every mapping');
+  assert.deepEqual(state.keyClears, ['direct:one']);
   assert.equal(state.sets, 1);
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {
     version: 1,
@@ -409,12 +426,16 @@ test('a workspace switch during adoption wins instead of being overwritten by th
 
   const binding = scope.harness.bindWorkspaceSession('conversation', 'session-target');
   await adoptionStarted.promise;
-  await scope.harness.switchWorkspace(alternateWorkspace);
+  // 只有「在同一个话题里发起的切换」才作废正在进行的采纳；不带发起键的切换
+  // 现在一个绑定都不动（见 #transitionSessionBindings 的无键分支）。
+  await scope.harness.switchWorkspace(alternateWorkspace, { conversationKey: 'conversation' });
   releaseAdoption.resolve();
 
   await assert.rejects(binding, { code: 'workspace-session-stale' });
   assert.equal(workspaces.workspaceFor('bot_adoption_race'), alternateWorkspace);
-  assert.deepEqual(state.snapshot(), {});
+  // 发起处的绑定被清；另一个话题的绑定原地保留（没有 sets 写入，说明既没有
+  // 写回被作废的采纳，也没有动别人）。
+  assert.deepEqual(state.snapshot(), { other: 'session-other' });
   assert.equal(state.sets, 0);
 });
 
@@ -459,6 +480,7 @@ test('a workspace switch cannot interleave between bind persistence and its sess
   const releaseSet = deferred();
   const state = {
     sessionFor(key) { return sessions[key] ?? null; },
+    async clearSession(key) { delete sessions[key]; },
     async clearSessions() { sessions = {}; },
     async setSession(key, sessionId) {
       setStarted.resolve();
@@ -475,18 +497,20 @@ test('a workspace switch cannot interleave between bind persistence and its sess
 
   const binding = scope.harness.bindWorkspaceSession('first', 'session-target');
   await setStarted.promise;
-  const switching = scope.harness.switchWorkspace(thirdWorkspace);
+  // 发起处是 first：切换只作废 first 的那次绑定写入，second 的绑定原地保留。
+  const switching = scope.harness.switchWorkspace(thirdWorkspace, { conversationKey: 'first' });
   await new Promise((resolve) => setImmediate(resolve));
 
   assert.equal(workspaces.workspaceFor('bot_serial'), alternateWorkspace);
-  assert.deepEqual(state.snapshot(), {});
+  assert.deepEqual(state.snapshot(), { second: 'session-other' });
 
   releaseSet.resolve();
   await binding;
   await switching;
 
   assert.equal(workspaces.workspaceFor('bot_serial'), thirdWorkspace);
-  assert.deepEqual(state.snapshot(), {});
+  // 被作废的写入没有落回 first，second 仍保留它原来的绑定。
+  assert.deepEqual(state.snapshot(), { second: 'session-other' });
 });
 
 test('a later workspace generation cannot be reported as the completed binding', async (t) => {
@@ -624,7 +648,10 @@ test('two conversations sharing one Session keep independent generation handles'
     text: 'second prompt',
   });
   await bothExistenceChecksStarted.promise;
-  await scope.harness.switchWorkspace(alternateWorkspace);
+  // 私聊主界面的一次 /ws 会同时清「managed 话题键 + chat 级 scope 键」两个会话
+  // 键（见飞书 #workspaceSwitchClearScopes），这里显式给出这两个键：两个在飞的
+  // 句柄都必须被作废，各自到新目录重建会话。
+  await scope.harness.switchWorkspace(alternateWorkspace, { clearScopes: ['first', 'second'] });
   releaseExistenceChecks.resolve();
 
   const replies = await Promise.all([first, second]);
@@ -673,7 +700,9 @@ test('an old handle stays stale after switching away and rebinding the same Sess
     text: 'old prompt',
   });
   await existenceStarted.promise;
-  await scope.harness.switchWorkspace(alternateWorkspace);
+  // 切换由 first 发起（first 是这次切换的唯一发起处），因此 first 上那个还在
+  // 等 sessionExists 的句柄被作废；没有发起键的切换不再作废任何句柄。
+  await scope.harness.switchWorkspace(alternateWorkspace, { conversationKey: 'first' });
   await scope.harness.bindWorkspaceSession('second', 'session-shared');
   releaseExistence.resolve();
 
@@ -719,7 +748,9 @@ test('a Session created before a switch keeps its original generation provenance
     text: 'prompt',
   });
   await creationStarted.promise;
-  await scope.harness.switchWorkspace(alternateWorkspace);
+  // 切换由这个正在建会话的话题发起：它自己那条在飞的建会话因此失效，重试到
+  // 新目录；别的会话键不受影响（没有发起键的切换不会作废任何句柄）。
+  await scope.harness.switchWorkspace(alternateWorkspace, { conversationKey: 'conversation' });
   releaseCreation.resolve();
 
   assert.deepEqual(await prompting, {
@@ -731,7 +762,7 @@ test('a Session created before a switch keeps its original generation provenance
   assert.deepEqual(state.snapshot(), { conversation: 'session-created-after-switch' });
 });
 
-test('workspace persistence failure leaves old mappings cleared and never writes the target session', async (t) => {
+test('workspace persistence failure leaves the adopting mapping cleared and never writes the target session', async (t) => {
   const { root, defaultWorkspace, alternateWorkspace } = await fixture(t);
   const storeDirectory = join(root, 'store');
   const storePath = join(storeDirectory, 'workspaces.json');
@@ -753,7 +784,10 @@ test('workspace persistence failure leaves old mappings cleared and never writes
 
   assert.equal(workspaces.workspaceFor('bot_persist'), defaultWorkspace);
   assert.notEqual(workspaces.generationFor('bot_persist'), generation);
-  assert.deepEqual(state.snapshot(), {});
+  // 发起处 first 的映射被清、且目标会话没有写回；second 的映射原地保留。
+  assert.deepEqual(state.snapshot(), { second: 'session-other' });
+  assert.deepEqual(state.keyClears, ['first']);
+  assert.equal(state.clears, 0);
   assert.equal(state.sets, 0);
 
   await rm(storeDirectory, { force: true });
@@ -767,6 +801,7 @@ test('session persistence failure keeps the new workspace and does not restore o
   let sessions = { first: 'session-old', second: 'session-other' };
   const state = {
     sessionFor(key) { return sessions[key] ?? null; },
+    async clearSession(key) { delete sessions[key]; },
     async clearSessions() { sessions = {}; },
     async setSession() { throw new Error('state persistence failed'); },
     snapshot() { return { ...sessions }; },
@@ -783,7 +818,8 @@ test('session persistence failure keeps the new workspace and does not restore o
   );
 
   assert.equal(workspaces.workspaceFor('bot_state_failure'), alternateWorkspace);
-  assert.deepEqual(state.snapshot(), {});
+  // 只清发起处 first；second 的映射没有被这次切换动过。
+  assert.deepEqual(state.snapshot(), { second: 'session-other' });
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), {
     version: 1,
     workspaces: { bot_state_failure: alternateWorkspace },

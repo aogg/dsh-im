@@ -25,6 +25,7 @@ import office from './i18n-ru/office.mjs';
 import email from './i18n-ru/email.mjs';
 import queueNotice from './i18n-ru/queue-notice.mjs';
 import failureCard from './i18n-ru/failure-card.mjs';
+import workspaceSwitch from './i18n-ru/workspace-switch.mjs';
 
 export const RU = Object.freeze(Object.assign(
   {},
@@ -49,4 +50,5 @@ export const RU = Object.freeze(Object.assign(
   email,
   queueNotice,
   failureCard,
+  workspaceSwitch,
 ));

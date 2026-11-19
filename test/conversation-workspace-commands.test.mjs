@@ -226,7 +226,9 @@ test('/session ID retains existing cross-workspace bot-default behavior', async 
   assert.match(binding.message, /session-B/u);
   assert.equal(f.state.sessionFor(f.key), 'session-B');
   assert.equal(f.workspaces.workspaceFor(f.botId), f.alternateWorkspace);
-  assert.equal(f.state.sessionFor('group:other'), null);
+  // 跨目录采纳只清「发起处」这一个会话键（旧语义清空该机器人全部绑定，
+  // 于是 group:other 也会被一起清掉）。其他话题继续复用原会话。
+  assert.equal(f.state.sessionFor('group:other'), 'session-A');
   assert.deepEqual(f.listedWorkspaces, []);
 });
 

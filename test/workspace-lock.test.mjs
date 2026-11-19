@@ -86,7 +86,7 @@ test('conversation workspace overrides honour the same lock', async (t) => {
   }), defaultWorkspace, '清除覆盖回落到 bot 默认工作区');
 });
 
-test('constrainBotWorkspace moves a drifted unbound bot back and clears its sessions', async (t) => {
+test('constrainBotWorkspace moves a drifted unbound bot back without clearing its sessions', async (t) => {
   const { root, store, defaultWorkspace, driftedWorkspace } = await fixture(t);
   await store.ensure('bot_drift');
   // 通过解锁路径制造漂移记录，再解绑复现「无绑定但漂移」的历史误配置形态。
@@ -95,12 +95,23 @@ test('constrainBotWorkspace moves a drifted unbound bot back and clears its sess
   await store.setNotification('bot_drift', null);
   assert.equal(store.workspaceFor('bot_drift'), driftedWorkspace);
 
+  const generationBefore = store.generationFor('bot_drift');
   const cleared = [];
+  const clearedKeys = [];
+  let carried = 0;
+  // 启动归位没有「发起话题」：不清任何绑定、不推进代际，只有新建会话才落到
+  // 归位后的目录。carry 也不会被调用——没有要作废的键，没有谁需要重戳。
   const moved = await store.constrainBotWorkspace('bot_drift', {
     clearSessions: () => cleared.push('*'),
+    clearSession: (key) => clearedKeys.push(key),
+    carryRetainedBindings: () => { carried += 1; return { retainedCount: 0 }; },
   });
   assert.deepEqual(moved, { from: driftedWorkspace, to: defaultWorkspace });
-  assert.deepEqual(cleared, ['*']);
+  assert.deepEqual(cleared, [], 'constrain no longer clears every binding');
+  assert.deepEqual(clearedKeys, [], 'constrain has no initiating conversation to clear');
+  assert.equal(carried, 0, 'nothing is invalidated, so nothing needs re-stamping');
+  assert.equal(store.generationFor('bot_drift'), generationBefore,
+    'an unchanged generation keeps every existing session handle valid');
   assert.equal(store.workspaceFor('bot_drift'), defaultWorkspace);
 
   // 归位已落盘：重新加载后记录仍是默认目录。
@@ -116,6 +127,28 @@ test('constrainBotWorkspace moves a drifted unbound bot back and clears its sess
   await store.setNotification('bot_bound', INERT_BINDING);
   assert.equal(await store.constrainBotWorkspace('bot_bound'), null);
   assert.equal(store.workspaceFor('bot_bound'), driftedWorkspace);
+});
+
+test('constrainBotWorkspace keeps the legacy clear-everything behavior under the rollback switch', async (t) => {
+  const { store, defaultWorkspace, driftedWorkspace } = await fixture(t);
+  await store.ensure('bot_drift_legacy');
+  await store.setNotification('bot_drift_legacy', INERT_BINDING);
+  await store.setWorkspace('bot_drift_legacy', driftedWorkspace);
+  await store.setNotification('bot_drift_legacy', null);
+  const generationBefore = store.generationFor('bot_drift_legacy');
+
+  const cleared = [];
+  const moved = await store.constrainBotWorkspace('bot_drift_legacy', {
+    switchScope: 'all',
+    clearSessions: () => cleared.push('*'),
+    clearSession: () => assert.fail('the rollback switch clears every mapping, not one key'),
+  });
+
+  assert.deepEqual(moved, { from: driftedWorkspace, to: defaultWorkspace });
+  assert.deepEqual(cleared, ['*']);
+  assert.notEqual(store.generationFor('bot_drift_legacy'), generationBefore,
+    'the old behavior advances the generation so every old handle is invalidated');
+  assert.equal(store.workspaceFor('bot_drift_legacy'), defaultWorkspace);
 });
 
 test('decorateStatus reports workspaceSwitchAllowed per bot', async (t) => {
@@ -137,7 +170,7 @@ test('workspaceSwitchFailureText maps the lock error for text commands', (t) => 
     '路径类错误保持既有文案分支');
 });
 
-test('constrainConfiguredBotWorkspaces reports moves and tolerates per-bot failures', async (t) => {
+test('constrainConfiguredBotWorkspaces reports moves without touching bindings by default', async (t) => {
   const { store, defaultWorkspace, driftedWorkspace, root } = await fixture(t);
   await store.ensure('bot_ok');
   await store.ensure('bot_skip');
@@ -146,18 +179,44 @@ test('constrainConfiguredBotWorkspaces reports moves and tolerates per-bot failu
   await store.setWorkspace('bot_ok', driftedWorkspace);
   await store.setNotification('bot_ok', null);
 
+  const generationBefore = store.generationFor('bot_ok');
   const warnings = [];
+  const cleared = [];
   const moved = await constrainConfiguredBotWorkspaces({
     workspaces: store,
     botIds: ['bot_ok', 'bot_skip', 'bot_missing'],
+    // 默认（topic）下归位一个绑定都不清：这个回调根本不会被调用。
     clearSessionsFor: (botId) => {
-      if (botId === 'bot_ok') throw new Error('state store down');
+      cleared.push(botId);
       return Promise.resolve();
     },
     logger: { warn: (...args) => warnings.push(args.join(' ')) },
   });
-  // bot_ok 的 clearSessions 抛错：只记日志、本次不归位；bot_skip 无漂移、
-  // bot_missing 不在 store 里，都不出现在清单。
+  // bot_skip 无漂移、bot_missing 不在 store 里，都不出现在清单。
+  assert.deepEqual(moved, [{ botId: 'bot_ok', from: driftedWorkspace, to: defaultWorkspace }]);
+  assert.deepEqual(warnings.filter((line) => line.includes('failed')), []);
+  assert.deepEqual(cleared, [], 'the default scope never calls clearSessions');
+  assert.equal(store.generationFor('bot_ok'), generationBefore);
+  assert.deepEqual(JSON.parse(await readFile(join(root, 'workspaces.json'), 'utf8')).workspaces['bot_ok'], defaultWorkspace);
+});
+
+test('constrainConfiguredBotWorkspaces tolerates per-bot failures and honours the rollback switch', async (t) => {
+  const { store, defaultWorkspace, driftedWorkspace } = await fixture(t);
+  await store.ensure('bot_ok');
+  // 同一个「无绑定但漂移」的历史形态。
+  await store.setNotification('bot_ok', INERT_BINDING);
+  await store.setWorkspace('bot_ok', driftedWorkspace);
+  await store.setNotification('bot_ok', null);
+
+  const warnings = [];
+  // 回滚开关 'all' 会真的调用 clearSessions，这里让它抛错，验证逐台容错。
+  const moved = await constrainConfiguredBotWorkspaces({
+    workspaces: store,
+    botIds: ['bot_ok'],
+    switchScope: 'all',
+    clearSessionsFor: () => { throw new Error('state store down'); },
+    logger: { warn: (...args) => warnings.push(args.join(' ')) },
+  });
   assert.deepEqual(moved, []);
   assert.ok(warnings.some((line) => line.includes('bot_ok workspace constraint failed')),
     'clearSessions 抛错只记日志：' + warnings.join('|'));
@@ -167,9 +226,10 @@ test('constrainConfiguredBotWorkspaces reports moves and tolerates per-bot failu
   const movedAgain = await constrainConfiguredBotWorkspaces({
     workspaces: store,
     botIds: ['bot_ok'],
+    switchScope: 'all',
     clearSessionsFor: () => Promise.resolve(),
     logger: { warn: (...args) => warnings.push(args.join(' ')) },
   });
   assert.deepEqual(movedAgain, [{ botId: 'bot_ok', from: driftedWorkspace, to: defaultWorkspace }]);
-  assert.deepEqual(JSON.parse(await readFile(join(root, 'workspaces.json'), 'utf8')).workspaces['bot_ok'], defaultWorkspace);
+  assert.equal(store.workspaceFor('bot_ok'), defaultWorkspace);
 });
