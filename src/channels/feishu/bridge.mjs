@@ -7358,6 +7358,11 @@ export class FeishuHarnessBridge {
         // Resolved once per turn: the effective workspace name the card header
         // prefixes (undefined = not resolved yet, null = unresolvable).
         workspaceTitle: undefined,
+        // Resolved once per turn: the dsh session id rendered as the top body
+        // line of the card. Same caliber as workspaceTitle above:
+        // undefined = not resolved yet, null = resolution attempted and failed
+        // (a later render retries).
+        sessionId: undefined,
         // Answer-integrity tracking: the version bumps every time the draft
         // is rewritten in memory; `renderedAnswerVersion` records the version
         // covered by the last SUCCESSFUL render. The seal may only skip the
@@ -7504,15 +7509,18 @@ export class FeishuHarnessBridge {
    * their lifecycle is owned by the ask path, not the mirror recovery.
    * lastContent keeps stepStreamCard's raw JSON string (single-encoded).
    */
-  async #persistMirrorState(card, liveBlocks, status, stepCardPanels, controls = null) {
-    const sessionId = card.sessionSyncSessionId;
-    if (!sessionId || typeof this.#state.setMirror !== 'function') return;
+  async #persistMirrorState(card, liveBlocks, status, stepCardPanels, controls = null, sessionId) {
+    const mirrorSessionId = card.sessionSyncSessionId;
+    if (!mirrorSessionId || typeof this.#state.setMirror !== 'function') return;
     await this.#state.setMirror(card.sessionSyncKey, {
-      sessionId, turn: card.sessionSyncTurn, targetId: card.sessionSyncTargetId,
+      sessionId: mirrorSessionId, turn: card.sessionSyncTurn, targetId: card.sessionSyncTargetId,
       chatId: card.chatId,
       cardIds: [...card.cardIds],
       claimedAt: Date.now(),
-      lastContent: stepStreamCard(liveBlocks, { status, stepCardPanels, workspaceTitle: card.workspaceTitle ?? undefined, controls }),
+      // lastContent must stay byte-identical to what #syncStepCardChunks actually
+      // rendered for the live chunk (same sessionId included), or mirror recovery
+      // would patch a stale shape (Issue-326 lesson).
+      lastContent: stepStreamCard(liveBlocks, { status, stepCardPanels, workspaceTitle: card.workspaceTitle ?? undefined, controls, sessionId }),
       blocks: structuredClone(card.blocks), answerStart: card.answerStart, answerEnd: card.answerEnd,
       lastSeq: this.#sessionSyncTurns.get(card.sessionSyncKey)?.lastSeq ?? -1,
       pendingStep: this.#sessionSyncTurns.get(card.sessionSyncKey)?.pendingStep ?? null,
@@ -7520,7 +7528,7 @@ export class FeishuHarnessBridge {
   }
 
   /** Sync only this interaction's cards; earlier interactions remain sealed. */
-  async #syncStepCardChunks(card, chunks, status, stepCardPanels, controls = null) {
+  async #syncStepCardChunks(card, chunks, status, stepCardPanels, controls = null, sessionId) {
     const answerVersion = card.answerVersion ?? 0;
     const activeIds = card.cardIds.slice(card.activeCardStart);
     const groups = chunks.length ? [...chunks] : [[]];
@@ -7538,6 +7546,7 @@ export class FeishuHarnessBridge {
       stepCardPanels,
       workspaceTitle: card.workspaceTitle ?? undefined,
       controls: index === groups.length - 1 ? controls : null,
+      sessionId,
     }));
     for (let index = 0; index < contents.length; index += 1) {
       let id = activeIds[index];
@@ -7600,14 +7609,17 @@ export class FeishuHarnessBridge {
       // drops the name prefix, never the card itself.
       card.workspaceTitle = await this.#stepCardWorkspaceTitle(card.key).catch(() => null);
     }
+    if (card.sessionId === undefined || card.sessionId === null) card.sessionId = card.sessionSyncSessionId ?? this.#state.sessionFor?.(card.key) ?? null;
+    // 会话同步卡直接用 sessionSyncSessionId；普通 IM 卡用会话绑定表 sessionFor(card.key)；
+    // 解析不到保持 null，下次渲染重试（口径同 workspaceTitle：undefined=未解析，null=解析不到）。
     const stepCardPanels = this.#stepCardPanels;
     const controls = this.#stepCardControls(card);
-    const chunks = splitStepStreamCardBlocks(card.blocks, undefined, undefined, stepCardPanels, controls);
+    const chunks = splitStepStreamCardBlocks(card.blocks, undefined, undefined, stepCardPanels, controls, card.sessionId ?? undefined);
     if (!chunks.length && card.messageId === null) return;
     const live = chunks[chunks.length - 1] ?? [];
     try {
-      await this.#syncStepCardChunks(card, chunks, 'running', stepCardPanels, controls);
-      await this.#persistMirrorState(card, live, 'running', stepCardPanels, controls);
+      await this.#syncStepCardChunks(card, chunks, 'running', stepCardPanels, controls, card.sessionId ?? undefined);
+      await this.#persistMirrorState(card, live, 'running', stepCardPanels, controls, card.sessionId ?? undefined);
       card.lastRenderAt = this.#stepPushClock.now();
     } catch (error) {
       card.broken = true;
@@ -7650,12 +7662,15 @@ export class FeishuHarnessBridge {
       this.#writeStepCardAnswer(card, body);
     }
     const stepCardPanels = this.#stepCardPanels;
-    const chunks = splitStepStreamCardBlocks(card.blocks, undefined, undefined, stepCardPanels);
+    // 封存卡（完成/停止/中止）也要带会话行：渲染链已等完，通常早已解析；
+    // 从未成功渲染过的卡在这里兜底解析一次（口径同 #renderStepCardNow）。
+    if (card.sessionId === undefined || card.sessionId === null) card.sessionId = card.sessionSyncSessionId ?? this.#state.sessionFor?.(card.key) ?? null;
+    const chunks = splitStepStreamCardBlocks(card.blocks, undefined, undefined, stepCardPanels, undefined, card.sessionId ?? undefined);
     try {
       if (card.workspaceTitle === undefined) {
         card.workspaceTitle = await this.#stepCardWorkspaceTitle(key).catch(() => null);
       }
-      await this.#syncStepCardChunks(card, chunks, status, stepCardPanels);
+      await this.#syncStepCardChunks(card, chunks, status, stepCardPanels, undefined, card.sessionId ?? undefined);
       return { ok: true, cardIds: card.cardIds };
     } catch (error) {
       // Only trust the streamed draft when the LAST SUCCESSFUL render actually
@@ -7707,8 +7722,10 @@ export class FeishuHarnessBridge {
     if (card.messageId === null) return;
     try {
       const stepCardPanels = this.#stepCardPanels;
-      const chunks = splitStepStreamCardBlocks(card.blocks, undefined, undefined, stepCardPanels);
-      await this.#syncStepCardChunks(card, chunks, 'sealed', stepCardPanels);
+      // 溢出封存卡同样要能识别归属：解析口径同 #renderStepCardNow。
+      if (card.sessionId === undefined || card.sessionId === null) card.sessionId = card.sessionSyncSessionId ?? this.#state.sessionFor?.(card.key) ?? null;
+      const chunks = splitStepStreamCardBlocks(card.blocks, undefined, undefined, stepCardPanels, undefined, card.sessionId ?? undefined);
+      await this.#syncStepCardChunks(card, chunks, 'sealed', stepCardPanels, undefined, card.sessionId ?? undefined);
     } catch (error) {
       this.#logger.warn?.(
         '[dsh-feishu] step streaming card rotate seal failed:',

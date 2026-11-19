@@ -4,6 +4,16 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.43] - 2026-11-19
+
+### Added / 新增
+
+- **飞书「实时过程卡」正文顶部新增「会话：<会话id>」行**，便于和 dsh 侧的会话对照：运行中 / 已完成 / 已停止 / sealed 溢出块（历史溢出卡）四种状态都渲染这一行，且始终位于所有过程块与折叠面板之前；会话 id 尚未解析（undefined）或解析不到（null）时不渲染，下次渲染重试。
+  - `src/channels/feishu/feishu-cards.mjs`：`stepStreamCard(rawBlocks, options)` 新增可选 `sessionId`，为非空字符串时在 `body.elements` 最顶部插入 `{ tag: 'markdown', content: t('会话：{sessionId}', { sessionId }) }`（JSDoc 同步更新）；`splitStepStreamCardBlocks(blocks, limit, maxTables, stepCardPanels, controls, sessionId)` 追加第 6 个位置参数并透传给内部的 stepStreamCard 字节预算估算调用，保证预算估算与真实渲染字节一致。
+  - `src/channels/feishu/bridge.mjs`：`#ensureStepCard` 卡片状态新增 `sessionId: undefined` 字段（口径同 `workspaceTitle`：undefined=未解析，null=解析不到）；`#renderStepCardNow` 在 workspaceTitle 快照处一并解析——会话同步卡直接用 `card.sessionSyncSessionId`，普通 IM 卡用会话绑定表 `sessionFor(card.key)`，解析不到保持 null 下次渲染重试——并把解析结果穿进 `splitStepStreamCardBlocks` / `#syncStepCardChunks` / `#persistMirrorState` 三处，镜像 `lastContent` 与实际渲染内容逐字节一致（Issue-326 同口径教训）；封存路径 `#finishStepCard`（完成/停止/中止）与溢出封存 `#rotateStepCard` 同样兜底解析并穿透，保证所有状态的卡片（含字节预算）都带会话行。
+  - i18n：新增中文键 `'会话：{sessionId}'`（en=`Session: {sessionId}`、ru=`Сессия: {sessionId}`，入 `src/channels/shared/i18n-en/feishu.mjs` 与 `src/channels/shared/i18n-ru/feishu.mjs`，占位符逐字节保留）；`test/channels/shared/i18n-coverage.test.mjs` 全绿。
+  - **The Feishu live task-progress card now shows a top 「Session: <id>」 line in its body for correlation with the dsh session**: rendered on every status (running / completed / stopped / sealed spill chunks), always placed above every process block and panel. The id resolves from the session-sync card's target session, or from the conversation's session binding for plain IM cards, staying null (and retrying on the next render) when unresolvable.
+
 ## [5.8.42] - 2026-11-18
 
 ### Changed / 变更

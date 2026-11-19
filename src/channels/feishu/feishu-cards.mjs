@@ -1557,13 +1557,23 @@ export const STEP_STREAM_CARD_MAX_BYTES = 24_000;
  * card only: `{ kind: 'actions' }` shows the stop / force-prompt button pair,
  * `{ kind: 'prompt' }` swaps the pair for the prompt input form. Terminal and
  * sealed cards never render controls regardless of this option.
+ * `sessionId` renders a top `会话：<id>` markdown line at the very top of the
+ * body (before every process block / panel) whenever a non-empty string is
+ * given; it renders on every status — running, completed, stopped and sealed
+ * spill chunks alike — so overflow history cards stay attributable to their
+ * dsh session.
  */
 
-export function stepStreamCard(rawBlocks, { status = 'running', stepCardPanels, workspaceTitle, controls } = {}) {
+export function stepStreamCard(rawBlocks, { status = 'running', stepCardPanels, workspaceTitle, controls, sessionId } = {}) {
   const running = status === 'running';
   const panels = normalizeFeishuStepCardPanels(stepCardPanels);
   const elements = [];
   const panelElements = [];
+  if (typeof sessionId === 'string' && sessionId !== '') {
+    // 会话归属行置顶（所有过程块/面板之前）：运行/完成/停止/sealed 溢出块都带，
+    // 便于与 dsh 侧会话对照。
+    elements.push({ tag: 'markdown', content: t('会话：{sessionId}', { sessionId }) });
+  }
   for (const block of Array.isArray(rawBlocks) ? rawBlocks : []) {
     if (block?.kind === 'tools' || block?.kind === 'notes') {
       const lines = (Array.isArray(block.lines) ? block.lines : [])
@@ -1850,7 +1860,8 @@ export function splitBlockByTableLimit(block, maxTables = STEP_STREAM_CARD_MAX_T
  * the table count, because a card accepts only a handful of tables no matter
  * how small it is. Every chunk keeps at least one block so progress is never
  * dropped. The caller renders all but the last chunk as `sealed` and the last
- * one live.
+ * one live. `sessionId` participates in the byte budget the same way the real
+ * render does (the top session line costs bytes too).
  */
 export function splitStepStreamCardBlocks(
   blocks,
@@ -1858,6 +1869,7 @@ export function splitStepStreamCardBlocks(
   maxTables = STEP_STREAM_CARD_MAX_TABLES,
   stepCardPanels,
   controls,
+  sessionId,
 ) {
   // A single block can carry more tables than a card accepts — one short answer
   // with six small tables — and splitting only between blocks cannot help. Each
@@ -1871,9 +1883,10 @@ export function splitStepStreamCardBlocks(
   let current = [];
   for (const block of list) {
     // The byte budget renders the running-status card WITH the same interactive
-    // footer the live render will carry, so the size math matches delivery.
+    // footer the live render will carry (and the same top session line), so the
+    // size math matches delivery.
     const tooLarge = Buffer.byteLength(
-      stepStreamCard([...current, block], { stepCardPanels, controls }),
+      stepStreamCard([...current, block], { stepCardPanels, controls, sessionId }),
       'utf8',
     ) > limit;
     const tooManyTables = stepStreamCardTableCount([...current, block]) > maxTables;

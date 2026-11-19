@@ -380,6 +380,7 @@ export default {
   '运行中': 'Running',
   '⚙️ 任务过程': '⚙️ Task progress',
   '⚙️ {name} · 任务过程': '⚙️ {name} · Task progress',
+  '会话：{sessionId}': 'Session: {sessionId}',
   '📋 过程详情': '📋 Process details',
   '🛠️ 工具摘要（{count}）': '🛠️ Tool summary ({count})',
   '💭 思考过程（{count}）': '💭 Thinking ({count})',
