@@ -4,6 +4,33 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.42] - 2026-11-18
+
+### Changed / 变更
+
+- **切换工作区只影响发起切换的那一个话题 / 私聊；其他话题的会话绑定原地保留，各自继续在原目录里对话**（旧行为是把该机器人所有话题的会话绑定一起清空，于是「切一个地方、别的全变新会话」）。`src/channels/shared/bot-workspace-store.mjs`：
+  - `setWorkspace(botId, value, opts)` 新增 `clearScopes` / `clearSession` / `carryRetainedBindings` / `switchScope` / `source` / `actorChatId` / `actorMessageId` / `onCommitted` 等可选参数，把「会话绑定处置」抽成 `#transitionSessionBindings()`：有键要清时**先推进代际**（切换前解析出的会话句柄自动失效，排队中的旧写入写不回新目录），再让 `carryRetainedBindings`（`createBotWorkspaceScope` 内新增）把「不受本次切换影响」的绑定原地重戳到新代际（只动 `generation` / `conversationGeneration` / `conversationKey` 三个记账字段，持久形态 `state.sessions` 一个字都不改），最后只清发起处的 key。`switchScope: 'all'` 走旧的「清空该机器人全部绑定」；两个新参数都不传 = 老调用方，行为与改动前逐字节一致。
+  - **没有发起话题的切换（管理页改目录 / 启动归位）不清任何绑定、也不推进代际**：`gui:bot-workspace`（管理页改机器人工作目录）与 `startup:constrain`（`constrainBotWorkspace` / `constrainConfiguredBotWorkspaces`）传 `clearScopes: []`，`#transitionSessionBindings()` 直接走 A 分支早返回（`generationBefore === generationAfter`，`retainedCount: null`）——所有已有会话句柄继续有效、老话题的下一条消息仍然复用原会话，只有新建会话才用新目录；不再需要 `stateFor` / `carryRetainedBindings`。
+  - `bindWorkspaceSession(conversationKey, sessionId, opts)`：跨目录采纳 Session（`/session`、会话列表卡的「使用该会话」）同样按「只影响发起处」（`clearScopes` 缺省 `[conversationKey]`），返回值新增 `botWorkspaceChanged` / `previousWorkspace` / `switchScope` / `clearedKeys` 供回执使用。
+  - `invalidateSessions()` / `beginRemoval()` 保持「清空全部绑定」的语义（那是作废本身、机器人被删除本身），只补事件日志，便于把「显式作废」与「切换误伤」区分开。
+  - `createBotWorkspaceScope(harness, { …, workspaceSwitchScope })`、`createWorkspaceAwareController({ …, workspaceSwitchScope })`、`constrainConfiguredBotWorkspaces({ …, switchScope })` 接收开关；十个渠道的 `plugin-src/host/channels/*/production.mjs`（feishu / qq / shared 文本桥族 / dingtalk / matrix / slack / wecom / wecom-app / weixin / whatsapp）按「机器人级 `botConfig.workspaceSwitchScope` > 渠道/全局 `config.workspaceSwitchScope`」下发到 scope、管理页 controller 与启动归位。
+
+### Added / 新增
+
+- **回滚开关 `workspaceSwitchScope`**（新增模块 `src/channels/shared/workspace-switch-scope.mjs`）：`'topic'`（默认，新行为：只清发起处）/ `'all'`（旧行为：清空该机器人全部会话绑定）。只认这两个值——缺省、拼写错误、大小写以外的一切值都按 `topic` 处理，避免一个手改坏的配置把「清空全部绑定」这个破坏性行为打开。导出 `DEFAULT_WORKSPACE_SWITCH_SCOPE` / `normalizeWorkspaceSwitchScope()` / `resolveWorkspaceSwitchScope()`（按优先级取第一个有值的配置：机器人级 > 渠道/全局 > 默认）。机器人级配置在 `src/channels/feishu/plugin-config-store.mjs` 归一化，且**只在显式配置时落盘**（既有配置文档的持久化形状不变）；全局配置在 `plugin-src/host/index.mjs` 的 `channelConfig()` 里下发到每个渠道（未配置时不写这个键）。
+- **新增工作区切换事件日志 `workspace-events.jsonl`**（新增模块 `src/channels/shared/workspace-event-log.mjs`）：一行一条 JSON append，用来回答「这次切换到底清了谁的绑定、保留了谁、切前切后是哪个目录」。为什么不走 logger：切换是本插件最容易「把别人的对话弄丢」的操作，事后追责需要按 `botId` / 事件 id 精确 grep，而 logger 会按渠道/机器人前缀各写一遍、还可能被 pretty-print 折成多行。默认落 `<DSH_HOME>/integrations/dsh-im/workspace-events.jsonl`（一份日志看懂所有渠道；测试临时目录/自定义 dataDir 就近写在文档旁边，绝不往真实 DSH_HOME 里写，也可用 `path` / `dshHome` 显式覆盖）。事件 `workspace.switch.begin` / `workspace.switch.commit` / `workspace.switch.rollback`，`stage` 区分 `clear` / `constrain` / `adopt` / `conversation` / `invalidate` / `remove`；字段固定、顺序固定、缺失写 `null`（`event` / `stage` / `source` / `botId` / `fromWorkspace` / `toWorkspace` / `generationBefore` / `generationAfter` / `clearedKeys` / `retainedCount` / `actorChatId` / `actorMessageId` / `eventId` / `time`），事件 id 形如 `WS-XXXXXXXX`；未传 `source` 的调用方额外补一条 `switch.missing-source`（共用同一 `eventId` 与时间戳）把「谁干的」从日志里暴露出来，而不是被静默当成正常切换。写日志永远不影响切换本身：任何写入失败只 warn、绝不向上抛。目录 `0700`、文件 `0600`。
+- **切换成功通知改成四要素文案**：`src/channels/shared/workspace-command.mjs` 新增并导出 `workspaceSwitchNotice(summary, { privateChat })`——①切到哪个目录（`from → to`，无 `from` 时只写 `to`）、②影响范围只有发起处（私聊写「本私聊」，话题写「本话题」）、③其他话题的对话不受影响、继续在各自目录里进行、④发起处下一条消息将新建会话（使用新目录）。只在「只影响发起处」的新语义且本次确实清了绑定（`switchScope === 'topic'` 且 `clearedKeys` 非空）时返回文案；回滚到旧行为（`'all'`）或本次一个绑定都没清时返回 `null`，调用方沿用原回执，保证旧行为下输出逐字节不变。已接入 `/ws`、`/wsnew`、`/session` 三个命令与飞书卡片/菜单入口。
+- i18n：新增 `src/channels/shared/i18n-en/workspace-switch.mjs` 与 `src/channels/shared/i18n-ru/workspace-switch.mjs`（6 个键：本话题 / 本私聊 / 切换头两式 / 影响范围 / 下一条消息新建会话，占位符逐字节保留），并入 `i18n-en.mjs` / `i18n-ru.mjs`。
+
+### Fixed / 修复
+
+- **飞书：私聊主界面切换工作区后「切了没生效」**（`src/channels/feishu/bridge.mjs`）：新增 `#workspaceSwitchClearScopes(key, { threadId, messageId })` 与 `#isPrivateChatKey()`，`/ws`、`/wsnew`、`/session` 的文本命令入口、菜单卡按钮、编号回复、会话列表卡「使用该会话」共用同一份「该清哪些会话键」判定——主界面消息被合成成一个 managed 话题键时，连它的 chat 级 scope key（私聊 `p2p:<openId>`）一起清，否则下一条不 @ 机器人的消息仍在旧目录复用旧会话；话题 thread 里的切换只清本话题；群里的 managed 话题键只清本键（群主界面的共享会话不是这次切换的发起处，清它才是误伤）。卡片按压拿不到原始事件，因此 `originThreadId` / `originMessageId` 只由手里还有原始事件的入口（编号回复）传入，绝不拿卡片自身的消息 id 冒充发起消息。
+
+### Tests / 测试
+
+- 新增 `test/workspace-switch-scope.test.mjs`（15 例）：话题 A 内的切换只清 A、B 继续复用原会话；`clearScopes` 精确清理；切换只动发起机器人的绑定；管理页改目录一个绑定都不清且全部保持可用；启动归位返回 `{from,to}` 但不清绑定、不推进代际；`constrainConfiguredBotWorkspaces` 在回滚开关关闭时保留全部绑定；`'all'` 回滚开关恢复「清空全部」；无新参数的旧 `setWorkspace` 调用形状仍然清空全部映射；只有精确的 `'all'` 才打开破坏性回滚；`workspaceSwitchNotice` 的四要素文案；`/ws` 回执用四要素并在旧行为下回落原文案；一次切换的 begin/commit 两行共用同一个事件 id；没有发起对话的切换记录前后相等的代际与空的 `clearedKeys`；缺 `source` 时额外补 `switch.missing-source`；私聊主界面同时清 scope key 与 managed 话题键。
+- 既有用例按新语义更新：`test/channels/feishu/bridge.test.mjs`、`test/channels/shared/default-workspace-production.test.mjs`、`test/conversation-workspace-bind-recovery.test.mjs`、`test/conversation-workspace-commands.test.mjs`、`test/conversation-workspace-races.test.mjs`、`test/default-workspace.test.mjs`、`test/host-notice-severity.test.mjs`、`test/session-bind-store.test.mjs`、`test/workspace-lock.test.mjs`、`test/workspace.test.mjs`。
+
 ## [5.8.41] - 2026-11-18
 
 ### Added / 新增
