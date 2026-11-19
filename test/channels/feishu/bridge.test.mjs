@@ -11295,6 +11295,46 @@ test('step push streaming_card mode: one process card patched in place, answer s
   assert.equal(streamCalls.length, 0, 'streaming_card mode never uses channel.stream');
 });
 
+test('step push streaming_card mode: the live and sealed cards carry the session id line', async (t) => {
+  const fixture = stateFixture([['p2p:ou_user', 'session-abc']]);
+  const { client, interactiveCreates, patches } = stepCardClient();
+  const ready = deferred();
+  const finish = deferred();
+  let update;
+  const bridge = new FeishuHarnessBridge({
+    client, channel: stepPushChannel(), state: fixture.state, status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_user']), stepPush: true, stepPushMode: 'streaming_card',
+    stepPushClock: stepPushClockFixture().stepPushClock,
+    harness: stepPushHarness(async (_sessionId, _text, options) => {
+      update = options.onUpdate;
+      await update({ type: 'assistant-message', step: 0, text: '正在检查' });
+      ready.resolve();
+      await finish.promise;
+      return '最终结果';
+    }),
+  });
+  t.after(() => finish.resolve());
+  const latest = () => patches.at(-1)?.content ?? interactiveCreates.at(-1);
+  const sessionLine = () => latest()?.body.elements[0];
+  const accepted = bridge.accept(event('om_session_line', '验证会话行'));
+  await ready.promise;
+  await eventually(() => sessionLine()?.content === '会话：session-abc');
+  assert.deepEqual(
+    sessionLine(),
+    { tag: 'markdown', content: '会话：session-abc' },
+    `the live card opens with the session line: elements=${JSON.stringify(sessionLine())}`,
+  );
+  finish.resolve();
+  await accepted;
+  await bridge.waitForIdle();
+  assert.deepEqual(
+    sessionLine(),
+    { tag: 'markdown', content: '会话：session-abc' },
+    `the sealed card keeps the session line: elements=${JSON.stringify(sessionLine())}`,
+  );
+  assert.match(JSON.stringify(latest()), /已完成/, 'the last patch seals the card completed');
+});
+
 test('step push streaming_card mode: a fast single-tool turn still seals the card completed', async () => {
   const fixture = stateFixture();
   const { client, interactiveCreates, patches, text } = stepCardClient();
@@ -13352,7 +13392,11 @@ function numberedStepAnswer(paragraphs) {
 function deliveredStepAnswer(fx) {
   return deliveredCardContents(fx.interactiveCreates, fx.patches, fx.ids)
     .flatMap((raw) => JSON.parse(raw).body.elements)
-    .filter((element) => element.tag === 'markdown' && !/^_(运行中|已完成|已停止)_$/.test(element.content))
+    // 5.8.43 起 live 与 sealed 卡正文顶部都渲染「会话：<id>」markdown 行
+    // （feishu-cards.stepStreamCard sessionId），它不属于答案正文，顺序校验排除。
+    .filter((element) => element.tag === 'markdown'
+      && !/^_(运行中|已完成|已停止)_$/.test(element.content)
+      && !/^会话：/.test(element.content))
     .map((element) => element.content)
     .join('\n\n');
 }

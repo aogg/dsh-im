@@ -126,6 +126,89 @@ test('splitting budgets the interactive footer so chunk math matches the live re
   assert.ok(chunks.every((chunk) => Buffer.byteLength(rendered(chunk)) <= limit));
 });
 
+test('step card renders the session id line as the first element on every status', () => {
+  const blocks = [{ kind: 'notes', lines: ['过程说明'] }, { kind: 'tools', lines: ['工具摘要'] }, { kind: 'message', text: '最终答案' }];
+  const sessionId = 'session-live-1';
+  for (const status of ['running', 'completed', 'stopped', 'sealed']) {
+    const card = JSON.parse(stepStreamCard(blocks, { status, sessionId }));
+    assert.deepEqual(
+      card.body.elements[0],
+      { tag: 'markdown', content: `会话：${sessionId}` },
+      `elements[0] is the session line: status=${status} elements=${JSON.stringify(card.body.elements[0])}`,
+    );
+    const panelIndex = card.body.elements.findIndex((element) => element.tag === 'collapsible_panel');
+    const answerIndex = card.body.elements.findIndex((element) => element.tag === 'markdown' && element.content === '最终答案');
+    assert.ok(panelIndex >= 1, `the session line precedes every tool/thinking panel: status=${status} panelIndex=${panelIndex}`);
+    assert.ok(answerIndex >= 1, `the session line precedes every process block: status=${status} answerIndex=${answerIndex}`);
+  }
+});
+
+test('step card omits the session line without a non-empty session id', () => {
+  const blocks = [{ kind: 'message', text: '过程内容' }];
+  const baseline = stepStreamCard(blocks);
+  for (const sessionId of [undefined, '']) {
+    const card = JSON.parse(stepStreamCard(blocks, { sessionId }));
+    assert.equal(
+      card.body.elements[0].content,
+      '过程内容',
+      `the first element stays the process block: sessionId=${String(sessionId)} elements=${JSON.stringify(card.body.elements[0])}`,
+    );
+    assert.equal(
+      JSON.stringify(card).includes('会话：'),
+      false,
+      `no session line renders: sessionId=${String(sessionId)} card=${JSON.stringify(card).slice(0, 200)}`,
+    );
+    assert.equal(
+      stepStreamCard(blocks, { sessionId }),
+      baseline,
+      `byte-identical to the legacy render: sessionId=${String(sessionId)}`,
+    );
+  }
+  const absentCard = JSON.parse(stepStreamCard(blocks));
+  assert.equal(
+    JSON.stringify(absentCard).includes('会话：'),
+    false,
+    `no session line renders when the option is absent: card=${JSON.stringify(absentCard).slice(0, 200)}`,
+  );
+});
+
+test('splitting includes the session line in the byte budget and renders it on every chunk', () => {
+  const blocks = [{ kind: 'tools', lines: ['first'] }, { kind: 'tools', lines: ['second'] }];
+  const sessionId = 'session-split-1';
+  const limit = Buffer.byteLength(stepStreamCard(blocks, { sessionId }), 'utf8') - 1;
+  const chunks = splitStepStreamCardBlocks(blocks, limit, undefined, undefined, undefined, sessionId);
+  assert.equal(chunks.length, 2, `the session line bytes push the second block over the limit: chunks=${chunks.length}`);
+  assert.deepEqual(chunks.flat(), blocks, `no block is dropped across chunks: flat=${JSON.stringify(chunks.flat())}`);
+  for (const chunk of chunks) {
+    const running = JSON.parse(stepStreamCard(chunk, { sessionId }));
+    const sealed = JSON.parse(stepStreamCard(chunk, { status: 'sealed', sessionId }));
+    assert.deepEqual(
+      running.body.elements[0],
+      { tag: 'markdown', content: `会话：${sessionId}` },
+      `the live render opens with the session line: chunk=${JSON.stringify(chunk)} elements=${JSON.stringify(running.body.elements[0])}`,
+    );
+    assert.deepEqual(
+      sealed.body.elements[0],
+      { tag: 'markdown', content: `会话：${sessionId}` },
+      `the sealed render opens with the session line: chunk=${JSON.stringify(chunk)} elements=${JSON.stringify(sealed.body.elements[0])}`,
+    );
+    assert.ok(
+      Buffer.byteLength(stepStreamCard(chunk, { sessionId }), 'utf8') <= limit,
+      `the running render fits the budget: bytes=${Buffer.byteLength(stepStreamCard(chunk, { sessionId }), 'utf8')} limit=${limit}`,
+    );
+  }
+  // 5 参旧调用（无 sessionId）：切分与 2 参默认调用一致，渲染不带会话行。
+  const legacyTwoArgs = splitStepStreamCardBlocks(blocks, limit);
+  const legacyFiveArgs = splitStepStreamCardBlocks(blocks, limit, undefined, undefined, undefined);
+  assert.deepEqual(legacyFiveArgs, legacyTwoArgs, `the five-argument call keeps the legacy chunking: twoArgs=${JSON.stringify(legacyTwoArgs)} fiveArgs=${JSON.stringify(legacyFiveArgs)}`);
+  assert.equal(legacyTwoArgs.length, 1, `without the session line one chunk fits: chunks=${legacyTwoArgs.length}`);
+  assert.equal(
+    JSON.stringify(stepStreamCard(legacyTwoArgs[0])).includes('会话：'),
+    false,
+    `the legacy render carries no session line: card=${stepStreamCard(legacyTwoArgs[0]).slice(0, 200)}`,
+  );
+});
+
 test('approval cards replace actions with the resolved text and preserve operation details', () => {
   const details = {
     toolName: 'write',
