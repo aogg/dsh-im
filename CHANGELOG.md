@@ -4,6 +4,46 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.45] - 2026-11-20
+
+### Changed / 变更
+
+- **会话事件入口门：只监听机器人创建的会话**。宿主内**所有**会话（Web / 桌面 / 子代理）的每个 `session/event` 原来都会进入重量级监听器，`turn/start` 要做「14 个适配器 × 全部机器人」的扫描并深拷贝配置，`turn/end` 再来一轮——一个 Web 会话跑一回合就付两遍这份成本，而绝大多数事件跟 IM 通知毫无关系。本版本在监听器**第一行**加 O(1) 入口门，短路掉与 IM 无关的会话和「一个事件都没勾」的宿主：
+  - `plugin-src/host/bot-session-gate.mjs`（新增）：进程级「机器人会话门」单例。`registerBotSessionGate()` 由档案安装方登记，`isDefinitelyNotBotSession(sessionId)` 给所有监听器做 O(1) 判定，`whenBotSessionGateReady()` 给启动期批量扫描等档案预加载。**未安装 / 预加载未完成一律放行**（判不了就不优化，绝不误杀）。
+  - `plugin-src/host/bot-session-registry.mjs`：档案改「双视图」——`sessions: Map`（完整档案，列目录/反查来源）与 `botSessions: Set`（只装 sessionId，专供门做 O(1) 命中），两者由同一批写入点（IM rpcId 的 `user/message` 事件 / `delivery-service.rememberConversationSession` / 载入 / 淘汰）维护；载入从「首次访问同步 `readFileSync`」改为**安装即 `readFile` 异步预加载**（首条 IM 消息回调上不再有同步读盘），同步读取保留为一次性兜底（只在异步未就绪且被同步访问器问到才走，并记一条带 `[sync-fallback]` 与 `fs=readFileSync` 字段的 debug）；写盘快照前先 `await` 预加载，避免「还没读进来就先写」覆盖磁盘上的历史条目；`bot-sessions.json` 的 `version: 1` 格式、≤5000 上限、原子 tmp+rename、读失败降级为空全部不变。新增 `isBotSession` / `hasBotSessions` / `isReady` / `whenLoaded`。
+  - `plugin-src/host/workspace-notifier.mjs`：`session/event` 入口门三道判据——① 没有任何机器人勾选**回合级**事件（`completed`/`failed`/`question`/`timeout`）→ 立即 return；② 存在 session-sync 目标 → 放行（该会话可能有镜像通知）；③ `isDefinitelyNotBotSession(id)` → 立即 return。不再构造 Promise、不再 enqueue。
+  - `plugin-src/host/session-sync-coordinator.mjs`：入口门用**进程级 `hasAnySessionSyncTarget()`**（一个目标都没有时后端恒返回空数组），刻意**不用**机器人会话门——session-sync 的语义就是镜像 Web/桌面会话。
+  - `plugin-src/host/ds-bot-question-sync.mjs`：事件类型前置；`user/message` 只在「该会话真有 pending 卡」时才刷新；`turn/end` 在「没有任何 ds-bot 绑定」时直接 return；安装时那张「重启后恢复未答卡片」的首次扫描也加了同一门。
+  - `plugin-src/host/session-title-prefix.mjs`：`isImSession()` = 渠道命名形态（`feishu-…` 等历史 id，导出 `LEGACY_SESSION_ID`）或档案命中；非 IM 会话连 microtask 都不排（原来每个历史会话都要 `snapshotEvents()` 全量拷贝 + 逐事件找 rpcId）。启动期历史回扫分两档：渠道形态会话安装当场排（不能因为等档案把装饰推迟），其余等档案预加载落定再按命中过滤；`whenIdle()` 把这次异步回扫也算进去。
+  - `plugin-src/host/modern-harness-api.mjs`：`#mux.size === 0` 时 `#broadcast` 直接返回（**不生成 rpcId**、不构造帧，rpcId 改惰性 `?? randomUUID()`）；`agent/assistant-stream` 在无订阅者时一步返回，不再为**所有 agent**（含 Web/桌面会话）的每个 chunk 建累积对象与 transient 条目。
+  - `plugin-src/host/injected-context.mjs`：`agent/pre-step` 仍先 `await next()` 并原样透传，拿到决策后先用一次 `includes('<dsh_im')` 判断「这一步有没有注入块可拆」，没有就跳过完整解析（形状不认识的消息保守走原路径）。
+  - `src/channels/shared/group-history-access.mjs` / `semantic/artifact.mjs`：全局 `session/event` 监听加便宜前置——只认回合边界与用户输入事件类型；没有已授权请求 / 没有交付消费者时不做 `activeTurn` 事件数组回扫。
+- **通知判定按「配置代际」缓存，去掉每次深拷贝**。事件通知的判定是 per-(适配器, 机器人, 事件) 的，每个回合要重跑 14 个适配器 × 全部机器人，且每次都要从 store 深拷贝一份配置。本版本改成按配置代际缓存：
+  - `src/channels/shared/bot-workspace-store.mjs`：新增 `revision()`（任何写操作落定后自增，覆盖通知配置/投递目标/工作区绑定/ds-bot 绑定的全部写入口）；`notificationFor()` 不再 `structuredClone`，改为返回**深冻结的同一份视图**（写入时即冻结，要改只能 `setNotification` 整体替换）。
+  - `plugin-src/host/delivery-adapter.mjs`：新增三个只读门 `configRevision()` / `hasSessionSyncTargets()` / `hasDsBotBindings()`。
+  - `plugin-src/host/delivery-service.mjs`：数值化配置代际签名（零分配，混入适配器数量、每台 `revision`、能力位）+ 代际缓存，缓存纯配置输入（机器人列表、配置快照）与整份超时阈值结果；新增 `hasAnyNotificationEvent` / `hasAnySessionSyncTarget` / `hasAnyDsBotBinding` 三个便宜门（同样进缓存）。**只缓存纯配置判定**，依赖活会话状态的 `listTargets` 与「机器人本体兜底」照旧每次现算；适配器不提供代际时整份缓存停用（宁可不缓存也不返回过期判定）。每回合约 27 次适配器扫描降到约 0 次。
+- **deferred 交付的 mux 订阅改为「按需保活」**：`src/channels/shared/deferred-delivery-coordinator.mjs` 原来每个 bot 常开一份事件流订阅，而待交付项只在「前台等待停滞超时被放弃」后才产生。现在启动仍订一次（保持既有启动语义与可观测性），启动后 60 秒复查「一条待交付项都没有就退订」，`trackTimeout` 注册新条目时立刻重订，最后一条处理完（`remove`）当次退订，`close`/abort 退订——空闲宿主最终是零订阅。保留每个 bot 独立信号量、`onReconnect` 重放与 abort 生命周期；飞书后台代理自己的 `watch: false` 特殊路径保持不动。
+- **状态写盘与去重**：`src/channels/shared/conversation-state-store.mjs` 与 `src/channels/feishu/state-store.mjs` 的 `hasSeen()` 由 `Array.includes`（最长 1000 条线性扫）改为 Set 索引（`seenMessageIds` 数组身份变化时重建，淘汰与数组同步删除），**落盘格式一字不变**；`#persist` 增加「同一轮事件循环内合并」（无在途写时立即写、有在途写时排一次尾写被多个等待者共享、`flush()` 立即写），一条入站消息连改 4 处状态的 4 次全量重写降低为 1~2 次。合并点用 `setImmediate` 而**不是 `setTimeout`**：仓库里多个渠道用例用 `t.mock.timers.enable({ apis: ['setTimeout'] })` 把 `setTimeout` 换成需手动 tick 的假定时器，写盘一旦依赖它，被 `await` 的写入在那些用例里永远不会落定（已实测挂死）。
+- **群历史入库移出入站关键路径**：`src/channels/shared/group-history-store.mjs` 的 `capture()` 不再在入站 await 链上做同步 SQLite 事务——群身份从载入时一次 `SELECT` 建好的内存缓存取（写盘时 `INSERT … ON CONFLICT DO NOTHING` 后回读真实 id，兼容外部写入过同一群身份的库），消息/附件/群计时进内存队列，由 `setImmediate` 微批合并成**一次事务**；`query` / `listGroups` / `materialize` / `sweep` / `idle` / `close` 等所有读取与关闭路径先 `flushPendingWrites()`，保证「读到自己刚写的」；写入失败重排最多 3 次，仍失败则丢弃该批并记一条带批次大小与错误码的 error（不静默吞）。新增只读 `writeStats()` 供观测与测试。
+- **定时器治理**：`src/channels/dingtalk/dingtalk-runtime.mjs` 的连接监视从硬编码 1 秒改为 `connectionMonitorMs`（默认 5 秒，可配）——它只维护 status/诊断，重连由 15s 的 TokenConnectionSupervisor 与 SDK 自身负责；`src/channels/imessage/runtime.mjs` 的入站轮询从 2 秒改为 5 秒（`pollIntervalMs` 仍可覆盖）。两者都保持 `unref()`，周期依据写在代码注释里。
+- **Entry gate for session events: only bot-created Sessions are watched.** Every `session/event` of every Session (Web, desktop, subagent) used to enter the heavyweight listeners. A new O(1) gate short-circuits Sessions unrelated to IM and hosts where no bot selected any turn-level event: the bot-session archive now keeps a `Set` view next to its `Map` and preloads asynchronously at install time (no synchronous read on the first inbound message), the workspace notifier / session-sync coordinator / DS Bot question sync / title decorator all return from the first line, the harness event mux no longer accumulates assistant chunks without a subscriber, and `agent/pre-step` skips the injected-block parse when no block marker is present.
+- **Notification decisions cached by a configuration generation**, instead of re-scanning every adapter and bot per turn and deep-cloning their configuration: `notificationFor()` now hands out one frozen view, adapters expose a `configRevision()`, and the delivery service caches pure-configuration decisions (bot lists, config snapshots, timeout thresholds, the three cheap gates) while live-state lookups stay uncached. About 27 adapter scans per turn drop to about 0.
+- **Deferred delivery subscribes to the event mux on demand**: one subscription per bot is dropped after 60 idle seconds with no pending entry and re-created when a background delivery is registered, so an idle host ends up with zero subscriptions. **State-file writes coalesce within one event-loop turn** (`setImmediate`; `setTimeout` would hang any awaited write under the suites that fake timers), `hasSeen()` uses a `Set`, and the group-history archive records inbound messages through an in-memory queue flushed as one transaction (every read path flushes first). DingTalk's connection monitor moves from 1s to 5s (configurable) and iMessage's poll from 2s to 5s, both still `unref()`-ed.
+
+### Behaviour change / 行为变更
+
+- **非机器人会话不再产生工作区事件通知**（含不再为 Web/桌面会话新建「通知聚合话题」）。入口门只放行「机器人会话」或「该会话有 session-sync 目标」，这是「不是机器人创建的会话就不要监听它的执行过程、后续事件也不管」的直接实现。需要恢复某类会话的通知时，给它开一个会话同步目标即可（门会放行）。副作用：`ensureSessionNoticeTopic` 的非 IM 会话话题合成路径在「没有任何 session-sync 目标」的宿主上不再被触发，该能力本身保留。
+- **Workspace event notifications are no longer produced for non-bot Sessions** (including creating a notification aggregation topic for a Web/desktop Session): the entry gate admits a Session only when it is a bot-created Session or it has a session-sync target. Enabling a session-sync target restores notifications for that kind of Session.
+
+### Tests / 测试
+
+- 新增 `test/bot-session-gate.test.mjs`：门与档案一致（命中/未命中双向）、`bot-sessions.json` 落盘格式与 `origin` 不变、异步预加载后不再走同步兜底、三个开关全关时零适配器扫描、非机器人会话零扫描（并用机器人会话做正向对照）、session-sync 有目标时非机器人会话放行、`session/event` 回调同步返回 `undefined`、title-prefix 不对非 IM 会话 `snapshotEvents`、未安装门时保守放行。
+- 新增 `test/host-mux-lazy-stream.test.mjs`：无 mux 订阅时不累积 assistant chunk（历史里不出现 transient 条目）、有订阅时累积并逐个广播、session/event 游标照常记账。
+- 新增 `test/group-history-write-queue.test.mjs`：`capture()` 返回时写入尚未落盘（确实没阻塞调用方）、同一轮 12 条 capture 合并成一次写、不 `await` 也能读到、`close()` 前 flush。
+- 新增 `test/notification-config-cache.test.mjs`：缓存命中不再读 store、配置代际变化立刻生效（含「全部事件关掉后便宜门翻转」）、`notificationFor()` 返回同一份冻结视图。
+- 修改 `test/bot-session-registry.test.mjs`（损坏档案用例把「写坏内容」放到构造之前，因为档案现在构造时就异步预读）、`test/channels/dingtalk/dingtalk-runtime.test.mjs`（连接监视的 mock tick 由 1s 改为 5s）、`test/host-notification-decouple.test.mjs`（用例会话登记进机器人会话档案，保留「渠道挂死不能阻塞通知生命周期」的原意）。
+- 全量 `node --test test/*.test.mjs test/channels/*/*.test.mjs`：5731 项、5729 通过、0 失败、2 跳过（15m01s）。已知环境敏感用例（Telegram 私有传输、飞书 SDK deadline、lark 握手超时、harness 回翻预算）在 base 上同样失败，与本次改动无关。
+
 ## [5.8.44] - 2026-11-20
 
 ### Changed / 变更

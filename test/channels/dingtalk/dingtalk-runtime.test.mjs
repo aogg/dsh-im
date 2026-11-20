@@ -62,15 +62,17 @@ test('runtime clears monitor diagnostics after recovery and a normal stop', asyn
   t.after(() => runtime.stop());
   await runtime.start();
   client.connected = false; client.socket.readyState = 3;
-  t.mock.timers.tick(1_000);
+  // 连接监视周期默认 5s（见 DingtalkRuntime 的 connectionMonitorMs 注释），
+  // 这里必须推进整整一个周期才会触发一次状态采样。
+  t.mock.timers.tick(5_000);
   const first = runtime.status.error;
   assert.equal(first.details.reason, 'unknown');
   assert.equal(first.details.stage, 'connection.poll');
   client.connected = true; client.socket.readyState = 1;
-  t.mock.timers.tick(1_000);
+  t.mock.timers.tick(5_000);
   assert.equal(runtime.status.error, null);
   client.connected = false; client.socket.readyState = 3;
-  t.mock.timers.tick(1_000);
+  t.mock.timers.tick(5_000);
   assert.notEqual(runtime.status.error.details.referenceId, first.details.referenceId);
   await runtime.stop();
   assert.equal(runtime.status.error, null);

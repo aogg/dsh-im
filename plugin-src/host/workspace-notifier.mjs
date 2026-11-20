@@ -15,6 +15,7 @@ import {
 } from '../../src/channels/shared/notification-actions.mjs';
 import { normalizeBindingPath } from '../../src/channels/shared/workspace-binding.mjs';
 import { createNotificationGuard } from './notification-guards.mjs';
+import { isDefinitelyNotBotSession } from './bot-session-gate.mjs';
 import {
   DEFAULT_NOTIFICATION_RESOLVE_TIMEOUT_MS,
   runNotificationProviders,
@@ -2278,9 +2279,34 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
       'integrations', 'dsh-im', 'session-notice-topics.json',
     ),
   });
+  /**
+   * 事件通知的**入口门**（要求：第一行、O(1)、不构造 Promise、不 enqueue）。
+   *
+   * 现状问题：宿主内**所有**会话（Web / 桌面 / 子代理）每个 session 事件都进
+   * notifier，而 turn/start 要做「14 个适配器 × 全部机器人」的扫描 + 配置深拷贝，
+   * turn/end 还要再来一轮。绝大多数事件跟 IM 通知毫无关系。
+   *
+   * 三道判据按代价从低到高排：
+   *   ① 全局：没有任何机器人勾选任何事件通知 → 整条扇出链永远不会有接收者，
+   *      直接 return（读的是带代际缓存的布尔，O(1)）。
+   *   ② 存在 session-sync 目标 → 非 IM 会话也可能有镜像通知，不能按机器人会话
+   *      门过滤，放行（与既有 `targetsFor` 的「同步目标让位」口径一致）。
+   *   ③ 机器人会话门：确定不是机器人会话（档案已就绪且没命中）→ return。
+   * 任何一道判不了（服务没提供方法/档案未安装/预加载未完成）都保守放行，
+   * 保证行为与改造前逐字节一致。
+   */
+  const shouldHandleSession = (sessionId) => {
+    if (typeof deliveryService?.hasAnyNotificationEvent === 'function'
+      && deliveryService.hasAnyNotificationEvent() === false) return false;
+    if (typeof deliveryService?.hasAnySessionSyncTarget === 'function'
+      && deliveryService.hasAnySessionSyncTarget() === true) return true;
+    return !isDefinitelyNotBotSession(sessionId);
+  };
   const disposeEvent = ctx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session);
     if (!sessionId) return;
+    // 入口短路：不是机器人会话就当作与本插件无关，连 Promise 都不排。
+    if (!shouldHandleSession(sessionId)) return;
     const origin = event?.type === 'user/message' ? notifier.inputOrigin(inputScope, event) : 'other';
     void notifier.enqueue(sessionId, session, event, origin);
   }, { global: true });

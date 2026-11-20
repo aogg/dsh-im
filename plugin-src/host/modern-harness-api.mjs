@@ -428,7 +428,17 @@ class ModernHarnessApi {
     };
   }
 
+  /**
+   * 累积一条 assistant 流并把它推给订阅者。
+   *
+   * 没有 mux 订阅者时**一步返回**：不建累积对象、不建 transient 条目、不广播。
+   * 这是本进程内最高频的监听回调（模型每吐一个 chunk 一次，且**所有 agent**
+   * 都会走到这里，包括 Web/桌面会话），无订阅者时它必须接近零成本。历史查询
+   * 只在有订阅者时才可能发生（订阅者才会调 history），所以跳过累积不会让任何
+   * 读方少拿内容：没有订阅的那一刻本来就没人读。
+   */
   #acceptAssistantStream(agent, frame) {
+    if (this.#mux.size === 0) return;
     const sessionId = agent?.session?.id;
     if (typeof sessionId !== 'string' || !frame || typeof frame !== 'object') return;
     if (frame.type === 'start') {
@@ -541,8 +551,17 @@ class ModernHarnessApi {
     return subscription;
   }
 
-  #broadcast(payload, rpcId = randomUUID()) {
-    const frame = { rpcId, payload };
+  /**
+   * 推一帧到所有 mux 订阅者。
+   *
+   * 两条硬约束（每次 session 事件、每个 assistant chunk 都会走到这里）：
+   *   ① 没有订阅者就**什么都不做**——不生成 rpcId、不构造帧。rpcId 改成惰性生成
+   *      就是为了这个：原来每个事件都要一次 randomUUID，哪怕一个 IM 桥都没连。
+   *   ② rpcId 由调用方给定时（交互帧重放/pending 帧）仍按原样带上，只生成缺省值。
+   */
+  #broadcast(payload, rpcId = null) {
+    if (this.#mux.size === 0) return;
+    const frame = { rpcId: rpcId ?? randomUUID(), payload };
     for (const subscription of this.#mux) subscription.push(frame);
   }
 

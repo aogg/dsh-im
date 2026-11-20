@@ -59,12 +59,32 @@ export function installDsBotQuestionSync(ctx, deliveryService, { logger = consol
     }).catch((error) => logger.warn?.('[dsh-im] DS Bot question sync failed:', error?.code ?? error?.name));
     return queue;
   };
+  /**
+   * 入口门（O(1)）：进程里一个 ds-bot 绑定都没有时，DS Bot 提问卡不可能存在，
+   * `refresh()` 的「13 个适配器 listDsBotBindings + dsBot.status()」整轮扫描
+   * 结果必然为空——每个 turn/end 都白跑一次。没有绑定就直接 return。
+   *
+   * 服务不提供判定（旧接线/测试里的假服务）时放行，保持原有行为。
+   */
+  const hasBindings = () => {
+    if (typeof deliveryService?.hasAnyDsBotBinding !== 'function') return true;
+    return deliveryService.hasAnyDsBotBinding() !== false;
+  };
   const dispose = ctx.on('session/event', (session, event) => {
     // Turn completion covers desktop, IM, scheduled and automatic Bot turns.
     // A desktop answer also publishes a user message; retire the old IM pending.
-    if (event?.type === 'turn/end' || (pending.has(session?.id) && event?.type === 'user/message')) {
-      void refresh(session?.id);
+    const type = event?.type;
+    // 便宜前置（同步、无分配）：只有这两种事件与本功能有关。
+    if (type !== 'turn/end' && type !== 'user/message') return;
+    const sessionId = session?.id;
+    // user/message 只有在「这个会话真有 pending 卡」时才可能让旧卡作废；
+    // turn/end 也只在确有 ds-bot 绑定时才值得刷新（没绑定刷新必然什么都不做）。
+    if (type === 'user/message') {
+      if (!pending.has(sessionId)) return;
+    } else if (!hasBindings()) {
+      return;
     }
+    void refresh(sessionId);
   }, { global: true });
   const close = () => {
     closed = true;
@@ -72,7 +92,8 @@ export function installDsBotQuestionSync(ctx, deliveryService, { logger = consol
     for (const entry of pending.values()) entry.finish();
   };
   ctx.effect?.(() => close, 'dsh-im: DS Bot question sync');
-  // Recover an unanswered card after the Host/plugin restarts.
-  const ready = refresh();
+  // Recover an unanswered card after the Host/plugin restarts. 没有 ds-bot 绑定时
+  // 不可能有卡片可恢复，这一轮适配器扫描同样跳过。
+  const ready = hasBindings() ? refresh() : Promise.resolve();
   return { ready, refresh, close };
 }

@@ -19,6 +19,12 @@ const CHANNEL_PATTERN = /^[a-z][a-z0-9-]{0,31}$/;
 const DRAFT_TARGET_ID = '__test__';
 /** Synthetic delivery target id for notices routed to a Session's origin IM chat. */
 const ORIGIN_NOTICE_TARGET_ID = '__origin_notice__';
+/**
+ * 「回合级」事件通知的关键字：只有勾了这些之一，session/event 才有事可做。
+ * startup / shutdown / crash 是宿主生命周期通知（走另一条路，且 shutdown/crash
+ * 缺省为 true），不能算进这道门。
+ */
+const SESSION_NOTICE_EVENTS = Object.freeze(['completed', 'failed', 'question', 'timeout']);
 
 const ADAPTER_METHODS = Object.freeze([
   'ownsBot',
@@ -234,6 +240,23 @@ export class DeliveryService {
   #adapters = new Map();
   #unavailableSessionSyncChannels;
   #sessionOriginArchive;
+  /**
+   * 通知配置的「代际缓存」（配置只读视图）。
+   *
+   * 为什么需要：事件通知的判定是 per-(适配器, 机器人, 事件) 的——「这台机器人
+   * 勾了 completed 吗」「它绑定了这个工作区吗」「它的超时阈值是多少」。这些
+   * 判定每个 turn/start、每个 turn/end 都会重跑一遍 14 个适配器 × 全部机器人，
+   * 而且每次都要从 store 深拷贝一份配置（structuredClone）。配置本身只在人工
+   * 操作时改变，所以按「配置代际」缓存即可：适配器暴露 configRevision()（一个
+   * 单调自增整数，任何配置写入后变化），签名变了就整批丢弃重算。
+   *
+   * 只缓存**纯配置判定**（机器人列表、配置快照、阈值）；依赖活会话状态的部分
+   * （listTargets 的 sessionSync 视图、机器人本体兜底）一律照旧每次现算，因为
+   * 它们会在没有任何配置写入的情况下变化。
+   */
+  #notificationCache = new Map();
+  /** 上一次看到的适配器配置签名；与当前签名不一致时整批作废。 */
+  #notificationCacheSignature = null;
   /**
    * 非 IM 会话的「通知聚合话题」档案（session-notice-topic-store）。首次超时/
    * 提问/完成时给会话合成一个飞书托管话题来源，后续所有事件通知都按来源回投
@@ -709,12 +732,201 @@ export class DeliveryService {
   }
 
   /**
+   * 适配器侧的配置代际签名（纯同步、O(适配器数)）：任何一项变化都意味着
+   * 「上一轮算出来的通知判定」不再可信。
+   *
+   * 组成（数值混合，零分配）：
+   *   ① 已注册适配器的数量——provider 注册/注销会改变它；
+   *   ② 每台适配器的 `configRevision()`——bot-workspace-store 每次成功写入后
+   *      自增，覆盖通知配置/投递目标/工作区绑定/ds-bot 绑定的全部写入口；
+   *   ③ 每台适配器是否具备 `listNotificationBots`（被替换成能力不同的实现时
+   *      签名也要变）。
+   * 只要有一台适配器不提供 configRevision（例如测试里的假适配器），整份签名
+   * 就返回 null，缓存整体停用——宁可不缓存，也不返回过期判定。
+   */
+  #configRevisionSignature() {
+    // 数值签名而不是字符串：这道签名在每个 session 事件上都会算一次（便宜门
+    // 第一行），所以要求零分配。混入顺序稳定（Map 迭代序 = 注册序），代际只增，
+    // 任何单点变化都会改变这个混合值；适配器数量也混进去，注册/注销同样生效。
+    let signature = this.#adapters.size;
+    for (const { adapter } of this.#adapters.values()) {
+      const revision = typeof adapter.configRevision === 'function' ? adapter.configRevision() : null;
+      if (!Number.isFinite(revision)) return null;
+      signature = (signature * 1_000_003 + revision + (typeof adapter.listNotificationBots === 'function' ? 7 : 0))
+        % Number.MAX_SAFE_INTEGER;
+    }
+    return signature;
+  }
+
+  /**
+   * 读取（并缓存）**纯配置**的通知输入：每台适配器报的机器人列表 + 逐机器人的
+   * 配置快照。返回 null 表示「本进程无法缓存」（假适配器/读配置抛错），调用方
+   * 走原来的逐次读取路径。
+   *
+   * 缓存键含签名：签名一变整批丢弃，所以任何配置写入（勾选事件、改绑定、改阈值）
+   * 都不会读到上一代的旧值。读配置抛错的适配器按原有语义静默跳过。
+   */
+  #notificationConfigInputs() {
+    const signature = this.#configRevisionSignature();
+    if (signature === null) return null;
+    this.#syncCacheSignature(signature);
+    const inputs = [];
+    for (const [channel, { adapter }] of this.#adapters) {
+      if (typeof adapter.listNotificationBots !== 'function') continue;
+      const cacheKey = `${channel}\u0000bots`;
+      let bots = this.#notificationCache.get(cacheKey);
+      if (bots === undefined) {
+        let botIds;
+        try {
+          botIds = adapter.listNotificationBots();
+        } catch (error) {
+          console.warn(`[dsh-im] ignored ${channel} notification bot listing failure`
+            + ` (${error?.code ?? error?.name ?? 'unknown-error'})`);
+          botIds = [];
+        }
+        bots = Array.isArray(botIds) ? [...botIds] : [];
+        this.#notificationCache.set(cacheKey, bots);
+      }
+      const configs = new Map();
+      for (const botId of bots) {
+        const configKey = `${channel}\u0000${botId}\u0000config`;
+        if (this.#notificationCache.has(configKey)) {
+          configs.set(botId, this.#notificationCache.get(configKey));
+          continue;
+        }
+        let config = null;
+        try {
+          config = adapter.notificationConfig(botId);
+        } catch (error) {
+          console.warn(`[dsh-im] ignored ${channel}/${botId} notification config failure`
+            + ` (${error?.code ?? error?.name ?? 'unknown-error'})`);
+        }
+        this.#notificationCache.set(configKey, config);
+        configs.set(botId, config);
+      }
+      inputs.push({ adapter, bots, configs });
+    }
+    return inputs;
+  }
+
+  /**
+   * 便宜门（纯同步、代际缓存命中）：进程里是否至少有一台机器人勾选了**回合级**
+   * 事件通知（completed / failed / question / timeout）。
+   *
+   * 为什么只算这四个：startup / shutdown / crash 是宿主生命周期通知，走的是
+   * host-lifecycle / startup 那条路，与 session/event 无关；而且 shutdown/crash
+   * 缺省读回 true，把它们算进来会让这道门永远开不了。全都没勾时，事件通知的
+   * 扇出链（目标解析、来源回投、话题合成、发送前管线）一条都不该跑——
+   * workspace-notifier 用它做 session/event 的第一行短路。
+   *
+   * 无法判定（假适配器/配置读不出来）时保守返回 true，保持原有行为：通知宁可
+   * 多算一次，也不能被这个门吞掉。
+   */
+  hasAnyNotificationEvent() {
+    const inputs = this.#notificationConfigInputs();
+    if (inputs === null) return true;
+    // 结果本身也进同一份代际缓存：这个门每个 session 事件都会问一次，绝不能
+    // 每次都把 14 × 机器人的配置再翻一遍（签名变时整批缓存已被清掉）。
+    const cached = this.#notificationCache.get('any-event');
+    if (cached !== undefined) return cached;
+    let answer = false;
+    for (const { configs } of inputs) {
+      for (const config of configs.values()) {
+        if (!config || typeof config !== 'object') continue;
+        const events = config.events;
+        if (!events || typeof events !== 'object') continue;
+        if (SESSION_NOTICE_EVENTS.some((name) => events[name] === true)) { answer = true; break; }
+      }
+      if (answer) break;
+    }
+    this.#notificationCache.set('any-event', answer);
+    return answer;
+  }
+
+  /**
+   * 便宜门（纯同步）：进程里是否存在任何 session-sync 目标（含 ds-bot 绑定派生
+   * 的目标）。session-sync 的语义是「镜像 Web/桌面会话」，所以它**不能**用机器人
+   * 会话门；这个「有没有目标」的门才是它能用的 O(适配器数) 前置判断。
+   *
+   * 适配器不提供判定（假适配器）时返回 null，调用方保持原有行为不做过滤。
+   */
+  hasAnySessionSyncTarget() {
+    // 结果进同一份代际缓存（与通知配置同一个签名）：这个门每个 session 事件都
+    // 会被问一次，不能每次都把每台适配器的配置数组重建一遍。
+    const signature = this.#configRevisionSignature();
+    if (signature !== null) {
+      this.#syncCacheSignature(signature);
+      const cached = this.#notificationCache.get('any-sync');
+      if (cached !== undefined) return cached;
+    }
+    let answer = false;
+    for (const { adapter } of this.#adapters.values()) {
+      if (typeof adapter.hasSessionSyncTargets !== 'function') return null;
+      if (adapter.hasSessionSyncTargets() === true) answer = true;
+    }
+    if (signature !== null) this.#notificationCache.set('any-sync', answer);
+    return answer;
+  }
+
+  /** 缓存签名同步：签名变了就把整份缓存清掉（三个便宜门与目标判定共用）。 */
+  #syncCacheSignature(signature) {
+    if (this.#notificationCacheSignature === signature) return;
+    this.#notificationCache.clear();
+    this.#notificationCacheSignature = signature;
+  }
+
+  /**
+   * 便宜门（纯同步）：进程里是否存在任何 ds-bot 绑定。没有绑定就不可能有
+   * DS Bot 提问卡待同步，turn/end 的整轮适配器扫描可以直接跳过。
+   *
+   * 适配器不提供判定时返回 null（调用方保持原有行为）。
+   */
+  hasAnyDsBotBinding() {
+    const signature = this.#configRevisionSignature();
+    if (signature !== null) {
+      this.#syncCacheSignature(signature);
+      const cached = this.#notificationCache.get('any-ds-bot');
+      if (cached !== undefined) return cached;
+    }
+    let answer = false;
+    for (const { adapter } of this.#adapters.values()) {
+      if (typeof adapter.hasDsBotBindings !== 'function') return null;
+      if (adapter.hasDsBotBindings() === true) answer = true;
+    }
+    if (signature !== null) this.#notificationCache.set('any-ds-bot', answer);
+    return answer;
+  }
+
+  /**
    * Every delivery target whose bot selected `event` for a workspace binding
    * that contains `workspace`. Adapters that cannot answer stay silent.
+   *
+   * 「这台机器人勾了这个事件吗 / 绑定包含这个工作区吗」走代际缓存（纯配置），
+   * 而 listTargets 与机器人本体兜底仍然每次现算（它们依赖活会话状态）。
    */
   async listWorkspaceNotificationTargets(workspace, event) {
     if (typeof workspace !== 'string' || !workspace) return [];
     const matches = [];
+    const inputs = this.#notificationConfigInputs();
+    if (inputs !== null) {
+      for (const { adapter, bots, configs } of inputs) {
+        for (const botId of bots) {
+          const config = configs.get(botId);
+          if (!config || config.events?.[event] !== true) continue;
+          if (!workspaceMatchesBinding(workspace, config)) continue;
+          let targets;
+          try {
+            targets = await adapter.listTargets(botId);
+          } catch (error) {
+            console.warn(`[dsh-im] ignored ${adapter.channel}/${botId} delivery target lookup failure`
+              + ` (${error?.code ?? error?.name ?? 'unknown-error'})`);
+            continue;
+          }
+          await this.#appendNotificationMatches(matches, adapter, botId, config, targets);
+        }
+      }
+      return matches;
+    }
     for (const { adapter } of this.#adapters.values()) {
       if (typeof adapter.listNotificationBots !== 'function') continue;
       let botIds;
@@ -734,25 +946,33 @@ export class DeliveryService {
         } catch {
           continue;
         }
-        const selected = Array.isArray(config.targets) && config.targets.length > 0
-          ? targets.filter((target) => config.targets.includes(target?.targetId))
-          : targets;
-        const { list: resolved, implicit } = selected.length > 0
-          ? { list: selected, implicit: false }
-          : { list: await this.#fallbackNotificationTargets(adapter, botId), implicit: true };
-        for (const target of resolved) {
-          if (typeof target?.targetId !== 'string' || typeof target?.kind !== 'string') continue;
-          matches.push({
-            channel: adapter.channel,
-            botId,
-            targetId: target.targetId,
-            target: { targetId: target.targetId, kind: target.kind, route: target.route },
-            ...(implicit ? { implicit: true } : {}),
-          });
-        }
+        await this.#appendNotificationMatches(matches, adapter, botId, config, targets);
       }
     }
     return matches;
+  }
+
+  /**
+   * 把一台机器人的投递目标折成通知接收目标（显式勾选优先，否则机器人本体兜底）。
+   * 抽出来只为一件事：缓存路径与未缓存路径共用同一份判定，两种模式不可能漂移。
+   */
+  async #appendNotificationMatches(matches, adapter, botId, config, targets) {
+    const selected = Array.isArray(config.targets) && config.targets.length > 0
+      ? targets.filter((target) => config.targets.includes(target?.targetId))
+      : targets;
+    const { list: resolved, implicit } = selected.length > 0
+      ? { list: selected, implicit: false }
+      : { list: await this.#fallbackNotificationTargets(adapter, botId), implicit: true };
+    for (const target of resolved) {
+      if (typeof target?.targetId !== 'string' || typeof target?.kind !== 'string') continue;
+      matches.push({
+        channel: adapter.channel,
+        botId,
+        targetId: target.targetId,
+        target: { targetId: target.targetId, kind: target.kind, route: target.route },
+        ...(implicit ? { implicit: true } : {}),
+      });
+    }
   }
 
   /**
@@ -771,6 +991,28 @@ export class DeliveryService {
   async timeoutNoticeThresholdsFor(workspace, isSub = false) {
     if (typeof workspace !== 'string' || !workspace) return [];
     const field = isSub ? 'sub' : 'main';
+    const inputs = this.#notificationConfigInputs();
+    // 阈值完全由配置决定（工作区绑定 + 勾选 timeout + timeoutNotice 列表），
+    // 所以结果可以连同代际签名一起缓存：turn/start 每次都问一次的地方不再重复
+    // 扫 14 个适配器。签名变了缓存自动作废（见 #configRevisionSignature）。
+    if (inputs !== null) {
+      const cacheKey = `thresholds\u0000${field}\u0000${workspace}`;
+      const cached = this.#notificationCache.get(cacheKey);
+      if (cached !== undefined) return [...cached];
+      const collected = new Set();
+      for (const { configs } of inputs) {
+        for (const config of configs.values()) {
+          if (!config || config.events?.timeout !== true) continue;
+          if (!workspaceMatchesBinding(workspace, config)) continue;
+          for (const minutes of timeoutThresholdList(config.timeoutNotice?.[field])) {
+            collected.add(minutes);
+          }
+        }
+      }
+      const result = [...collected].sort((left, right) => left - right);
+      this.#notificationCache.set(cacheKey, Object.freeze(result));
+      return [...result];
+    }
     const thresholds = new Set();
     for (const { adapter } of this.#adapters.values()) {
       if (typeof adapter.listNotificationBots !== 'function') continue;

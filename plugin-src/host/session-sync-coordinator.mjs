@@ -213,9 +213,25 @@ export function installSessionSyncCoordinator(ctx, deliveryService, {
     throw new TypeError('Session sync requires Host session events');
   }
   const coordinator = createSessionSyncCoordinator({ deliveryService, logger });
+  /**
+   * 入口门（O(1)）：进程里一个 session-sync 目标都没有时，每条用户消息都要为
+   * 这个会话跑一次「13 个适配器 × listSessionSyncTargets」的扫描，结果必然是空
+   * 数组。没有目标就没有镜像，直接 return，连 Promise 都不排。
+   *
+   * 注意这里**不能**用机器人会话门：session-sync 的语义就是「按用户明确开启，
+   * 把 Web/桌面会话镜像到私聊」，目标恰恰大多是非机器人会话（有单测守着
+   * test/session-sync-coordinator.test.mjs）。服务不提供判定（旧接线/测试里的
+   * 假服务）时放行，保持原有行为。
+   */
+  const shouldHandleSession = () => {
+    if (typeof deliveryService?.hasAnySessionSyncTarget !== 'function') return true;
+    return deliveryService.hasAnySessionSyncTarget() !== false;
+  };
   const disposeEvent = ctx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session);
     if (!sessionId) return;
+    // 入口短路：没有任何 session-sync 目标时，这条路永远不会有接收者。
+    if (!shouldHandleSession()) return;
     // Origin lookup must be synchronous: the originating ask may clean its id
     // immediately after this event callback returns.
     const origin = event?.type === 'user/message'

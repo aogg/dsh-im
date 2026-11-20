@@ -140,6 +140,7 @@ export class DingtalkRuntime {
   #maxMessageChars;
   #connectTimeoutMs;
   #connectPollIntervalMs;
+  #connectionMonitorMs;
   #api;
   #streamFactory;
   #status;
@@ -163,6 +164,17 @@ export class DingtalkRuntime {
     maxMessageChars = 4_000,
     connectTimeoutMs = 15_000,
     connectPollIntervalMs = 25,
+    /**
+     * 连接监视周期（毫秒）。原来硬编码 1s：每台机器人每秒读一次 stream 状态并
+     * （未连上时）写一次诊断，14 个渠道里最贵的一份，且与 15s 的
+     * TokenConnectionSupervisor 完全重叠。默认改成 5s：
+     *   - 掉线感知 5s 内仍然远快于用户可感知的「发消息没反应」；
+     *   - 真正负责重连的是 TokenConnectionSupervisor（15s）与 SDK 自己的
+     *     autoReconnect，这里只维护 status/诊断，不影响重连时延；
+     *   - 定时器保留 unref()，不阻止宿主退出。
+     * 需要更快感知的部署可以显式传更小的值。
+     */
+    connectionMonitorMs = 5_000,
     api = createDingtalkApi({ logger }),
     streamFactory = defaultStreamFactory,
   }) {
@@ -183,6 +195,7 @@ export class DingtalkRuntime {
     this.#maxMessageChars = maxMessageChars;
     this.#connectTimeoutMs = connectTimeoutMs;
     this.#connectPollIntervalMs = connectPollIntervalMs;
+    this.#connectionMonitorMs = connectionMonitorMs;
     this.#api = api;
     this.#streamFactory = streamFactory;
     this.#status = createDingtalkRuntimeStatus({
@@ -368,7 +381,7 @@ export class DingtalkRuntime {
             publicError: { code: 'stream-connect-failed', message: t('钉钉连接未就绪，请稍后重试。') } }).publicError;
           this.#status.lastError = this.#status.error.message;
         }
-      }, 1_000);
+      }, this.#connectionMonitorMs);
       this.#connectionMonitor.unref?.();
       return this.status;
     } catch (error) {

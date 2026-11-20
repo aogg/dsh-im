@@ -66,6 +66,8 @@ export function createDeferredDeliveryCoordinator({
   async function remove(entry) {
     clearTimer(entry.id);
     await registry.remove(entry);
+    // 最后一条待交付项已经处理完：立刻退掉这一份 mux 订阅（回到空闲期零订阅）。
+    await releaseWatchIfIdle();
   }
   async function readOutcome(entry) {
     // A result may be older than the latest history page after a restart.
@@ -184,26 +186,110 @@ export function createDeferredDeliveryCoordinator({
       return stopping ? 'unavailable' : 'retry';
     }
   }
+  // ---- mux 订阅：「按需保活」，空闲期零订阅 ----
+  // 现状：每个 bot 的 bridge 都建一个 coordinator，watch:true 时每条都常开一份
+  // mux 订阅；宿主内所有会话的**每一条** session 事件都会被推给这十几份订阅，
+  // 这就是「同一条消息被十几份监听重复处理」里最稳定的一份开销。
+  //
+  // 而 deferred 只在「前台等待停滞超时被放弃」之后才产生条目：绝大多数 bot
+  // 一辈子没有待交付项，它的订阅纯属空转。所以这里把订阅改成「按需保活」：
+  //   ① 启动仍订阅一次（保持既有启动语义与可观测性，且启动瞬间就可能要有待
+  //      交付项要处理）；
+  //   ② 启动 IDLE_WATCH_GRACE_MS 后复查一次：一条待交付项都没有就退订；
+  //   ③ `trackTimeout` 注册新条目时立刻重新订阅；
+  //   ④ 处理完最后一条（remove）当次就退订。
+  // 于是「空闲宿主」最终是零订阅，只有真在等结果的 bot 才持有订阅；每个 bot 的
+  // 独立信号量、onReconnect 重放、abort 生命周期全部保持不变（退订只 abort 自己
+  // 那份子信号）。
+  //
+  // 没做「进程级 1 份订阅 + 按 sessionId 分发」的彻底合并：那要跨 14 个渠道共享
+  // 一个 hub，且飞书后台代理自己走 watch:false 的独立路径（见 feishu/bridge.mjs），
+  // 语义面与风险都明显更大，收益只是把 N 次 push 变成 1 次 push + N 次分发，
+  // 并不减少每帧的处理量。这里先拿「空闲期零订阅」这个确定收益。
+  const IDLE_WATCH_GRACE_MS = 60_000;
+  let watchController = null;
+  let idleWatchTimer;
+  function ensureWatch() {
+    if (!watch || watchController || activeSignal.aborted) return;
+    if (typeof harness.watchHarnessEvents !== 'function') return;
+    const controller = new AbortController();
+    watchController = controller;
+    const watchSignal = AbortSignal.any([activeSignal, controller.signal]);
+    try {
+      Promise.resolve(harness.watchHarnessEvents({ signal: watchSignal,
+        onSessionEvent: (payload) => { void api.onEvent(payload).catch(warn); },
+        onReconnect: () => { void resume().catch(warn); },
+      })).catch(warn);
+    } catch (error) { warn(error); }
+  }
+  function releaseWatch() {
+    if (!watchController) return;
+    const controller = watchController;
+    watchController = null;
+    controller.abort();
+  }
+  /** 空闲复查：没有待交付项就退订，否则继续保活。 */
+  async function reviewIdleWatch() {
+    if (!watchController) return;
+    let entries;
+    try {
+      entries = await registry.allPending();
+    } catch (error) {
+      warn(error);
+      return;
+    }
+    if (activeSignal.aborted) return;
+    if (entries.length === 0) {
+      releaseWatch();
+      return;
+    }
+    armIdleWatchReview();
+  }
+  function armIdleWatchReview() {
+    if (idleWatchTimer !== undefined || !watchController || activeSignal.aborted) return;
+    idleWatchTimer = setTimeout(() => {
+      idleWatchTimer = undefined;
+      void reviewIdleWatch().catch(warn);
+    }, IDLE_WATCH_GRACE_MS);
+    idleWatchTimer.unref?.();
+  }
+  /** 待交付项全部处理完时当次退订（唯一调用点都在条目被移除之后）。 */
+  async function releaseWatchIfIdle() {
+    if (!watchController) return;
+    if (idleWatchTimer !== undefined) {
+      clearTimeout(idleWatchTimer);
+      idleWatchTimer = undefined;
+    }
+    await reviewIdleWatch();
+  }
+
   async function resume() {
     if (!enabled || activeSignal.aborted) return;
     const entries = await registry.allPending();
+    // 启动/重连时有待交付项：这一刻就该有订阅（空闲时可能已经退订）。
+    if (entries.length > 0) {
+      ensureWatch();
+      armIdleWatchReview();
+    }
     await Promise.allSettled(entries.map((entry) => enqueue(entry.sessionId, () => process(entry.id))));
   }
   const startup = Promise.resolve().then(async () => {
     if (!enabled || activeSignal.aborted) return;
-    if (watch && typeof harness.watchHarnessEvents === 'function') {
-      try {
-        Promise.resolve(harness.watchHarnessEvents({ signal: activeSignal,
-          onSessionEvent: (payload) => { void api.onEvent(payload).catch(warn); },
-          onReconnect: () => { void resume().catch(warn); },
-        })).catch(warn);
-      } catch (error) { warn(error); }
+    if (watch) {
+      // 启动先订一次：与既有启动语义一致，且启动瞬间可能已有待交付项。
+      ensureWatch();
+      armIdleWatchReview();
     }
     await resume();
   }).catch(warn);
   activeSignal.addEventListener('abort', () => {
     for (const timer of timers.values()) clearTimeout(timer);
     timers.clear();
+    if (idleWatchTimer !== undefined) {
+      clearTimeout(idleWatchTimer);
+      idleWatchTimer = undefined;
+    }
+    releaseWatch();
   }, { once: true });
   const api = {
     async trackTimeout(error, { key, sessionId, ...delivery }) {
@@ -216,6 +302,9 @@ export function createDeferredDeliveryCoordinator({
         afterSeq: details.baselineSeq ?? details.lastSeq ?? -1,
         ...delivery,
       });
+      // 从这里开始才有「后台待交付项」：如果之前空闲退订过，立刻重新订一份。
+      ensureWatch();
+      armIdleWatchReview();
       void enqueue(target, () => process(entry.id)).catch(warn);
     },
     async onEvent({ sessionId, event } = {}) {
@@ -256,7 +345,7 @@ export function createDeferredDeliveryCoordinator({
       await startup;
       while (tails.size) await Promise.allSettled([...tails.values()]);
     },
-    close() { controller.abort(); },
+    close() { releaseWatch(); controller.abort(); },
   };
   return api;
 }

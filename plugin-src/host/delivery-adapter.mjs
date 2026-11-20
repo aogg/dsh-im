@@ -744,6 +744,29 @@ export function createDeliveryAdapter({
     notificationConfig: (botId) => workspaces.notificationFor(botId),
     listNotificationBots: () => workspaces.listNotificationBots(),
     setNotificationConfig: (botId, config) => workspaces.setNotification(botId, config),
+    /**
+     * 配置代际（单调自增整数）：bot-workspace-store 每次成功写入后自增。事件通知
+     * 的判定按它缓存（见 delivery-service 的 #notificationConfigInputs）——配置
+     * 一改签名就变，缓存整批作废，不可能读到上一代的旧值。store 不提供代际时
+     * 返回 null，delivery-service 据此整份停用缓存。
+     */
+    configRevision: () => (typeof workspaces.revision === 'function' ? workspaces.revision() : null),
+    /**
+     * 便宜门：本渠道是否存在任何 session-sync 目标（含 ds-bot 绑定派生的目标）。
+     * 纯同步、只读 store 的内存视图，给 session-sync 协调器与 notifier 做入口
+     * 短路用。刻意不调 configuredSessionSyncTargets()：那个函数会做 map/filter
+     * 与 sha256（为 ds-bot 目标派生 id），而这里只回答「有没有」，直接看两个
+     * 配置数组的条数即可。比精确判定更宽松只会让门多开一会儿，绝不会误关。
+     */
+    hasSessionSyncTargets: () => {
+      const bindings = workspaces.listDsBotBindings();
+      if (Array.isArray(bindings) && bindings.length > 0) return true;
+      if (typeof workspaces.listSessionSyncTargets !== 'function') return false;
+      const targets = workspaces.listSessionSyncTargets();
+      return Array.isArray(targets) && targets.length > 0;
+    },
+    /** 便宜门：本渠道是否存在任何 ds-bot 绑定（纯同步、只读内存视图）。 */
+    hasDsBotBindings: () => workspaces.listDsBotBindings().length > 0,
     /** 机器人「可选模型列表」读取；未配置返回 null（全部模型）。 */
     modelOptions: (botId) => workspaces.modelOptionsFor(botId),
     setModelOptions: (botId, models) => workspaces.setModelOptions(botId, models),

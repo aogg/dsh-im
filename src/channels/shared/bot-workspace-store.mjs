@@ -414,7 +414,11 @@ function normalizeNotificationConfig(value) {
     }
     targets = [...new Set(value.targets.map((targetId) => targetIdOf(targetId)))];
   }
-  return {
+  // 通知配置是**只读视图**：存进去就冻结。事件通知的判定每个 turn 都要问一次
+  // 「这台机器人勾了什么」，原来每次都要 structuredClone 一份深拷贝，改成冻结
+  // 后直接返回同一份对象即可——谁想改都只能自己先拷（本进程内没有任何写入方
+  // 会去改读出来的配置，全部通过 setNotification 整体替换）。
+  return freezeNotificationConfig({
     events: normalizedEvents,
     workspaces: normalizeNotificationPaths(value.workspaces, 'notification.workspaces'),
     directories: normalizeNotificationPaths(value.directories, 'notification.directories'),
@@ -422,7 +426,26 @@ function normalizeNotificationConfig(value) {
     timeoutNotice: normalizeTimeoutNotice(value.timeoutNotice),
     // 只接受布尔，缺省读回 false：存量文档不含该键也不受影响。
     all: value.all === true,
-  };
+  });
+}
+
+/**
+ * 深冻结一份归一化后的通知配置（含两个阈值数组与两个路径数组）。
+ * 只服务一个目的：让 `notificationFor` 能零成本返回同一份视图。
+ */
+function freezeNotificationConfig(config) {
+  const timeoutNotice = Object.freeze({
+    main: Object.freeze(config.timeoutNotice.main),
+    sub: Object.freeze(config.timeoutNotice.sub),
+  });
+  return Object.freeze({
+    ...config,
+    events: Object.freeze({ ...config.events }),
+    workspaces: Object.freeze(config.workspaces),
+    directories: Object.freeze(config.directories),
+    targets: Object.freeze(config.targets),
+    timeoutNotice,
+  });
 }
 
 function normalizeNotifications(value) {
@@ -769,6 +792,13 @@ export class BotWorkspaceStore {
   #dirtyRemovals = new Set();
   #writeQueue = Promise.resolve();
   #botQueues = new Map();
+  /**
+   * 配置代际：任何一次写操作落定（成功或失败，失败时内存状态同样变了）就自增。
+   * 事件通知的判定（勾没勾事件、绑没绑工作区、超时阈值）按它做进程级缓存：
+   * 代际一变，缓存整批作废，所以人工改配置后下一次通知立刻用新值，不可能读到
+   * 上一代的旧判定。单调整数、只增不减、纯同步读取。
+   */
+  #revision = 0;
   // 工作区切换事件日志（一行一条 JSON，见 workspace-event-log.mjs）。路径在
   // 构造时定死：日志位置不受切换过程中 CWD / 环境变量变化影响。
   #workspaceEventsPath;
@@ -1244,11 +1274,17 @@ export class BotWorkspaceStore {
     });
   }
 
+  /**
+   * 一台机器人的通知配置（**冻结的只读视图**，不是深拷贝）。
+   *
+   * 每次事件通知的判定都要读它，原来每次 structuredClone 一份深拷贝；配置在
+   * 存盘时就已经深冻结（见 freezeNotificationConfig），这里直接返回同一份对象
+   * ——零分配、零拷贝。要改配置请走 setNotification（整体替换并 bump 代际）。
+   */
   notificationFor(botId) {
     const id = botIdOf(botId);
     if (!this.has(id)) throw deliveryTargetError('unknown-bot', 'Unknown bot');
-    const config = this.#notifications[id];
-    return config ? structuredClone(config) : null;
+    return this.#notifications[id] ?? null;
   }
 
   listNotificationBots() {
@@ -2544,13 +2580,26 @@ export class BotWorkspaceStore {
 
   async #enqueue(botId, operation) {
     const queued = this.#writeQueue.then(operation, operation);
-    const settled = queued.then(() => undefined, () => undefined);
+    // 写操作落定即 bump 配置代际：内存状态在这条 Promise 落定前已经换好，所以
+    // 之后任何一次读都会看到新状态，这时再作废缓存绝不会把旧值当新值缓存下来。
+    // 失败也 bump（内存状态可能已经变了），一致性优先于「少一次缓存失效」。
+    const settle = () => { this.#revision += 1; };
+    const settled = queued.then(settle, settle);
     this.#writeQueue = settled;
     this.#botQueues.set(botId, settled);
     void settled.finally(() => {
       if (this.#botQueues.get(botId) === settled) this.#botQueues.delete(botId);
     });
     return queued;
+  }
+
+  /**
+   * 配置代际（只读、纯同步）：任何写操作落定后自增。事件通知的进程级缓存用它
+   * 判断「上一轮算出来的判定还能不能用」，见 delivery-service 的
+   * #notificationConfigInputs。
+   */
+  revision() {
+    return this.#revision;
   }
 
   async #persist(

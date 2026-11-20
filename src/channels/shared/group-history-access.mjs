@@ -35,20 +35,29 @@ export class GroupHistoryAccessRegistry {
   }
 
   observe(session, event) {
+    const type = event?.type;
+    // 便宜前置（O(1)、无分配）：宿主内**所有**会话的每个 session 事件都会走到
+    // 这里，而本功能只关心回合边界与用户输入，其余类型连 session id 都不用取。
+    if (type !== 'turn/start' && type !== 'user/message' && type !== 'turn/end') return;
     const id = session?.id ?? session?.header?.id;
     if (!id) return;
-    if (event?.type === 'turn/start') this.#turns.set(id, { turn: event.data?.turn, keys: new Set(), denied: false });
-    if (event?.type === 'user/message') {
-      const source = event.data?.source;
-      // Host snapshots/catalogs share the user/message event type but are not new
-      // requests. Only the real inbox input can grant/change archive scope.
-      if (['runtime-context', 'time-context', 'plugin:dsh-im'].includes(source?.kind)
-        && ['snapshot', 'notice'].includes(source?.form)) return;
-      if (source?.kind === 'skill-catalog' && source?.form === 'catalog') return;
-      const turn = this.#turns.get(id)?.turn ?? this.#activeTurn(session);
-      this.claim(session, event.data, turn);
+    if (type === 'turn/end') { this.#turns.delete(id); return; }
+    // 再一道便宜前置：没有任何「已授权请求」在等这个会话时，claim/deny 记账不会
+    // 被任何人读到（resolve 要求 #requests 里有对应 key），而 activeTurn 回扫要
+    // 遍历整个会话事件数组——这是本监听器最贵的一步，必须挡在门外。
+    if (this.#requests.size === 0) return;
+    if (type === 'turn/start') {
+      this.#turns.set(id, { turn: event.data?.turn, keys: new Set(), denied: false });
+      return;
     }
-    if (event?.type === 'turn/end') this.#turns.delete(id);
+    const source = event.data?.source;
+    // Host snapshots/catalogs share the user/message event type but are not new
+    // requests. Only the real inbox input can grant/change archive scope.
+    if (['runtime-context', 'time-context', 'plugin:dsh-im'].includes(source?.kind)
+      && ['snapshot', 'notice'].includes(source?.form)) return;
+    if (source?.kind === 'skill-catalog' && source?.form === 'catalog') return;
+    const turn = this.#turns.get(id)?.turn ?? this.#activeTurn(session);
+    this.claim(session, event.data, turn);
   }
 
   #activeTurn(session) {

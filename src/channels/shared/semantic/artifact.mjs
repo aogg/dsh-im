@@ -281,11 +281,34 @@ export class OutboundArtifactRegistry {
   #consumersByPrompt = new Map();
   #consumersByTurn = new Map();
   #openTurns = new Map();
+  /** sessionId → 已登记未释放的交付消费者数量（监听器 O(1) 前置门用）。 */
+  #consumerCounts = new Map();
   #uuid;
 
   constructor({ uuid = randomUUID } = {}) {
     if (typeof uuid !== 'function') throw new TypeError('uuid must be a function');
     this.#uuid = uuid;
+  }
+
+  /**
+   * 这个会话当前有没有「已登记、尚未释放」的交付消费者（O(1)）。
+   *
+   * 只有绑定过消费者的会话才可能真的要留存产物；全局 session/event 监听器靠它
+   * 把绝大多数会话（Web/桌面/子代理）的 user/message、turn/end 挡在门外，避免
+   * 每次都要回扫会话事件数组。
+   */
+  #hasConsumer(sessionId) {
+    return (this.#consumerCounts.get(sessionId) ?? 0) > 0;
+  }
+
+  #trackConsumer(sessionId) {
+    this.#consumerCounts.set(sessionId, (this.#consumerCounts.get(sessionId) ?? 0) + 1);
+  }
+
+  #untrackConsumer(sessionId) {
+    const count = this.#consumerCounts.get(sessionId) ?? 0;
+    if (count <= 1) this.#consumerCounts.delete(sessionId);
+    else this.#consumerCounts.set(sessionId, count - 1);
   }
 
   /**
@@ -305,9 +328,11 @@ export class OutboundArtifactRegistry {
       released: false,
     };
     this.#consumersByPrompt.set(key, consumer);
+    this.#trackConsumer(sessionId);
     return () => {
       if (consumer.released) return;
       consumer.released = true;
+      this.#untrackConsumer(sessionId);
       if (this.#consumersByPrompt.get(key) === consumer) {
         this.#consumersByPrompt.delete(key);
       }
@@ -341,31 +366,44 @@ export class OutboundArtifactRegistry {
 
   /** Observe durable Session events to bind delivery ownership and clean up. */
   observeSessionEvent(session, event, { logger } = {}) {
+    const type = event?.type;
+    // 便宜前置（O(1)、无分配）：这是全局 session/event 监听器，宿主内所有会话的
+    // 每个事件都会进来（assistant chunk / tool/call / request/header … 占绝大多数），
+    // 本功能只认回合边界与用户输入，其余类型在这里就返回。
+    if (type !== 'turn/start' && type !== 'user/message' && type !== 'turn/end') return;
     const sessionId = sessionIdOf(session);
-    if (!sessionId || !event || typeof event !== 'object') return;
-    if (event.type === 'turn/start') {
+    if (!sessionId) return;
+    if (type === 'turn/start') {
       const turn = event.data?.turn;
       if (Number.isInteger(turn) && turn >= 0) this.#openTurns.set(sessionId, turn);
       return;
     }
-    if (event.type === 'user/message') {
+    if (type === 'user/message') {
+      // 没有任何交付消费者在等这个会话时（Web/桌面/子代理会话的常态），绑定
+      // 永远 bind 不到东西；而 #currentTurn 在没有登记过 openTurn 时会回扫整个
+      // 会话事件数组，这是本监听器最贵的一步，必须先挡掉。
+      if (!this.#hasConsumer(sessionId)) return;
       const rpcId = event.data?.source?.rpcId;
+      if (typeof rpcId !== 'string' || !rpcId) return;
       const turn = this.#currentTurn(session);
-      if (typeof rpcId !== 'string' || !rpcId || !Number.isInteger(turn)) return;
+      if (!Number.isInteger(turn)) return;
       this.#openTurns.set(sessionId, turn);
       this.#bindConsumer(sessionId, rpcId, turn);
       return;
     }
-    if (event.type !== 'turn/end') return;
     const turn = event.data?.turn;
     if (!Number.isInteger(turn) || turn < 0) return;
+    const keyForTurn = turnKey(sessionId, turn);
+    const pendingArtifacts = this.#turns.get(keyForTurn)?.size ?? 0;
+    const pendingStaged = this.#stagedTurns.get(keyForTurn)?.size ?? 0;
+    // 既没有交付消费者、这个回合也没有任何产物：清理是空操作，连 openTurn 都
+    // 不用登记（登记只为「消费者还在等认领」的场景保留已关闭状态）。
+    if (!this.#hasConsumer(sessionId) && pendingArtifacts + pendingStaged === 0) return;
     // Retain the observed closed state so a stale Session snapshot cannot
     // reopen a Turn while its consumer is still waiting to claim the files.
     if (this.#currentTurn(session) === turn) this.#openTurns.set(sessionId, null);
     if (!this.#consumerForTurn(sessionId, turn)) {
-      const keyForTurn = turnKey(sessionId, turn);
-      const artifactCount = (this.#turns.get(keyForTurn)?.size ?? 0)
-        + (this.#stagedTurns.get(keyForTurn)?.size ?? 0);
+      const artifactCount = pendingArtifacts + pendingStaged;
       this.discard(sessionId, turn);
       if (artifactCount > 0) {
         logger?.warn?.('[dsh-im] discarded files without an active IM delivery consumer:', {
@@ -414,6 +452,8 @@ export class OutboundArtifactRegistry {
       consumer.released = true;
       this.#consumersByPrompt.delete(key);
     }
+    // 会话被销毁：消费者计数一并归零（否则这道门会永久认为该会话还等着产物）。
+    this.#consumerCounts.delete(sessionId);
     for (const key of this.#consumersByTurn.keys()) {
       if (key.startsWith(prefix)) this.#consumersByTurn.delete(key);
     }

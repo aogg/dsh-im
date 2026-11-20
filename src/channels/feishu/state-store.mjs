@@ -19,6 +19,22 @@ const EMPTY_STATE = Object.freeze({
 /** One conversation key may watch at most this many sessions. */
 export const MAX_WATCHES_PER_KEY = 20;
 
+/**
+ * 状态写盘的合并策略：同一轮事件循环内的后续变更合并成一次写。
+ *
+ * 一条飞书入站常常连着改好几处状态（markSeen → rememberCardRoute → setMirror），
+ * 每次都是整份 JSON + tmp + rename 的全量重写。
+ *
+ * 合并点用 `setImmediate`，刻意**不用 `setTimeout`**：本仓库有多个飞书用例用
+ * `t.mock.timers.enable({ apis: ['setTimeout'] })` 把 setTimeout 换成需要手动 tick
+ * 的假定时器，写盘一旦依赖它，那些用例里 `await store.markSeen()` 就永远不落定。
+ * setImmediate 在 check 阶段（所有微任务之后）才跑，所以一次消息处理里跨多个
+ * await 的改动仍落在同一批里。
+ *
+ * 语义保证：每次调用返回的 Promise 都等到「包含自己这次改动」的那次真实写盘完成；
+ * 没有在途写时立即写（单次变更与改造前一样快）；flush() 跳过排队立即写。
+ */
+
 /** Assistant-center card routes kept per bot; matches the Bridge's in-memory LRU. */
 export const MAX_CARD_ROUTES = 200;
 
@@ -111,9 +127,31 @@ export class StateStore {
   #state = structuredClone(EMPTY_STATE);
   #writeQueue = Promise.resolve();
   #deferred = deferredStateAccess(() => this.#state, () => this.#persist());
+  /** `seenMessageIds` 的 Set 索引视图（惰性构建，随数组替换重建）。 */
+  #seenSet = null;
+  #seenSource = null;
+  /** 排队的尾写（见 #persist）；pendingWrite 是 {promise,resolve,reject}。 */
+  #pendingWrite = null;
+  #writeHandle = null;
+  #inFlight = 0;
 
   constructor(path) {
     this.#path = path;
+  }
+
+  /**
+   * `seenMessageIds` 的 Set 索引。
+   *
+   * 用「数组身份」判定是否需要重建：`load()` 会整体换掉数组，此时索引必然失效；
+   * `markSeen` 自己同步维护 Set，所以内存里两者永远一致。落盘格式不变。
+   */
+  #seenIndex() {
+    const list = this.#state.seenMessageIds;
+    if (this.#seenSource !== list) {
+      this.#seenSet = new Set(list);
+      this.#seenSource = list;
+    }
+    return this.#seenSet;
   }
 
   async load() {
@@ -226,15 +264,27 @@ export class StateStore {
     await this.#persist();
   }
 
+  /**
+   * 这条消息处理过吗。走 Set（O(1)）：去重列表最长 1000 条，而飞书每条入站
+   * 都要问一次；原来的 Array.includes 最坏是 1000 次字符串比较。
+   * 落盘格式不变（仍是 seenMessageIds 数组），Set 只是同一份数据的索引视图。
+   */
   hasSeen(messageId) {
-    return this.#state.seenMessageIds.includes(messageId);
+    return this.#seenIndex().has(messageId);
   }
 
   async markSeen(messageId) {
     if (this.hasSeen(messageId)) return;
+    const seen = this.#seenIndex();
     this.#state.seenMessageIds.push(messageId);
+    seen.add(messageId);
     if (this.#state.seenMessageIds.length > 1000) {
-      this.#state.seenMessageIds.splice(0, this.#state.seenMessageIds.length - 1000);
+      // 淘汰与数组同步：被挤出去的 id 必须同时从 Set 删掉，否则「内存在集合里、
+      // 落盘数组里没有」的 id 会在重启后重新被处理（重复回复）。
+      const dropped = this.#state.seenMessageIds.splice(
+        0, this.#state.seenMessageIds.length - 1000,
+      );
+      for (const id of dropped) seen.delete(id);
     }
     await this.#persist();
   }
@@ -375,8 +425,54 @@ export class StateStore {
     await this.#persist();
   }
 
+  /**
+   * 落盘（同一轮事件循环内合并，见文件头的 PERSIST 说明）：整份状态 JSON + tmp
+   * + rename 全量重写，而一条飞书入站常常连着改好几处（markSeen →
+   * rememberCardRoute → setMirror → setSession），每处一次全量写就是同一个文件
+   * 的多次重写。
+   *
+   * 语义保证（保住所有既有 await 用法）：每次调用返回的 Promise 都等到「包含
+   * 自己这次改动」的那次真实写盘完成；没有在途写时立即写，所以单次变更和改造
+   * 前一样快；这一轮里的后续变更合并成一次尾写并被多个等待者共享；flush()
+   * 跳过排队立即写。
+   */
   async #persist() {
+    // 已经排队的尾写：所有等待者共享同一次写盘。
+    if (this.#pendingWrite !== null) return this.#pendingWrite.promise;
+    // 没有在途写：立即写（单次变更与改造前一样快）。
+    if (this.#inFlight === 0) return this.#writeNow();
+    // 有在途写：排一次尾写，把这一轮里后续的全部改动一起写掉。
+    const deferred = Promise.withResolvers();
+    this.#pendingWrite = deferred;
+    // 刻意**不** unref：这个句柄背后有调用方在 await 自己的写盘，unref 之后
+    // 一旦事件循环里没有别的句柄，循环会先退出、写入永远不落定。它只存在到
+    // 下一个 check 阶段，对宿主退出没有影响。
+    this.#writeHandle = setImmediate(() => {
+      this.#writeHandle = null;
+      this.#pendingWrite = null;
+      this.#writeNow().then(deferred.resolve, deferred.reject);
+    });
+    return deferred.promise;
+  }
+
+  /** 立即落盘并等待（关闭/退出路径用），把排队的改动一起写掉。 */
+  async flush() {
+    if (this.#writeHandle !== null) {
+      clearImmediate(this.#writeHandle);
+      this.#writeHandle = null;
+    }
+    // 排队里已经在等的调用方由这次写盘一起落定，绝不让它们的 Promise 悬空。
+    const deferred = this.#pendingWrite;
+    this.#pendingWrite = null;
+    const task = this.#writeNow();
+    if (deferred) task.then(deferred.resolve, deferred.reject);
+    return task;
+  }
+
+  /** 真正落盘一次：快照在写盘这一刻取，因此必然包含之前所有内存改动。 */
+  #writeNow() {
     const snapshot = JSON.stringify(this.#state, null, 2) + '\n';
+    this.#inFlight += 1;
     const operation = this.#writeQueue.then(async () => {
       await mkdir(dirname(this.#path), { recursive: true, mode: 0o700 });
       const temporary = `${this.#path}.tmp`;
@@ -384,6 +480,9 @@ export class StateStore {
       await rename(temporary, this.#path);
     });
     this.#writeQueue = operation.then(() => undefined, () => undefined);
-    await operation;
+    return operation.then(
+      (value) => { this.#inFlight -= 1; return value; },
+      (error) => { this.#inFlight -= 1; throw error; },
+    );
   }
 }

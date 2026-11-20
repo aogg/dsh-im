@@ -15,6 +15,39 @@ const SOURCE_LABELS = Object.freeze({ zh: '\u6765\u6e90', en: 'Source' });
 /** Row label prefix for one collected conversation-context block. */
 const CONTEXT_LABELS = Object.freeze({ zh: '\u4e0a\u4e0b\u4e0b', en: 'Context' });
 
+/**
+ * 渠道把注入块写进 prompt 开头时用的标签前缀（`<dsh_im_source>` /
+ * `<dsh_im_reply_to>` / `<dsh_im_context>` / `<dsh_im_source_guidance>` 都以它开头）。
+ * 它是「这一步有没有东西可拆」的**准确**前置判据：拆解器只认这些标签。
+ */
+const INJECTED_MARKER = '<dsh_im';
+
+/**
+ * 这一步提交的消息里是否存在注入块标记。只看文本、不做解析、不分配：没有标记
+ * 时 `rewriteInjectedContextMessages` 必然返回 null（它对每条消息都要求命中
+ * 标签才认领），所以这个前置判断不会改变任何行为，只是把「每条消息都跑一遍
+ * 完整解析」降成「一次字符串 includes」。
+ *
+ * 形状不认识的消息（既没有 text 也没有数组 content）一律返回 true：判不了就走
+ * 原来的完整路径，绝不用一个便宜的猜测把真实工作跳掉。
+ */
+function hasInjectedMarker(messages) {
+  if (!Array.isArray(messages)) return true;
+  for (const message of messages) {
+    if (message === null || typeof message !== 'object') return true;
+    if (typeof message.text === 'string') {
+      if (message.text.includes(INJECTED_MARKER)) return true;
+      continue;
+    }
+    const content = message.content;
+    if (!Array.isArray(content)) return true;
+    for (const part of content) {
+      if (typeof part?.text === 'string' && part.text.includes(INJECTED_MARKER)) return true;
+    }
+  }
+  return false;
+}
+
 /** Read the current reply-row label; an unknown language falls back to English. */
 function replyLabel() {
   try {
@@ -91,10 +124,16 @@ export function installInjectedContext(ctx, { logger, registry = imSourceGuidanc
   }, { global: true });
 
   const listener = async ({ agent }, next) => {
+    // 仍必须先 await next()：Host 的 pre-step 语义要求下游先给出决策，这里只是
+    // 在拿到决策后再决定「要不要真的去拆」。异常照旧原样上抛。
     const decision = await next();
     if (decision === null || typeof decision !== 'object' || decision.kind !== 'enter') {
       return decision;
     }
+    // 便宜前置：这一步没有任何注入块标记时，拆分必然什么也不做（见
+    // hasInjectedMarker）。Web/桌面/子代理会话的绝大多数步骤都走这条路，
+    // 不再为每条消息跑一遍完整解析。
+    if (!hasInjectedMarker(decision.messages)) return decision;
     try {
       const rewritten = rewriteInjectedContextMessages(decision.messages, {
         labels: { reply: replyLabel(), source: sourceLabel(), context: contextLabel() },

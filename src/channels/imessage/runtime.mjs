@@ -3,7 +3,15 @@ import { sendRememberedConnectionTest } from '../shared/connection-test.mjs';
 import { MacOSMessagesApi, normalizeIMessage } from './imessage-api.mjs';
 import { createIMessageBridgeStatus, IMessageHarnessBridge } from './imessage-bridge.mjs';
 
-const DEFAULT_POLL_INTERVAL_MS = 2_000;
+/**
+ * 入站轮询周期（毫秒），默认 5s。
+ *
+ * 原来 2s：每台 iMessage 机器人每 2s 一次 SQLite 查询，多个机器人时是一串常驻
+ * 唤醒。本渠道是「个人微信级别的私聊」场景，5s 的收信延迟仍在正常聊天体验内，
+ * 而常驻唤醒成本直接砍掉一半以上；需要更快的部署可显式传 pollIntervalMs。
+ * 定时器保留 unref()（见 #schedulePoll），不阻止宿主退出。
+ */
+const DEFAULT_POLL_INTERVAL_MS = 5_000;
 
 class IMessageBotClient {
   #api;

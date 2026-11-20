@@ -37,6 +37,11 @@ function attachmentView(row) {
     sizeBytes: row.size_bytes, status: row.status, error: row.last_error || null };
 }
 
+/** 群身份缓存键：渠道 + 平台作用域 + 平台群 id（与 UNIQUE 约束同口径）。 */
+function groupKeyOf(channel, scope, platformGroupId) {
+  return `${channel}\u0000${scope}\u0000${platformGroupId}`;
+}
+
 /** A single group-owned archive. Bot credentials and AI session ownership never enter this database. */
 export class GroupHistoryStore {
   #root;
@@ -57,6 +62,21 @@ export class GroupHistoryStore {
   #downloadTimeoutMs;
   #copyService;
   #close;
+  /**
+   * 群身份缓存：`channel\0scope\0platformGroupId` → `{ id, name, capability, dirty }`。
+   * 载入时用一次 SELECT 建好，之后归并在内存里做（入站路径不再查库拿 group 行）。
+   */
+  #groups = new Map();
+  /** 已落盘的群身份键（判定「这条群身份是否需要 INSERT」）。 */
+  #knownGroups = new Set();
+  /** 入站待写队列：一条群消息一个写入描述，微批合并成一次事务。 */
+  #pending = [];
+  /** 排队/进行中的批量写：setImmediate 合并同一轮的多次 capture。 */
+  #flushHandle = null;
+  #flushChain = Promise.resolve();
+  #flushFailures = 0;
+  /** 只读诊断计数（测试用来证明「入站没阻塞」且「确实合并成了一次写」）。 */
+  #stats = { captured: 0, flushes: 0, written: 0, droppedBatches: 0 };
 
   constructor(root, { now = Date.now, logger = console, maxFileBytes = MAX_FILE_BYTES, downloadTimeoutMs = 60_000, copyService } = {}) {
     this.#root = resolve(root);
@@ -116,6 +136,23 @@ export class GroupHistoryStore {
         }
       }
     }
+    // 群身份缓存：一次 SELECT 建好，入站路径之后不再查库拿 group 行。
+    for (const row of this.#db.prepare('SELECT id, channel, platform_scope, platform_group_id, name, capability FROM groups').all()) {
+      const key = groupKeyOf(row.channel, row.platform_scope, row.platform_group_id);
+      this.#knownGroups.add(key);
+      this.#groups.set(key, {
+        id: row.id,
+        // 完整身份字段必须一起缓存：批量写里的 INSERT/UPDATE 要按它们落库。
+        channel: row.channel,
+        scope: row.platform_scope,
+        platformGroupId: row.platform_group_id,
+        name: typeof row.name === 'string' ? row.name : '',
+        capability: typeof row.capability === 'string' ? row.capability : '',
+        // 库里已经有的群身份：不需要再 INSERT。
+        known: true,
+        dirty: false,
+      });
+    }
     return this;
   }
 
@@ -129,6 +166,14 @@ export class GroupHistoryStore {
   }
 
   #warn(error) { this.#logger.warn?.('[dsh-im] group history:', error?.message ?? 'operation failed'); }
+
+  /**
+   * 只读诊断（纯取值、不触发任何写）：待写条数、合并写次数、已写入条数、
+   * 因连续失败被丢弃的批次数。给测试证明「入站 capture 不阻塞」与「微批合并」。
+   */
+  writeStats() {
+    return { ...this.#stats, pendingWrites: this.#pending.length };
+  }
 
   async settings() {
     await this.ready();
@@ -155,24 +200,32 @@ export class GroupHistoryStore {
     return write;
   }
 
+  /**
+   * 记录一条群消息（入站关键路径）。
+   *
+   * 这条方法**不再碰数据库**：群身份从内存缓存取（载入时一次 SELECT 建好），
+   * 消息/附件/群计时的写入进内存队列，由 setImmediate 微批合并成一次事务。
+   * 为什么必须这样：原来每条群消息都在入站 await 链上做一次同步 SQLite 事务
+   * （node:sqlite 的 DatabaseSync 是同步 API），群消息一密集就整段堵住事件循环。
+   * 代价是「capture 返回 ≠ 已落盘」——所有读取路径（query/listGroups/
+   * materialize/sweep/close）都会先 flush 队列，所以读方一定读到自己刚写的。
+   */
   async capture(entry) {
     await this.ready();
     if (this.#closing || !entry || !GROUP_HISTORY_CHANNELS.includes(entry.channel)) return null;
     const platformGroupId = text(entry.groupId);
     if (!platformGroupId) return null;
     const scope = text(entry.scope);
-    let group = this.#db.prepare('SELECT * FROM groups WHERE channel = ? AND platform_scope = ? AND platform_group_id = ?')
-      .get(entry.channel, scope, platformGroupId);
-    if (!group) {
-      const id = randomUUID();
-      this.#db.prepare('INSERT INTO groups(id, channel, platform_scope, platform_group_id, name, capability) VALUES(?,?,?,?,?,?)')
-        .run(id, entry.channel, scope, platformGroupId, text(entry.groupName), text(entry.capability, 1000));
-      group = this.#db.prepare('SELECT * FROM groups WHERE id = ?').get(id);
-    } else if (entry.groupName || entry.capability) {
-      this.#db.prepare('UPDATE groups SET name = ?, capability = ? WHERE id = ?')
-        .run(text(entry.groupName) || group.name, text(entry.capability, 1000) || group.capability, group.id);
+    const group = this.#groupFor(entry.channel, scope, platformGroupId, entry);
+    // groupId 用 getter 取当前值：批量写可能把内存里预分配的 id 校正成库里真实的
+    // id（外部写入过同一个群身份时），context 要跟着反映真实 id。
+    const context = Object.freeze({ store: this, get groupId() { return group.id; } });
+    // 群身份本身要落库（首次登记，或名字/能力有变化）：即使这条消息随后被跳过
+    // （过期/没 id/设置读不出来），「这个群被记录过」这件事也不能丢。
+    if (!group.known || group.dirty) {
+      this.#pending.push({ group, entry: null });
+      this.#scheduleFlush();
     }
-    const context = Object.freeze({ store: this, groupId: group.id });
     // Older databases may retain an enabled column. It no longer gates
     // recording: every group delivered by the platform is recorded by default.
     if (this.#settingsError) return context;
@@ -181,33 +234,145 @@ export class GroupHistoryStore {
     const now = this.#now();
     const sentAt = timestamp(entry.sentAt, now);
     if (sentAt < this.cutoff()) return context;
-    this.#db.exec('BEGIN');
+    // 核心逻辑：只入内存队列 + 排一次批量写（不 await、不做同步 IO）。
+    this.#pending.push({ group, entry, messageId, sentAt, now });
+    this.#stats.captured += 1;
+    this.#scheduleFlush();
+    return context;
+  }
+
+  /** 取（必要时登记）内存里的群身份；名字/能力变化只标脏，等批量写统一落库。 */
+  #groupFor(channel, scope, platformGroupId, entry) {
+    const key = groupKeyOf(channel, scope, platformGroupId);
+    const name = text(entry.groupName);
+    const capability = text(entry.capability, 1000);
+    let group = this.#groups.get(key);
+    if (!group) {
+      group = {
+        id: randomUUID(),
+        channel,
+        scope,
+        platformGroupId,
+        name,
+        capability,
+        // 是否已落库：载入时已有的群身份不用再 INSERT。
+        known: this.#knownGroups.has(key),
+        dirty: true,
+      };
+      this.#groups.set(key, group);
+      return group;
+    }
+    if (name && name !== group.name) { group.name = name; group.dirty = true; }
+    if (capability && capability !== group.capability) { group.capability = capability; group.dirty = true; }
+    return group;
+  }
+
+  /** 排一次批量写（setImmediate 合并同一轮事件循环里的全部 capture）。 */
+  #scheduleFlush() {
+    if (this.#flushHandle !== null || this.#pending.length === 0 || !this.#db) return;
+    this.#flushHandle = setImmediate(() => {
+      this.#flushHandle = null;
+      this.#flushChain = this.#flushChain.then(() => this.#flushBatch());
+    });
+    this.#flushHandle.unref?.();
+  }
+
+  /**
+   * 立即把队列写掉并等它落盘。所有读取路径与关闭路径都先调它，保证「读到自己
+   * 刚写的」。失败会重排最多 3 次，仍失败则记一条 error 并丢弃该批（明确降级，
+   * 不静默吞掉：日志里带批次大小）。
+   */
+  async flushPendingWrites() {
+    if (this.#flushHandle !== null) {
+      clearImmediate(this.#flushHandle);
+      this.#flushHandle = null;
+    }
+    for (let attempt = 0; attempt < 3 && this.#pending.length > 0 && this.#db; attempt += 1) {
+      this.#flushChain = this.#flushChain.then(() => this.#flushBatch());
+      await this.#flushChain.catch(() => undefined);
+      if (this.#pending.length === 0) break;
+    }
+    await this.#flushChain.catch(() => undefined);
+  }
+
+  /**
+   * 一次事务写完整批：群身份 upsert/更新 → 消息 upsert → 附件 upsert → 群计时。
+   * 事务内没有任何 await（DatabaseSync 是同步 API），中途不会插入别的写。
+   */
+  async #flushBatch() {
+    // 注意：这里不看 #closing——关闭路径（close）恰恰要靠这一次 flush 把入站队列
+    // 写掉，再关库；capture 在 #closing 之后已经不会再入队了。
+    if (this.#pending.length === 0 || !this.#db) return;
+    const batch = this.#pending.splice(0);
     const queued = [];
     try {
-      this.#db.prepare(`INSERT INTO messages(id,group_id,platform_message_id,sender_id,sender_name,sent_at,received_at,type,text,thread_id,reply_to_message_id)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(group_id,platform_message_id) DO NOTHING`)
-        .run(randomUUID(), group.id, messageId, text(entry.senderId), text(entry.senderName), sentAt, now,
-          text(entry.type) || 'text', typeof entry.text === 'string' ? entry.text : '', text(entry.threadId) || null, text(entry.replyToMessageId, 2048) || null);
-      const message = this.#db.prepare('SELECT id FROM messages WHERE group_id = ? AND platform_message_id = ?').get(group.id, messageId);
-      // Repeated delivery may carry metadata missing from the first event.
-      for (const [index, source] of (entry.attachments ?? []).entries()) {
-        const key = text(source.key) || String(index);
-        const size = Number.isSafeInteger(source.size) && source.size >= 0 ? source.size : null;
-        this.#db.prepare(`INSERT INTO attachments(id,message_id,source_attachment_key,name,mime_type,size_bytes,status)
-          VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id,source_attachment_key) DO NOTHING`)
-          .run(randomUUID(), message.id, key, text(source.name) || `file-${index + 1}`, text(source.mediaType) || 'application/octet-stream', size, 'pending');
-        const attachment = this.#db.prepare('SELECT * FROM attachments WHERE message_id = ? AND source_attachment_key = ?').get(message.id, key);
-        if (attachment.status !== 'ready' && !this.#jobs.has(attachment.id) && !this.#active.has(attachment.id)) {
-          queued.push({ attachment, source, groupId: group.id, messageId: message.id });
+      this.#db.exec('BEGIN');
+      for (const job of batch) {
+        const { group, entry, messageId, sentAt, now } = job;
+        // 群身份：第一次落库用 INSERT OR IGNORE + 回读真实 id（外部写入过同一个
+        // 群身份时，库里已有的行优先，内存 id 跟着校正）；之后只更新变化过的字段。
+        if (!group.known) {
+          this.#db.prepare(`INSERT INTO groups(id, channel, platform_scope, platform_group_id, name, capability)
+            VALUES(?,?,?,?,?,?) ON CONFLICT(channel, platform_scope, platform_group_id) DO NOTHING`)
+            .run(group.id, group.channel, group.scope, group.platformGroupId, group.name, group.capability);
+          const row = this.#db.prepare('SELECT id FROM groups WHERE channel = ? AND platform_scope = ? AND platform_group_id = ?')
+            .get(group.channel, group.scope, group.platformGroupId);
+          if (row && row.id !== group.id) group.id = row.id;
+          group.known = true;
+          group.dirty = false;
+          group.name = group.name || '';
+        } else if (group.dirty) {
+          this.#db.prepare('UPDATE groups SET name = ?, capability = ? WHERE id = ?')
+            .run(group.name, group.capability, group.id);
+          group.dirty = false;
         }
+        // 只登记群身份的条目（消息被跳过时）：群 upsert 完成即结束。
+        if (!entry) continue;
+        this.#db.prepare(`INSERT INTO messages(id,group_id,platform_message_id,sender_id,sender_name,sent_at,received_at,type,text,thread_id,reply_to_message_id)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(group_id,platform_message_id) DO NOTHING`)
+          .run(randomUUID(), group.id, messageId, text(entry.senderId), text(entry.senderName), sentAt, now,
+            text(entry.type) || 'text', typeof entry.text === 'string' ? entry.text : '', text(entry.threadId) || null, text(entry.replyToMessageId, 2048) || null);
+        const message = this.#db.prepare('SELECT id FROM messages WHERE group_id = ? AND platform_message_id = ?').get(group.id, messageId);
+        if (!message) continue;
+        // Repeated delivery may carry metadata missing from the first event.
+        for (const [index, source] of (entry.attachments ?? []).entries()) {
+          const key = text(source.key) || String(index);
+          const size = Number.isSafeInteger(source.size) && source.size >= 0 ? source.size : null;
+          this.#db.prepare(`INSERT INTO attachments(id,message_id,source_attachment_key,name,mime_type,size_bytes,status)
+            VALUES(?,?,?,?,?,?,?) ON CONFLICT(message_id,source_attachment_key) DO NOTHING`)
+            .run(randomUUID(), message.id, key, text(source.name) || `file-${index + 1}`, text(source.mediaType) || 'application/octet-stream', size, 'pending');
+          const attachment = this.#db.prepare('SELECT * FROM attachments WHERE message_id = ? AND source_attachment_key = ?').get(message.id, key);
+          if (attachment.status !== 'ready' && !this.#jobs.has(attachment.id) && !this.#active.has(attachment.id)) {
+            queued.push({ attachment, source, groupId: group.id, messageId: message.id });
+          }
+        }
+        this.#db.prepare('UPDATE groups SET last_received_at = ?, recording_started_at = coalesce(recording_started_at, ?) WHERE id = ?')
+          .run(now, now, group.id);
       }
-      this.#db.prepare('UPDATE groups SET last_received_at = ?, recording_started_at = coalesce(recording_started_at, ?) WHERE id = ?')
-        .run(now, now, group.id);
       this.#db.exec('COMMIT');
-    } catch (error) { this.#db.exec('ROLLBACK'); throw error; }
+    } catch (error) {
+      try { this.#db.exec('ROLLBACK'); } catch (rollbackError) { this.#warn(rollbackError); }
+      this.#flushFailures += 1;
+      if (this.#flushFailures <= 3) {
+        // 明确降级的第一档：整批放回队首，稍后重试（不静默丢消息）。
+        this.#pending.unshift(...batch);
+        this.#logger.warn?.('[dsh-im][群记录][批量写入] retry scheduled'
+          + ` batch=${batch.length} attempt=${this.#flushFailures}`
+          + ` error=${error?.code ?? error?.name ?? error?.message ?? 'unknown-error'}`);
+        return;
+      }
+      // 明确降级的第二档：连续失败超过 3 次，丢弃该批并记 error（不静默吞）。
+      this.#stats.droppedBatches += 1;
+      this.#logger.error?.('[dsh-im][群记录][批量写入] batch dropped'
+        + ` batch=${batch.length} failures=${this.#flushFailures}`
+        + ` error=${error?.code ?? error?.name ?? error?.message ?? 'unknown-error'}`);
+      return;
+    }
+    this.#flushFailures = 0;
+    this.#stats.flushes += 1;
+    this.#stats.written += batch.length;
     for (const job of queued) this.#jobs.set(job.attachment.id, job);
     this.#pump();
-    return context;
   }
 
   #pump() {
@@ -269,10 +434,22 @@ export class GroupHistoryStore {
     }
   }
 
-  idle() { return this.#active.size || this.#jobs.size ? new Promise((done) => this.#idle.push(done)) : Promise.resolve(); }
+  /**
+   * 等到「已入队的东西全部处理完」：先把入站队列写掉（附件下载任务是在写盘时
+   * 才登记的），再等下载任务收敛。改造前 capture 是同步写盘，所以 idle() 只需
+   * 等下载；现在必须先把队列 flush 掉，否则 idle() 会在附件还没开始下载时就返回。
+   */
+  async idle() {
+    await this.flushPendingWrites();
+    if (this.#active.size || this.#jobs.size) {
+      await new Promise((done) => this.#idle.push(done));
+    }
+  }
 
   async query(groupId, { kind = 'messages', from, to, keyword = '', cursor, limit = 100 } = {}) {
     await this.ready();
+    // 读取前先把入站队列写掉：调用方必须读到自己刚写的消息。
+    await this.flushPendingWrites();
     if (this.#settingsError) throw invalid(this.#settingsError);
     const group = this.#db.prepare('SELECT * FROM groups WHERE id = ?').get(groupId);
     if (!group) throw invalid('当前群没有已保存记录。');
@@ -328,6 +505,8 @@ export class GroupHistoryStore {
    */
   async listGroups({ channel } = {}) {
     await this.ready();
+    // 群列表来自库里：同样先 flush，保证刚建的群立刻出现在列表里。
+    await this.flushPendingWrites();
     if (!GROUP_HISTORY_CHANNELS.includes(channel)) return [];
     const rows = this.#db.prepare(`SELECT g.platform_group_id AS chat_id, g.name AS title,
         g.last_received_at AS last_received_at, g.capability AS capability,
@@ -348,6 +527,8 @@ export class GroupHistoryStore {
 
   async materialize(groupId, attachmentId, workspace) {
     await this.ready();
+    // 附件行可能还在入站队列里：先 flush 才能按 id 查到。
+    await this.flushPendingWrites();
     if (this.#settingsError) throw invalid(this.#settingsError);
     const row = this.#db.prepare(`SELECT a.* FROM attachments a JOIN messages m ON m.id = a.message_id
       WHERE a.id = ? AND m.group_id = ? AND m.sent_at >= ?`).get(attachmentId, groupId, this.cutoff());
@@ -371,6 +552,8 @@ export class GroupHistoryStore {
 
   async #sweepExpired() {
     await this.ready();
+    // 清理前先落盘入站队列：过期判定要看到最新写入的行。
+    await this.flushPendingWrites();
     if (this.#settingsError) return { deletedMessages: 0, error: this.#settingsError };
     let deletedMessages = 0;
     const cutoff = this.cutoff();
@@ -402,6 +585,8 @@ export class GroupHistoryStore {
     if (!this.#ready) return;
     await this.ready();
     await this.#maintenance.catch(() => {});
+    // 关闭前把入站队列写掉，否则最后一批群消息会随进程消失。
+    await this.flushPendingWrites();
     await this.idle();
     await this.#sweep;
     this.#db.close();

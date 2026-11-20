@@ -105,14 +105,16 @@ test('survives a missing or damaged file with a warning instead of a throw', asy
   await missing.flush();
   assert.deepEqual(warnings, []);
 
-  const corrupt = createBotSessionRegistry({ file: join(dir, 'broken.json'), logger });
+  // 档案现在在构造时就异步预加载一次（不再是首次访问才同步读），所以损坏内容
+  // 必须在构造之前就位，才谈得上「读坏了要告警而不是抛错」。
   await writeFile(join(dir, 'broken.json'), '{not json', 'utf8');
+  const corrupt = createBotSessionRegistry({ file: join(dir, 'broken.json'), logger });
   assert.equal(corrupt.channelOf('any'), null);
   assert.equal(warnings.length, 1);
 
   warnings.length = 0;
-  const alien = createBotSessionRegistry({ file: join(dir, 'alien.json'), logger });
   await writeFile(join(dir, 'alien.json'), JSON.stringify({ version: 9, sessions: {} }), 'utf8');
+  const alien = createBotSessionRegistry({ file: join(dir, 'alien.json'), logger });
   assert.equal(alien.channelOf('any'), null);
   assert.equal(warnings.length, 1);
 });

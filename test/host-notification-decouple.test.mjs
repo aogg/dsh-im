@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -37,6 +37,16 @@ test('a never-settling channel cannot block the notification lifecycle', async (
   const directory = await mkdtemp(join(tmpdir(), 'dsh-im-notify-decouple-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const paths = hostLifecyclePaths({ dshHome: directory });
+  // 事件通知的入口门只放行「机器人会话」（或该会话有 session-sync 目标）：
+  // 这不是机器人创建的会话，宿主不再监听它的执行过程。本用例要验的是「渠道
+  // 挂起不阻塞通知生命周期」，所以先把 session-hang 登记进机器人会话档案，
+  // 让它是货真价实的机器人会话。
+  const archive = join(directory, 'integrations', 'dsh-im', 'bot-sessions.json');
+  await mkdir(join(directory, 'integrations', 'dsh-im'), { recursive: true });
+  await writeFile(archive, `${JSON.stringify({
+    version: 1,
+    sessions: { 'session-hang': { channel: 'feishu', lastSeen: 1 } },
+  }, null, 2)}\n`, 'utf8');
 
   const started = [];
   const sessionEventHandlers = [];

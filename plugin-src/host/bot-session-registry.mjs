@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { mkdir, rename, rm, writeFile } from 'node:fs/promises';
+import { readFile, mkdir, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { IM_RPC_ID } from './session-title-prefix.mjs';
+import { registerBotSessionGate } from './bot-session-gate.mjs';
 
 /** Entries kept before the oldest `lastSeen` is evicted on write. */
 export const BOT_SESSION_REGISTRY_LIMIT = 5000;
@@ -36,50 +37,61 @@ function normalizedOrigin(value) {
  * recorded by a channel adapter at bind/adopt time, so question notifications
  * can still find the originating chat after the live binding disappeared.
  *
- * Lookups are synchronous by design: grouping runs inside a synchronous pure
- * function and the archive is small (≤5000 entries), so the lazy load is one
- * blocking read on first access. Writes stay asynchronous and collapse into a
- * single atomic tmp+rename per debounce window.
+ * 两份视图，各有各的用途：
+ *   - `sessions`（Map）：完整档案，列目录/反查来源要它，允许 ≤5000 条。
+ *   - `botSessions`（Set）：只装 sessionId，专供「这个会话是不是机器人会话」
+ *     的 O(1) 前置门（其余监听器每个 session 事件都要问一次，线性扫绝对不行）。
+ * 两者由同一批写入点维护（record / 载入 / 淘汰），永远一致。
+ *
+ * 载入改为**异步预加载**：`installBotSessionRegistry` 起来就 `readFile(...)`，
+ * 首条 IM 消息的回调上不再有同步读盘。同步读取保留成一次性兜底（异步还没就绪
+ * 时被同步访问器问到才走，且记一条 debug），保证「同步返回值」这个对外语义不变。
+ * 写入仍然异步，且一个 debounce 窗口塌成一次原子 tmp+rename；写盘快照前先等
+ * 预加载落定，避免「还没读进来就先写」把磁盘上的历史条目覆盖掉。
  */
 export function createBotSessionRegistry({ file, logger = console } = {}) {
   if (typeof file !== 'string' || !file) {
     throw new TypeError('The bot session registry needs a storage file path');
   }
   const sessions = new Map();
+  /** sessionId 的 O(1) 门视图：与 `sessions` 的键集合同步维护。 */
+  const botSessions = new Set();
+  // loaded = 磁盘内容已经进内存；ready = 预加载（异步或同步兜底）已经结束。
+  // 门只在 ready 之后才允许「没命中 = 无关」的判定，否则会漏掉还没读进来的会话。
   let loaded = false;
+  let ready = false;
   let dirty = false;
   let closed = false;
   let flushTimer;
   // Serialized so two flushes can never interleave their tmp files; a failed
   // write is logged once and the next schedule retries the whole snapshot.
   let writing = Promise.resolve();
+  // 异步预加载的 Promise：写盘快照前要等它，否则会用「只有内存新增项」的快照
+  // 覆盖掉磁盘上的历史档案。
+  let loading = null;
 
   const warn = (error) => {
     logger?.warn?.('[dsh-im] bot session registry:', error?.message ?? error);
   };
 
-  const ensureLoaded = () => {
-    if (loaded) return;
+  const markReady = () => {
     loaded = true;
-    let raw;
-    try { raw = readFileSync(file, 'utf8'); }
-    catch (error) {
-      // A missing file is the empty registry; other read damage degrades to
-      // empty too — losing a channel attribution must never break listing.
-      if (error.code !== 'ENOENT') warn(error);
-      return;
-    }
-    let parsed;
-    try { parsed = JSON.parse(raw); }
-    catch (error) { warn(error); return; }
-    if (parsed?.version !== 1 || !isRecord(parsed.sessions)) {
-      warn(new Error(`Ignoring unrecognized bot session registry at ${file}`));
-      return;
-    }
+    ready = true;
+  };
+
+  /** 把一条磁盘/内存记录放进两份视图（键集合永远一致）。 */
+  const remember = (sessionId, entry) => {
+    sessions.set(sessionId, entry);
+    botSessions.add(sessionId);
+  };
+
+  /** 把已解析出的档案条目并入内存：内存里已有的（更新的）不覆盖。 */
+  const absorb = (parsed) => {
     for (const [sessionId, entry] of Object.entries(parsed.sessions)) {
       if (!isRecord(entry) || typeof entry.channel !== 'string' || !entry.channel) continue;
+      if (sessions.has(sessionId)) continue;
       const lastSeen = Number(entry.lastSeen);
-      sessions.set(sessionId, {
+      remember(sessionId, {
         channel: entry.channel,
         lastSeen: Number.isFinite(lastSeen) ? lastSeen : 0,
         // origin 是后加的字段（提问来源反查用）：旧档案没有它要能照常读入，
@@ -89,6 +101,61 @@ export function createBotSessionRegistry({ file, logger = console } = {}) {
     }
   };
 
+  const invalidDocument = () => {
+    warn(new Error(`Ignoring unrecognized bot session registry at ${file}`));
+  };
+
+  /**
+   * 一次性同步兜底读取：只有异步预加载还没就绪、又被同步访问器（channelOf /
+   * originOf / originsForBot / channelMap）问到时才发生。记一条 debug 便于观察
+   * 「本进程真的走到了同步读盘」这条退化路径。
+   */
+  const ensureLoaded = () => {
+    if (loaded) return;
+    logger?.debug?.(
+      '[dsh-im][bot-session-registry][sync-fallback] async preload not ready yet;'
+        + ' loading synchronously once fs=readFileSync',
+    );
+    let raw;
+    try { raw = readFileSync(file, 'utf8'); }
+    catch (error) {
+      // A missing file is the empty registry; other read damage degrades to
+      // empty too — losing a channel attribution must never break listing.
+      if (error.code !== 'ENOENT') warn(error);
+      markReady();
+      return;
+    }
+    let parsed;
+    try { parsed = JSON.parse(raw); }
+    catch (error) { warn(error); markReady(); return; }
+    if (parsed?.version !== 1 || !isRecord(parsed.sessions)) { invalidDocument(); markReady(); return; }
+    absorb(parsed);
+    markReady();
+  };
+
+  /**
+   * 异步预加载：安装即读一次，读失败降级为空档案（与同步兜底同一口径）。
+   * 任何已发生的内存写入（record）都先于载入存在，absorb 不会覆盖它们。
+   */
+  const preload = () => {
+    loading = readFile(file, 'utf8').then((raw) => {
+      let parsed;
+      try { parsed = JSON.parse(raw); }
+      catch (error) {
+        warn(error);
+        markReady();
+        return;
+      }
+      if (parsed?.version !== 1 || !isRecord(parsed.sessions)) { invalidDocument(); markReady(); return; }
+      absorb(parsed);
+      markReady();
+    }, (error) => {
+      if (error?.code !== 'ENOENT') warn(error);
+      markReady();
+    });
+    return loading;
+  };
+
   const evict = () => {
     while (sessions.size > BOT_SESSION_REGISTRY_LIMIT) {
       let oldest;
@@ -96,10 +163,16 @@ export function createBotSessionRegistry({ file, logger = console } = {}) {
         if (!oldest || entry.lastSeen < oldest[1].lastSeen) oldest = [sessionId, entry];
       }
       sessions.delete(oldest[0]);
+      // 门视图必须跟着淘汰：被丢掉的条目对列表已不可见，门也不该再命中。
+      botSessions.delete(oldest[0]);
     }
   };
 
   const persist = async () => {
+    if (!dirty) return;
+    // 预加载未落定时先等它：否则这份「当前内存」快照会把磁盘上的历史条目抹掉。
+    if (loading) await loading;
+    // 等预加载期间可能又有新的 dirty 写入被别的路径合并，这里重新判断一次。
     if (!dirty) return;
     const snapshot = { version: 1, sessions: Object.fromEntries(sessions) };
     dirty = false;
@@ -125,14 +198,19 @@ export function createBotSessionRegistry({ file, logger = console } = {}) {
       flushTimer = undefined;
       write();
     }, FLUSH_DEBOUNCE_MS);
+    // 档案落盘不阻止宿主退出：正常路径由 close() 立即写，别在退出时拖住进程。
+    flushTimer?.unref?.();
   };
 
-  return {
+  const registry = {
     /**
      * Record one Session's channel, optionally with the conversation origin
      * ({ botId, conversationKey }) a question notification can fall back to
      * when the live chat binding has since moved on. `origin` is validated and
      * upserted; an invalid one leaves the plain channel record untouched.
+     *
+     * 这里**不**触发同步兜底读盘：预加载还没落定时先把记录放进内存，载入时
+     * absorb 不会覆盖它，写盘前也会先等载入完成，所以不丢条目不丢历史。
      */
     record(sessionId, channel, origin) {
       if (typeof sessionId !== 'string' || !sessionId
@@ -142,14 +220,13 @@ export function createBotSessionRegistry({ file, logger = console } = {}) {
         if (!validOrigin(origin)) return false;
         normalized = normalizedOrigin(origin);
       }
-      ensureLoaded();
       const previous = sessions.get(sessionId);
       if (previous) {
         previous.lastSeen = Date.now();
         if (previous.channel !== channel) previous.channel = channel;
         if (normalized) previous.origin = normalized;
       } else {
-        sessions.set(sessionId, {
+        remember(sessionId, {
           channel,
           lastSeen: Date.now(),
           ...(normalized ? { origin: normalized } : {}),
@@ -159,6 +236,21 @@ export function createBotSessionRegistry({ file, logger = console } = {}) {
       dirty = true;
       scheduleFlush();
       return true;
+    },
+    /**
+     * O(1)「这个 Session 是机器人会话吗」：档案命中即为真。
+     * 预加载未结束前一律 false（调用方必须先看 isReady()，见 bot-session-gate）。
+     */
+    isBotSession(sessionId) {
+      return typeof sessionId === 'string' && botSessions.has(sessionId);
+    },
+    /** 档案里是否已经有任何机器人会话（门的最外一层短路用）。 */
+    hasBotSessions() {
+      return botSessions.size > 0;
+    },
+    /** 预加载（异步或同步兜底）是否已经结束；没结束就不能做「没命中=无关」。 */
+    isReady() {
+      return ready;
     },
     channelOf(sessionId) {
       ensureLoaded();
@@ -194,6 +286,10 @@ export function createBotSessionRegistry({ file, logger = console } = {}) {
       ensureLoaded();
       return new Map([...sessions].map(([sessionId, entry]) => [sessionId, entry.channel]));
     },
+    /** 预加载 Promise（测试/关闭路径可以等它；没有预加载时为已解决的 Promise）。 */
+    whenLoaded() {
+      return loading ?? Promise.resolve();
+    },
     flush() {
       if (flushTimer !== undefined) {
         clearTimeout(flushTimer);
@@ -214,6 +310,9 @@ export function createBotSessionRegistry({ file, logger = console } = {}) {
       return writing;
     },
   };
+
+  preload();
+  return registry;
 }
 
 /**
@@ -227,6 +326,9 @@ export function installBotSessionRegistry(ctx, options = {}) {
     throw new TypeError('The bot session registry requires Host events');
   }
   const registry = createBotSessionRegistry(options);
+  // 门视图登记：其它监听器（notifier / session-sync / ds-bot / title-prefix）
+  // 只读它做 O(1) 前置门，不需要为此改 index.mjs 的 wiring。
+  const releaseGate = registerBotSessionGate(registry);
   const disposeEvent = ctx.on('session/event', (session, event) => {
     if (event?.type !== 'user/message' || event.data?.source?.kind !== 'user') return;
     const channel = IM_RPC_ID.exec(event.data.source.rpcId)?.[1];
@@ -234,6 +336,7 @@ export function installBotSessionRegistry(ctx, options = {}) {
   }, { global: true });
   const close = () => {
     disposeEvent?.();
+    releaseGate();
     registry.close();
   };
   if (typeof ctx.effect === 'function') {
