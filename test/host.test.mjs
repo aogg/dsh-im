@@ -114,8 +114,11 @@ test('Host composes IM channels and the AI Office connector inside one plugin co
   assert.equal(typeof assistantOptions?.register, 'function');
   assert.equal(typeof workspaceSwitchOptions?.collect, 'function');
   assert.equal(typeof workspaceSwitchOptions?.register, 'function');
+  // 渠道配置里多了一个宿主下发的 `onDemandStartup: true`（未配置机器人的渠道只挂
+  // 管理 RPC、不创建 production，见 test/host-channel-lazy-startup.test.mjs）。
   assert.deepEqual(feishuConfig, {
-    groupByAgentPreset: true, ...config.feishu, rpcAuthority: 'trusted-host', deliveryService,
+    groupByAgentPreset: true, ...config.feishu, onDemandStartup: true,
+    rpcAuthority: 'trusted-host', deliveryService,
   });
   const telegramCall = otherCalls.find(([channel]) => channel === 'telegram');
   assert.ok(telegramCall, 'the telegram channel was activated');
@@ -133,16 +136,16 @@ test('Host composes IM channels and the AI Office connector inside one plugin co
     call === telegramCall ? ['telegram', ctx, telegramConfig] : call
   ));
   assert.deepEqual(comparableCalls, [
-    ['weixin', ctx, { groupByAgentPreset: true, ...config.weixin, rpcAuthority: 'trusted-host', deliveryService }],
-    ['dingtalk', ctx, { groupByAgentPreset: true, ...config.dingtalk, rpcAuthority: 'trusted-host', deliveryService }],
-    ['wecom', ctx, { groupByAgentPreset: true, ...config.wecom, rpcAuthority: 'trusted-host', deliveryService }],
-    ['qq', ctx, { groupByAgentPreset: true, ...config.qq, rpcAuthority: 'trusted-host', deliveryService }],
-    ['slack', ctx, { groupByAgentPreset: true, ...config.slack, rpcAuthority: 'trusted-host', deliveryService }],
+    ['weixin', ctx, { groupByAgentPreset: true, ...config.weixin, onDemandStartup: true, rpcAuthority: 'trusted-host', deliveryService }],
+    ['dingtalk', ctx, { groupByAgentPreset: true, ...config.dingtalk, onDemandStartup: true, rpcAuthority: 'trusted-host', deliveryService }],
+    ['wecom', ctx, { groupByAgentPreset: true, ...config.wecom, onDemandStartup: true, rpcAuthority: 'trusted-host', deliveryService }],
+    ['qq', ctx, { groupByAgentPreset: true, ...config.qq, onDemandStartup: true, rpcAuthority: 'trusted-host', deliveryService }],
+    ['slack', ctx, { groupByAgentPreset: true, ...config.slack, onDemandStartup: true, rpcAuthority: 'trusted-host', deliveryService }],
     ['telegram', ctx, telegramConfig],
-    ['discord', ctx, { groupByAgentPreset: true, ...config.discord, rpcAuthority: 'trusted-host', deliveryService }],
-    ['whatsapp', ctx, { groupByAgentPreset: true, ...config.whatsapp, rpcAuthority: 'trusted-host', deliveryService }],
-    ['imessage', ctx, { groupByAgentPreset: true, ...config.imessage, rpcAuthority: 'trusted-host', deliveryService }],
-    ['office', ctx, { groupByAgentPreset: true, ...config.office, rpcAuthority: 'trusted-host' }],
+    ['discord', ctx, { groupByAgentPreset: true, ...config.discord, onDemandStartup: true, rpcAuthority: 'trusted-host', deliveryService }],
+    ['whatsapp', ctx, { groupByAgentPreset: true, ...config.whatsapp, onDemandStartup: true, rpcAuthority: 'trusted-host', deliveryService }],
+    ['imessage', ctx, { groupByAgentPreset: true, ...config.imessage, onDemandStartup: true, rpcAuthority: 'trusted-host', deliveryService }],
+    ['office', ctx, { groupByAgentPreset: true, ...config.office, onDemandStartup: true, rpcAuthority: 'trusted-host' }],
   ]);
 });
 

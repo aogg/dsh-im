@@ -1,6 +1,5 @@
-import { createProductionController } from './production.mjs';
 import { createEmailRpcHandler, installEmailRpc, EMAIL_RPC_CHANNEL } from './rpc.mjs';
-import { installProductionChannel } from '../shared/startup.mjs';
+import { installProductionChannel, lazyProduction } from '../shared/startup.mjs';
 import { emailChannelGate } from './availability.mjs';
 
 export const name = 'dsh-im-email-host';
@@ -26,11 +25,17 @@ export async function apply(ctx, config = {}) {
   return installProductionChannel(ctx, config, {
     channel: 'email',
     rpcChannel: EMAIL_RPC_CHANNEL,
-    createProduction: () => createProductionController(ctx, config, config.internals ?? {}),
+    createProduction: () => lazyProduction(() => import('./production.mjs'), ctx, config, config.internals ?? {}),
     createHandler: controller => createEmailRpcHandler(controller),
   });
 }
 
-export { createProductionController } from './production.mjs';
+/**
+ * 惰性转发 createProductionController：production 模块（含渠道 SDK）只在真正
+ * 需要创建 production 时才加载，不在渠道模块被解析时加载。
+ */
+export function createProductionController(...args) {
+  return lazyProduction(() => import('./production.mjs'), ...args);
+}
 export { EMAIL_ENDPOINTS, EMAIL_RPC_CHANNEL, EMAIL_RPC_ENDPOINTS,
   createEmailRpcHandler, installEmailRpc } from './rpc.mjs';

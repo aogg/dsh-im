@@ -94,6 +94,8 @@
 
 Connect IM bots to DeepSeek Harness by scanning a QR code, using an App Manifest, or entering existing bot credentials, and let the local Harness connect outward to a public AI Office. One plugin and one settings entry manage the built-in IM channels and the AI Office Connector. iMessage uses one native Messages.app identity per macOS user account; see the [iMessage channel notes](docs/imessage.md).
 
+Channels are loaded on demand: startup initializes only channels that already have a bot configured. An unconfigured channel keeps its settings entry (so bots can be added at any time) but loads no platform SDK and opens no connection or timer.
+
 ## Interface
 
 ![IM bot settings page](docs/images/imbot_en.png)

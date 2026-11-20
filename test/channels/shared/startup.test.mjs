@@ -62,6 +62,10 @@ async function fixture(t) {
         dshHome: directory, workspace: directory,
         configPath: join(directory, `${id}-config.json`),
         workspacesPath: join(directory, `${id}-workspaces.json`),
+        // 本文件的用例验证的是「渠道启动即创建 production」这条旧语义（加载态切
+        // 真实 controller、启动错误上报、组合宿主乱序启动）。按需启动（未配置渠道
+        // 不创建 production）由 test/host-channel-lazy-startup.test.mjs 专门覆盖。
+        onDemandStartup: false,
         ...overrides,
         internals: {
           createConnectionSupervisor: () => ({ start() { return this; }, async close() {} }),
@@ -208,6 +212,10 @@ test('the composed host serves other real channels while Feishu is loading and a
     }
     return [key, f.config(id, { internals: { ConfigStore } })];
   }));
+  // 本用例的 channels 清单不含 imessage，但宿主仍会挂载它的管理 RPC（按需启动：
+  // 未配置渠道只挂 RPC、不建 production）。把它的 dshHome 指到临时目录，避免探测到
+  // 真实 DSH_HOME 里的配置而真的去建 production。
+  config.imessage = { dshHome: f.directory };
   const internals = Object.fromEntries([
     'installUpdateRpc', 'installInboundTtlRpc', 'installDeliveryRpc', 'installDeliveryHttp',
     'installBotSessionsRpc', 'installSessionSyncCoordinator', 'installHostLanguage',
@@ -222,8 +230,14 @@ test('the composed host serves other real channels while Feishu is loading and a
   try {
     // Allow Cordis to enter its activation callback; Feishu stays gated.
     await new Promise(setImmediate);
-    // 渠道路由 + /dsh-im-sidebar + 提示词页签的 /dsh-im-prompts（c4dadb2b 起）。
-    assert.equal(f.routes.size, channels.length + 2);
+    // 渠道路由 + /dsh-im-sidebar + 提示词页签的 /dsh-im-prompts（c4dadb2b 起）
+    // + 本清单外的 /imessage（未配置渠道按需启动，只挂占位管理路由）。
+    // 占位路由要等「读 config.json 判断是否已配置」这一步异步完成后才挂上，这里等它稳定。
+    for (let attempt = 0; attempt < 200 && f.routes.size < channels.length + 3; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(f.routes.size, channels.length + 3);
+    assert.equal(f.routes.has('/imessage'), true);
     assert.equal(f.routes.has('/dsh-im-sidebar'), true);
     assert.equal(f.routes.has('/dsh-im-prompts'), true);
     await allLoaded.promise;

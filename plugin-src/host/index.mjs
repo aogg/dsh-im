@@ -1,20 +1,12 @@
 import { installGroupHistoryTools } from '../../src/channels/shared/group-history-access.mjs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { apply as applyDingtalk } from './channels/dingtalk/index.mjs';
-import { apply as applyDiscord } from './channels/discord/index.mjs';
-import { apply as applyOffice } from './channels/office/index.mjs';
-import { apply as applyFeishu } from './channels/feishu/index.mjs';
-import { apply as applyQq } from './channels/qq/index.mjs';
-import { apply as applySlack } from './channels/slack/index.mjs';
-import { apply as applyTelegram } from './channels/telegram/index.mjs';
-import { apply as applyWecom } from './channels/wecom/index.mjs';
-import { apply as applyWecomApp } from './channels/wecom-app/index.mjs';
-import { apply as applyWeixin } from './channels/weixin/index.mjs';
-import { apply as applyWhatsapp } from './channels/whatsapp/index.mjs';
-import { apply as applyIMessage } from './channels/imessage/index.mjs';
-import { apply as applyEmail } from './channels/email/index.mjs';
-import { apply as applyMatrix } from './channels/matrix/index.mjs';
+import {
+  installLazyChannelRoute,
+  lazyChannelApply,
+  lazyChannelDirectory,
+} from './channel-lazy-load.mjs';
+import { probeChannelStartup } from './channels/shared/channel-startup-probe.mjs';
 import { installOutboundArtifactTool } from '../../src/channels/shared/semantic/artifact.mjs';
 import { installHostLanguage } from './host-language.mjs';
 import { installHostLanguageRpc } from './host-language-rpc.mjs';
@@ -61,6 +53,9 @@ function channelConfig(config, name, deliveryService, assistantOptions = null, w
     ...(config.workspaceSwitchScope === undefined ? {} : { workspaceSwitchScope: config.workspaceSwitchScope }),
     ...config[name],
   };
+  // 宿主装配默认按需启动：未配置机器人的渠道只挂管理 RPC、不创建 production
+  // （不加载渠道 SDK、不连平台、不起定时器）。可用渠道级配置显式关掉。
+  if (channel.onDemandStartup === undefined) channel.onDemandStartup = true;
   const withAuthority = config.rpcAuthority === undefined
     ? channel
     : { ...channel, rpcAuthority: config.rpcAuthority };
@@ -103,35 +98,39 @@ export function createImHostPlugin(internals = {}) {
   const startStartupNotice = internals.scheduleStartupNotice ?? scheduleStartupNotice;
   const startHostLifecycle = internals.installHostLifecycle ?? installHostLifecycle;
   const makeDeliveryService = internals.createDeliveryService ?? createDeliveryService;
-  const startFeishu = internals.applyFeishu ?? applyFeishu;
-  const startWeixin = internals.applyWeixin ?? applyWeixin;
-  const startDingtalk = internals.applyDingtalk ?? applyDingtalk;
-  const startWecom = internals.applyWecom ?? applyWecom;
-  const startWecomApp = internals.applyWecomApp ?? applyWecomApp;
-  const startQq = internals.applyQq ?? applyQq;
-  const startSlack = internals.applySlack ?? applySlack;
-  const startTelegram = internals.applyTelegram ?? applyTelegram;
-  const startDiscord = internals.applyDiscord ?? applyDiscord;
-  const startOffice = internals.applyOffice ?? applyOffice;
-  const startWhatsapp = internals.applyWhatsapp ?? applyWhatsapp;
-  const startIMessage = internals.applyIMessage ?? applyIMessage;
-  const startEmail = internals.applyEmail ?? applyEmail;
-  const startMatrix = internals.applyMatrix ?? applyMatrix;
+  // 渠道 apply 一律惰性取得：注入覆盖（单测/嵌入式）优先，否则渠道模块在真正
+  // 需要挂载时才被 import；因此启动期不再解析 14 个渠道与它们的重型 SDK。
+  const startFeishu = lazyChannelApply('feishu', internals.applyFeishu);
+  const startWeixin = lazyChannelApply('weixin', internals.applyWeixin);
+  const startDingtalk = lazyChannelApply('dingtalk', internals.applyDingtalk);
+  const startWecom = lazyChannelApply('wecom', internals.applyWecom);
+  const startWecomApp = lazyChannelApply('wecomApp', internals.applyWecomApp);
+  const startQq = lazyChannelApply('qq', internals.applyQq);
+  const startSlack = lazyChannelApply('slack', internals.applySlack);
+  const startTelegram = lazyChannelApply('telegram', internals.applyTelegram);
+  const startDiscord = lazyChannelApply('discord', internals.applyDiscord);
+  const startOffice = lazyChannelApply('office', internals.applyOffice);
+  const startWhatsapp = lazyChannelApply('whatsapp', internals.applyWhatsapp);
+  const startIMessage = lazyChannelApply('imessage', internals.applyIMessage);
+  const startEmail = lazyChannelApply('email', internals.applyEmail);
+  const startMatrix = lazyChannelApply('matrix', internals.applyMatrix);
+  // 第三个元素：该渠道是否有注入的 apply 覆盖（单测/嵌入式）。有覆盖时它本来就是
+  // 「已加载的渠道实现」，不需要惰性加载，也不参与「未配置就不 import」的跳过。
   const channels = [
-    ['feishu', startFeishu],
-    ['weixin', startWeixin],
-    ['dingtalk', startDingtalk],
-    ['wecom', startWecom],
-    ['wecomApp', startWecomApp],
-    ['qq', startQq],
-    ['slack', startSlack],
-    ['telegram', startTelegram],
-    ['discord', startDiscord],
-    ['whatsapp', startWhatsapp],
-    ['imessage', startIMessage],
-    ['email', startEmail],
-    ['matrix', startMatrix],
-    ['office', startOffice],
+    ['feishu', startFeishu, typeof internals.applyFeishu === 'function'],
+    ['weixin', startWeixin, typeof internals.applyWeixin === 'function'],
+    ['dingtalk', startDingtalk, typeof internals.applyDingtalk === 'function'],
+    ['wecom', startWecom, typeof internals.applyWecom === 'function'],
+    ['wecomApp', startWecomApp, typeof internals.applyWecomApp === 'function'],
+    ['qq', startQq, typeof internals.applyQq === 'function'],
+    ['slack', startSlack, typeof internals.applySlack === 'function'],
+    ['telegram', startTelegram, typeof internals.applyTelegram === 'function'],
+    ['discord', startDiscord, typeof internals.applyDiscord === 'function'],
+    ['whatsapp', startWhatsapp, typeof internals.applyWhatsapp === 'function'],
+    ['imessage', startIMessage, typeof internals.applyIMessage === 'function'],
+    ['email', startEmail, typeof internals.applyEmail === 'function'],
+    ['matrix', startMatrix, typeof internals.applyMatrix === 'function'],
+    ['office', startOffice, typeof internals.applyOffice === 'function'],
   ];
   return Object.freeze({
     name,
@@ -609,9 +608,26 @@ export function createImHostPlugin(internals = {}) {
     const failures = [];
     // Each channel mounts its management RPC before awaiting initialization.
     // Start them together so a slow channel cannot leave later routes absent.
-    await Promise.all(channels.map(async ([channel, start]) => {
+    await Promise.all(channels.map(async ([channel, start, injected]) => {
       try {
-        await start(ctx, channelConfig(config, channel, deliveryService, assistantOptions, workspaceSwitchOptions));
+        const channelSettings = channelConfig(config, channel, deliveryService, assistantOptions, workspaceSwitchOptions);
+        let probe;
+        // 按需启动的第二个层次：先读配置判断「这个渠道到底有没有机器人」，未配置时
+        // 连渠道模块都不 import（不解析渠道代码/rpc/i18n，更不碰平台 SDK），只挂一条
+        // 占位管理路由；设置页第一次请求时才 import 并安装真实 handler。
+        if (!injected && channelSettings.onDemandStartup === true) {
+          probe = await probeChannelStartup(channelSettings, lazyChannelDirectory(channel), { logger });
+          if (probe.configured !== true) {
+            installLazyChannelRoute(ctx, { channel, config: channelSettings, logger });
+            logger.info?.(
+              `[dsh-im][channel-startup] channel=${channel} action=lazy-route `
+              + `botCount=${probe.botCount} configPath=${probe.configPath} reason=${probe.reason} `
+              + '(未配置机器人：不加载渠道代码，只挂占位管理路由)',
+            );
+            return;
+          }
+        }
+        await start(ctx, channelSettings, probe);
       } catch (error) {
         failures.push(error);
         logger.error?.(`[dsh-im] failed to activate ${channel}; continuing with the remaining channels`, error);

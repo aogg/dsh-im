@@ -34,6 +34,8 @@ const required = [
   'plugin-src/client/i18n.js',
   'plugin-src/client/update-panel.js',
   'plugin-src/client/context-enhancement.js',
+  'plugin-src/host/channel-lazy-load.mjs',
+  'plugin-src/host/channels/shared/channel-startup-probe.mjs',
   'plugin-src/host/update-service.mjs',
   'plugin-src/host/update-runtime.mjs',
   'plugin-src/host/update-rpc.mjs',
@@ -65,9 +67,27 @@ const required = [
 ];
 await Promise.all(required.map((path) => access(resolve(root, path))));
 
+const fetchText = async (path) => readFile(resolve(root, path), 'utf8');
+// 代码分割后入口只引用一部分 chunk，内容校验（渠道 RPC 路由等）要看「入口 + 全部
+// chunk」；而「启动路径」校验只看入口本身——这是本次启动性能改造的验收点。
+const hostEntry = await fetchText('lib/index.js');
+const chunkDirectory = resolve(root, 'lib/chunks');
+const chunkEntries = (await readdir(chunkDirectory, { withFileTypes: true }))
+  .filter((entry) => entry.isFile() && entry.name.endsWith('.js'))
+  .map((entry) => entry.name)
+  .sort();
+if (chunkEntries.length === 0) {
+  throw new Error('lib/chunks is missing: rebuild the host bundle with code splitting');
+}
+const chunkSizes = new Map();
+for (const name of chunkEntries) {
+  chunkSizes.set(name, (await stat(resolve(chunkDirectory, name))).size);
+}
+const chunkTexts = await Promise.all(chunkEntries.map((name) => fetchText(`lib/chunks/${name}`)));
+const host = [hostEntry, ...chunkTexts].join('\n');
+
 const [
   client,
-  host,
   patch,
   manifestText,
   lockText,
@@ -77,7 +97,6 @@ const [
   executable,
 ] = await Promise.all([
   readFile(resolve(root, 'lib/client.js'), 'utf8'),
-  readFile(resolve(root, 'lib/index.js'), 'utf8'),
   readFile(resolve(root, 'cordis.patch.yml'), 'utf8'),
   readFile(resolve(root, 'package.json'), 'utf8'),
   readFile(resolve(root, 'package-lock.json'), 'utf8'),
@@ -210,10 +229,126 @@ if (!client.includes('container-type: inline-size')
   || !client.includes('@container (max-width: 680px)')) {
   throw new Error('client bundle does not contain the narrow-panel DingTalk QR layout');
 }
-for (const marker of ['/feishu', '/weixin', '/dingtalk', '/wecom', '/qq', '/slack', '/telegram', '/discord', '/whatsapp', '/matrix']) {
+// 渠道 RPC 提供者必须存在于产物中，但**不能**出现在入口里：入口若静态引用渠道，
+// 启动就会解析渠道代码与重型 SDK（本次启动性能改造禁止的回退）。
+const channelRouteMarkers = [
+  ['/feishu', 'feishu'], ['/weixin', 'weixin'], ['/dingtalk', 'dingtalk'],
+  ['/wecom', 'wecom'], ['/qq', 'qq'], ['/slack', 'slack'], ['/telegram', 'telegram'],
+  ['/discord', 'discord'], ['/whatsapp', 'whatsapp'], ['/matrix', 'matrix'],
+];
+const channelChunkNamePattern = /^(?:feishu|weixin|dingtalk|wecom|wecom-app|qq|slack|telegram|discord|whatsapp|imessage|email|matrix|office)-/u;
+const staticChannelChunkReferences = [...hostEntry.matchAll(/(?:from|import)\s*["']\.\/chunks\/([^"']+)["']/gu)]
+  .map((match) => match[1])
+  .filter((name) => channelChunkNamePattern.test(name));
+if (staticChannelChunkReferences.length > 0) {
+  throw new Error(
+    `host entry statically imports channel chunks (${staticChannelChunkReferences.join(', ')}); `
+    + 'channels must load lazily',
+  );
+}
+for (const [marker, channel] of channelRouteMarkers) {
   if (!host.includes(marker)) {
-    throw new Error(`host bundle does not contain the internal ${marker} RPC provider`);
+    throw new Error(`host artifacts do not contain the internal ${marker} RPC provider`);
   }
+  // 入口必须持有静态路由表：未配置的渠道要在「导入渠道模块之前」就能挂占位管理路由。
+  if (!hostEntry.includes(`"${marker}"`)) {
+    throw new Error(`host entry is missing the static lazy route-table entry for ${marker}`);
+  }
+  // 但入口只能动态引用渠道 chunk（惰性加载），不能静态 import。
+  if (!hostEntry.includes(`import("./chunks/${channel}-`)) {
+    throw new Error(`host entry does not lazily import a dedicated ${channel} chunk`);
+  }
+}
+// 重型 SDK 必须落在**非静态**引用的 chunk 里：入口静态 import 的 chunk 体积合计
+// 受控，且单个静态 chunk 不能超过 1MB（超过就意味着某个大依赖又回到启动路径）。
+const staticChunkImports = new Set([
+  ...[...hostEntry.matchAll(/(?:from|import)\s*["']\.\/chunks\/([^"']+)["']/gu)]
+    .map((match) => match[1]),
+]);
+let staticChunkBytes = 0;
+for (const name of staticChunkImports) {
+  const bytes = chunkSizes.get(name) ?? (await stat(resolve(chunkDirectory, name))).size;
+  staticChunkBytes += bytes;
+  if (bytes > 1024 * 1024) {
+    throw new Error(`startup path statically imports a heavy chunk (${name}, ${bytes} bytes)`);
+  }
+}
+const largestChunk = [...chunkSizes.entries()].sort((left, right) => right[1] - left[1])[0];
+if (largestChunk && staticChunkImports.has(largestChunk[0])) {
+  throw new Error(`the largest chunk ${largestChunk[0]} is statically imported at startup`);
+}
+// ////////////////  渠道 chunk 的静态闭包  start  ////////////////////////////////////
+// 只看入口不够：宿主启动时只要把某个渠道模块 import 进来，那个渠道 chunk 的整条
+// 静态 import 链都会解析（历史事故：whatsapp 渠道入口静态再导出 WhatsappRuntime，
+// 把 4.47MB 的 baileys chunk 拉回启动路径）。所以这里逐个算渠道 chunk 的静态闭包：
+// - 闭包里不得出现单个 >1MB 的 chunk（重型 SDK 的 chunk 都在 2MB 以上）；
+// - 相对「入口静态闭包」的增量不得 >0.8MB（共享 chunk 本来就在启动路径上）；
+// - 闭包总体积不得 >1.7MB（含共享 0.9MB；飞书另有既有 rpc→客户端 i18n 耦合 0.65MB）。
+const chunkTextByName = new Map(chunkEntries.map((name, index) => [name, chunkTexts[index]]));
+const chunkDependencies = (text) => new Set(
+  [...text.matchAll(/(?:from|import)\s*["']\.\/([^"'/]+\.js)["']/gu)].map((match) => match[1]),
+);
+const staticClosure = (names) => {
+  const seen = new Set();
+  const stack = [...names];
+  while (stack.length > 0) {
+    const name = stack.pop();
+    if (seen.has(name)) continue;
+    seen.add(name);
+    for (const dependency of chunkDependencies(chunkTextByName.get(name) ?? '')) {
+      if (chunkSizes.has(dependency)) stack.push(dependency);
+    }
+  }
+  return seen;
+};
+// 入口静态闭包（这些 chunk 启动时必然解析，算作共享成本）
+const entryStaticClosure = new Set();
+{
+  const stack = [...staticChunkImports];
+  while (stack.length > 0) {
+    const name = stack.pop();
+    if (entryStaticClosure.has(name)) continue;
+    entryStaticClosure.add(name);
+    for (const dependency of chunkDependencies(chunkTextByName.get(name) ?? '')) {
+      if (chunkSizes.has(dependency)) stack.push(dependency);
+    }
+  }
+}
+const channelChunkNames = chunkEntries.filter(
+  (name) => /^(?:feishu|weixin|dingtalk|wecom|wecom-app|qq|slack|telegram|discord|whatsapp|imessage|email|matrix|office)-/u.test(name),
+);
+if (channelChunkNames.length < 14) {
+  throw new Error(`expected one dedicated chunk per channel, found ${channelChunkNames.length}`);
+}
+const channelClosureReport = [];
+for (const name of channelChunkNames) {
+  const closure = staticClosure([name]);
+  let totalBytes = 0;
+  let extraBytes = 0;
+  for (const member of closure) {
+    const bytes = chunkSizes.get(member);
+    totalBytes += bytes;
+    if (!entryStaticClosure.has(member)) extraBytes += bytes;
+    if (bytes > 1024 * 1024) {
+      throw new Error(
+        `channel chunk ${name} statically depends on a heavy chunk (${member}, ${bytes} bytes); `
+        + 'channel entries must not re-export heavy runtime modules',
+      );
+    }
+  }
+  if (extraBytes > 800 * 1024) {
+    throw new Error(
+      `channel chunk ${name} adds ${extraBytes} bytes outside the startup closure; expected under 0.8MB`,
+    );
+  }
+  if (totalBytes > 1.7 * 1024 * 1024) {
+    throw new Error(`channel chunk ${name} static closure is ${totalBytes} bytes; expected under 1.7MB`);
+  }
+  channelClosureReport.push(`${name}:${Math.round(totalBytes / 1024)}KB`);
+}
+// ////////////////  渠道 chunk 的静态闭包  end //////////////////////////////////////
+if (staticChunkBytes > 4 * 1024 * 1024) {
+  throw new Error(`startup path parses ${staticChunkBytes} bytes of chunks; expected under 4MB`);
 }
 for (const marker of ['update.status', 'update.check', 'update.install']) {
   if (!host.includes(marker) || !client.includes(marker)) {

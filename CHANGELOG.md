@@ -4,6 +4,30 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.44] - 2026-11-20
+
+### Changed / 变更
+
+- **启动性能：渠道按需加载 + 代码分割**。此前宿主入口静态 import 14 个渠道，每个渠道又静态 import 自己的 `production.mjs`，`production.mjs` 再静态 import 重型平台 SDK（飞书 `@larksuiteoapi/node-sdk`、WhatsApp `@whiskeysockets/baileys`、Matrix、邮件 `imapflow`/`mailparser`/`nodemailer`…），并且 `apply()` 无条件为 14 个渠道创建 production —— 一个机器人都没配置的渠道也要解析 SDK、建 controller、起连接与定时器。本版本改成「按名字惰性加载 + 按配置决定是否初始化」：
+  - `plugin-src/host/build.mjs`：改为 esbuild 代码分割（`outdir: lib`、`format: esm`、`splitting: true`、`chunkNames: 'chunks/[name]-[hash]'`、`entryNames: '[name]'`），保留原有 externals / banner / minify / 飞书 SDK 握手补丁；构建前先清空 `lib/chunks`，构建后打印入口与每个 chunk 的体积。`lib/index.js` 仍是 `package.json` 的 `main`，产物结构变为 `lib/index.js` + `lib/chunks/*.js`。
+  - `plugin-src/host/channel-lazy-load.mjs`（新增）：渠道名 → `() => import('./channels/<渠道>/index.mjs')` 的惰性加载表，`lazyChannelApply(channel, override)` 保留「注入 `internals.applyXxx` 覆盖」这一既有扩展点（单测与嵌入式装配仍可注入）。
+  - `plugin-src/host/index.mjs`：去掉 14 个渠道的静态 import，改为惰性加载表；`channelConfig()` 为每个渠道默认下发 `onDemandStartup: true`（渠道级配置可显式关掉，回到旧的「无条件创建 production」语义）。
+  - 14 个 `plugin-src/host/channels/<渠道>/index.mjs`：不再在模块顶层 import `production.mjs`，`createProduction` 改为 `lazyProduction(() => import('./production.mjs'), …)`（新增于 `shared/startup.mjs`）；原来静态再导出 `createProductionController` 的地方改成惰性转发函数，对外 API 形状不变。
+  - `plugin-src/host/channels/shared/startup.mjs`：`installProductionChannel()` 新增按需启动能力——先挂管理 RPC，再探测配置；已配置机器人的渠道照旧启动时创建 production，未配置的渠道只挂 RPC 并跳过创建（不加载渠道 SDK、不连平台、不起定时器）；之后任意一次管理 RPC 调用（设置页读状态、添加机器人等）会在**同一次调用内**惰性 `ensureProduction()`，因此设置界面照常可用；初始化失败只记录一次启动错误、不反复重试，上下文已开始清理时不再创建。
+  - `plugin-src/host/channels/shared/channel-startup-probe.mjs`（新增）：「这个渠道是否配置了机器人」的唯一判定入口——读 `<dshHome>/integrations/dsh-<渠道>/config.json`（支持 `dataDir` / `configPath` 覆盖），`bots` 数组（微信个人号是 `accounts`）里至少一条未被标记 `deletionPending` / `disabled` / `enabled: false` 的记录即算已配置；Office 没有机器人概念，按 `deviceId` + `deviceTokenRef` 判定。配置文件不存在视为未配置；JSON 解析失败、文档形状非法、读取失败（权限/IO）同样按未配置处理，但都会记一条带 `[dsh-im][channel-startup]` 标签与字段名（含中文意义）的日志，禁止静默吞掉。
+  - `plugin-src/host/channels/imessage/index.mjs`：改走 `installProductionChannel`（与其它渠道同一条安装/清理路径），顺带获得按需启动与加载态 RPC 能力。
+  - **渠道入口不再静态再导出重型 runtime/controller**：此前每个渠道入口文件末尾都有 `export { XxxRuntime } from '../../../../src/channels/<渠道>/<渠道>-runtime.mjs'` 之类的再导出，而入口本身是启动期就要 import 的——WhatsApp 的 `WhatsappRuntime` 顶层静态 import `@whiskeysockets/baileys`，于是「WhatsApp 一个机器人都没配」也会把 4.47MB 的 baileys chunk 拉回启动路径（实测该渠道 chunk 的静态闭包 5.80MB）。本版本删除 14 个渠道入口对 `src/channels/*/{*-controller,*-runtime,multi-bot-controller}.mjs` 与 `./connection-supervisor.mjs` 的静态再导出（仓库内没有任何调用方；需要这些类的调用方直接 import src 路径，或走 `createProductionController` 的惰性转发），并在文件末尾注释说明原因。修复后各渠道 chunk 静态闭包降到 0.90~1.63MB（共享 i18n chunk 0.91MB 本来就在启动路径上）。
+  - **未配置渠道不再被 import**：`activateChannels` 原来会为 14 个渠道都调用 apply（只是不建 production），渠道代码、rpc 与 i18n 仍会被解析。现在宿主先 `probeChannelStartup()` 读配置，未配置的渠道**不 import 渠道模块**，只在 `plugin-src/host/channel-lazy-load.mjs` 的静态路由表（14 条 `*_RPC_CHANNEL` 常量，注释说明重复来源，单测与真实常量逐条比对）上挂一条**占位管理路由**：权限/请求体校验与真实安装走同一条 `registerManagementRpc` 路径，首次请求才 `import()` 渠道模块、安装真实 handler，并在**同一次调用内**转发（单飞、可并发首调用只装一次、`ctx.effect` 清理、安装失败记日志并返回可读启动错误）。真实安装通过 `config.rpcRouteBridge.setHandler()` 接管占位路由槽，不重复注册第二条路由（Connection 的 exact Fetch 路由重名会抛错）；不识桥接的渠道（如被注入 controller 的嵌入式装配）会释放占位路由后重试一次。已配置渠道仍走原路径（探测结果随参数传下去，避免二次读盘）。
+  - 度量口径修正：之前只测「`import('lib/index.js')`」，不含真正的 `applyChannels`（会 import 14 个渠道模块与它们的 production 模块）。修正后同机交替 5 次取中位（CPU user+sys / 峰值 RSS）：①只要入口 **0.58s / 91MB**；②入口 + 14 个渠道模块 + 14 个 production 模块（≈旧启动会 import 的模块集合）**3.18s / 203MB**；③修完后「已配置渠道 import、未配置不 import」（本机只配置飞书）**1.63s / 125MB**。与旧单文件产物直接交替对比：**3.35s / 214MB → 1.49s / 126MB**（中位，CPU 省约 1.86s、RSS 省约 88MB；机器上同时有其它全套测试在跑，wall 时间噪声大，故用 CPU 与峰值 RSS）。
+  - 实测（同机、连跑交替 5 次取中位，仅统计 `import('lib/index.js')` 这一层）：顶层导入 CPU 时间约 **966ms → 332ms**、RSS 约 **219MB → 91MB**；入口体积 **10.5MB → 178KB**，重型依赖落到按需 chunk（最大的 4.47MB baileys/WhatsApp chunk 与 2.04MB 飞书 SDK chunk 都不在入口的静态闭包里）。完整启动口径见下方「度量口径修正」。
+  - **Startup performance: lazy, per-channel loading plus code splitting.** The host entry used to import all 14 channels, each of which imported its `production.mjs`, which in turn imported the heavy platform SDKs; `apply()` also created a production for every channel even with zero bots configured. The entry is now a lazy name→loader table, each channel's `production.mjs` is only `await import(...)`-ed inside `createProduction`, and channels without a configured bot mount only their management RPC (no SDK, no connection, no timer). The first management request on such a channel initializes it inside that same call, so the settings page keeps working.
+
+### Tests / 测试
+
+- 新增 `test/host-channel-lazy-startup.test.mjs`：守护「宿主入口不静态 import 渠道模块」「每个渠道入口只在 `createProduction` 内动态 import `production.mjs`」「注入覆盖仍优先」「配置探测（缺失 / 空数组 / 删除中 / accounts / Office 设备 / JSON 损坏并记日志）」「未配置渠道只挂 RPC、首次请求才创建 production、删机器人后不重建」「已配置渠道启动即创建 production」「懒初始化失败只报一次错」「构建产物启动路径不静态引用重型 chunk 与渠道 RPC 提供者」。
+- `test/channels/shared/startup.test.mjs`：fixture 显式使用 `onDemandStartup: false`（该文件验证的是旧的「启动即创建 production」语义），组合宿主用例补上 `/imessage` 路由（未配置渠道只挂 RPC），并补注释说明按需启动由新用例覆盖。
+- `scripts/verify-package.mjs`：内容校验改为「入口 + 全部 `lib/chunks/*.js`」；新增启动路径校验——渠道 RPC 路由字面量与重型 chunk 不得出现在入口、每个渠道必须有专属惰性 chunk、入口静态引用的 chunk 合计不超过 4MB 且单个不超过 1MB、最大的 chunk 不得被入口静态引用。
+
 ## [5.8.43] - 2026-11-19
 
 ### Added / 新增
