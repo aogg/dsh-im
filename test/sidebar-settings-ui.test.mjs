@@ -113,23 +113,48 @@ function syncHarness(t) {
   });
   t.after(() => sync.dispose());
   return { sync, calls, visible, timers, tick() {
-    const [key, timer] = timers.entries().next().value;
-    timers.delete(key); timer.callback();
+    const entry = timers.entries().next().value;
+    assert.ok(entry, 'a timer must be scheduled before ticking');
+    timers.delete(entry[0]);
+    entry[1].callback();
   } };
 }
 
-test('visibility sync applies startup and cross-client changes and retains visibility on failure', async (t) => {
+test('visibility sync reads once at startup and schedules no periodic poll', async (t) => {
   const host = syncHarness(t);
+  assert.equal(host.calls.length, 1, 'startup performs exactly one Host read');
+  assert.equal(host.timers.size, 0, 'the startup read does not arm a timer');
   host.calls[0].resolve(result('auto', false));
   await flush();
   assert.deepEqual(host.visible, [false]);
-  assert.equal([...host.timers.values()][0].delay, 30_000);
-  host.tick(); host.calls[1].resolve(result('auto', true)); await flush();
+  assert.equal(host.calls.length, 1, 'nothing else is read after startup');
+  assert.equal(host.timers.size, 0, 'the finished startup read never re-arms a 30 s poll');
+  host.sync.refresh();
+  assert.equal([...host.timers.values()][0].delay, 0, 'an explicit refresh reads immediately');
+  host.tick();
+  assert.equal(host.calls.length, 2);
+  host.calls[1].resolve(result('auto', true));
+  await flush();
   assert.deepEqual(host.visible, [false, true]);
-  host.sync.refresh(); host.tick(); host.calls[2].reject(Error('offline')); await flush();
-  assert.deepEqual(host.visible, [false, true]);
-  host.tick(); host.calls[3].resolve({ ok: false }); await flush();
-  assert.deepEqual(host.visible, [false, true]);
+  assert.equal(host.timers.size, 0, 'a finished refresh does not poll again');
+});
+
+test('failed reads retain the last confirmed visibility and arm no retry timer', async (t) => {
+  const host = syncHarness(t);
+  host.calls[0].reject(Error('offline'));
+  await flush();
+  assert.deepEqual(host.visible, [], 'a failed startup read keeps the entry hidden');
+  assert.equal(host.timers.size, 0, 'a failed read does not retry on a timer');
+  host.sync.refresh(); host.tick();
+  host.calls[1].resolve({ ok: false });
+  await flush();
+  assert.deepEqual(host.visible, [], 'an error response keeps the last confirmed visibility');
+  assert.equal(host.timers.size, 0);
+  host.sync.refresh(); host.tick();
+  host.calls[2].resolve(result('auto', true));
+  await flush();
+  assert.deepEqual(host.visible, [true]);
+  assert.equal(host.timers.size, 0);
 });
 
 test('in-flight reads cannot undo a saved preference or resurrect an unmounted entry', async (t) => {
@@ -137,13 +162,18 @@ test('in-flight reads cannot undo a saved preference or resurrect an unmounted e
   host.sync.apply(result('hide', false));
   host.calls[0].resolve(result('auto', true)); await flush();
   assert.deepEqual(host.visible, [false]);
-  host.tick();
+  assert.equal(host.timers.size, 0);
+  host.sync.refresh(); host.tick();
   host.sync.refresh(); host.sync.refresh();
+  assert.equal(host.timers.size, 0, 'refreshes during a read queue no timer of their own');
   host.calls[1].resolve(result('auto', true)); await flush();
   assert.deepEqual(host.visible, [false], 'read predating channel mutation is stale');
+  assert.equal([...host.timers.values()][0].delay, 0, 'a refresh requested mid-read runs right after it');
   host.tick(); host.calls[2].resolve(result('auto', false)); await flush();
   assert.deepEqual(host.visible, [false, false]);
-  host.tick(); host.sync.dispose();
+  assert.equal(host.timers.size, 0);
+  host.sync.refresh(); host.tick();
+  host.sync.dispose();
   assert.equal(host.calls[3].signal.aborted, true);
   host.calls[3].resolve(result('show', true)); await flush();
   assert.deepEqual(host.visible, [false, false]);

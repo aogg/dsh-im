@@ -15,11 +15,12 @@ function settingsResult(result) {
   return value;
 }
 
-/** One small Host read at startup and after management calls. A slow fallback
- * observes changes made by another client without mounting a management panel. */
+/** Reads the Host once at startup and once after each management call — no
+ * periodic polling. A mode saved in another client is picked up on the next
+ * page refresh or the next management operation in this client. Calls that
+ * arrive while a read is in flight are coalesced into one immediate follow-up. */
 export function installSidebarVisibilitySync({ rpcCall, setVisible,
   setTimeoutFn = globalThis.setTimeout, clearTimeoutFn = globalThis.clearTimeout,
-  pollMs = 30_000,
 }) {
   const abort = new AbortController();
   let timer;
@@ -44,7 +45,11 @@ export function installSidebarVisibilitySync({ rpcCall, setVisible,
       // Settings and plugin details remain available independently.
     } finally {
       running = false;
-      schedule(pending ? 0 : pollMs);
+      // Periodic rescheduling is disabled on purpose (no 30 s poll): only a
+      // refresh requested while this read was in flight runs again right away.
+      // To restore polling, re-add a timed reschedule here, e.g.
+      // `schedule(pending ? 0 : pollMs)` with `pollMs` back as a parameter.
+      if (pending) schedule(0);
     }
   };
   void refresh();

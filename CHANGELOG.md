@@ -4,6 +4,21 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.46] - 2026-11-23
+
+### Changed / 变更
+
+- **停用侧边栏入口可见性的 30 秒轮询**。`plugin-src/client/sidebar-settings.js` 的 `installSidebarVisibilitySync` 原来每次读取后都会再排一个 30 秒定时器，即使在没有任何管理操作的空闲页面上，也会每 30 秒向 Host 发一次 `settings.sidebar-entry.get`。本版本删掉 `pollMs` 与周期重排：启动时读一次（保留，否则左侧「IM机器人」入口永远不出现），之后只在管理操作成功或 `refresh()` 被调用时按需再读一次。`revision` / `pending` 合并逻辑与「读取失败保留上次确认可见性」的行为不变——期间有人请求过刷新（`pending`）时仍在读取结束后立即补跑一次，只是不再有定时唤醒。
+  - `test/sidebar-settings-ui.test.mjs`：改为断言「启动只读一次且不排定时器」「`refresh()` 立刻读一次、读完后不再排定时器」「启动读取失败 / 错误响应都保留上次可见性且不排重试定时器」「in-flight 读取不能覆盖已保存偏好」，并保留 mid-read 请求合并成一次立即补跑的用例。
+  - `docs/client-integration.md`：同步说明改为「其他客户端在刷新页面或下一次管理操作后同步」。
+
+### Behaviour change / 行为变更
+
+- **别的浏览器／电脑改了「侧边栏入口」设置后，需要刷新页面（或在那一侧做一次管理操作）才同步**：当前客户端不再靠 30 秒轮询自行发现远端改动。本客户端的保存仍会立即生效；启动时那次读取、以及每次管理操作后的按需读取都不受影响。
+
+- **Disabled the 30-second poll for sidebar-entry visibility.** `installSidebarVisibilitySync` used to re-arm a 30 s timer after every read, so an idle page still asked the Host for `settings.sidebar-entry.get` every 30 seconds. The `pollMs` option and the periodic reschedule are gone: one read at startup (kept — otherwise the left sidebar entry would never appear) and one on demand after management calls or an explicit `refresh()`. The `revision`/`pending` coalescing and the "retain the last confirmed visibility on a failed read" behaviour are unchanged; a refresh requested while a read is in flight still runs once immediately afterwards, there is just no timed wake-up.
+- **A mode saved in another browser/computer now shows up only after that client reloads the page or performs its next management operation** instead of within about 30 seconds. Saving in the current client still applies immediately.
+
 ## [5.8.45] - 2026-11-20
 
 ### Changed / 变更
