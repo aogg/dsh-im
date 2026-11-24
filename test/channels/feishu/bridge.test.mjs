@@ -15389,36 +15389,81 @@ test('a plain session-sync DM question still presents without topic anchoring', 
   assert.equal(creates.length, 1);
 });
 
-// ── 运行中会话：[unavailable, count] 内容签名（5.8.9 总入口改版）────────────
+// ── 运行中会话：事件驱动刷新 + [unavailable, count] 签名（5.8.47 去轮询）──────
 
-test('the silent running-session refresh patches only on count or failure changes', async (t) => {
-  // 静默刷新由 5 秒 interval 驱动；用假时钟推进，避免真实等待。
-  t.mock.timers.enable({ apis: ['setInterval'] });
+/**
+ * 运行中区块 fixture 的 harness：sessionsHarness 的取数能力，加上 watchHarness
+ * 那种「监听器放进数组、由测试直接推 session/event」的注入方式，断言不依赖真实 mux。
+ */
+function runningRefreshHarness(count, listeners = []) {
+  return {
+    ...sessionsHarness(count),
+    watchHarnessEvents: ({ signal, onSessionEvent, onReconnect }) => {
+      listeners.push({ signal, onSessionEvent, onReconnect });
+      return new Promise((resolve) => {
+        if (signal.aborted) resolve();
+        else signal.addEventListener('abort', resolve, { once: true });
+      });
+    },
+  };
+}
+
+/**
+ * 事件驱动刷新 fixture：bridge + 事件注入器 + 假时钟窗口推进器。
+ *
+ * 去抖窗口是一次性 fire-and-forget 的 setTimeout，`tick(300)` 只负责开火；
+ * 之后的取数与 patch 都是微任务，所以必须用 macrotask 边界（setImmediate，不受
+ * 被假化的 setTimeout 影响）把这一轮的 promise 链冲干净再断言。
+ */
+function runningRefreshFixture(t, {
+  overview = { sessions: [{ sessionId: 's-1', title: '任务 A', botId: 'bot-self', asking: false }] },
+  signal = null,
+} = {}) {
+  // 只假 setTimeout：300ms 去抖窗口靠 tick 推进，setImmediate 仍是真的。
+  t.mock.timers.enable({ apis: ['setTimeout'] });
   const fixture = stateFixture();
   const sent = [];
   const patches = [];
-  let overview = { sessions: [{ sessionId: 's-1', title: '任务 A', botId: 'bot-self', asking: false }] };
-  let fetches = 0;
+  const listeners = [];
+  // 取数结果与计数放在可变对象里，测试改它即可模拟运行中数量变化。
+  const data = { overview, fetches: 0 };
   const bridge = new FeishuHarnessBridge({
     client: cardClient(async (outgoing) => sent.push(outgoing), async (request) => {
       patches.push(request);
     }),
     channel: {},
-    harness: sessionsHarness(1),
+    harness: runningRefreshHarness(1, listeners),
     state: fixture.state,
     status: bridgeStatus(),
     allowedSenderOpenIds: new Set(['ou_owner']),
     botId: 'bot-self',
     runningSessionsFor: async () => {
-      fetches += 1;
-      return overview;
+      data.fetches += 1;
+      return data.overview;
     },
     logger: { info() {}, warn() {}, error() {} },
+    ...(signal ? { signal } : {}),
   });
+  /** 把一条 harness 事件推给 bridge（watcher 由构造函数的 queueMicrotask 订阅）。 */
+  const emit = (type, seq, sessionId = 'session-01') => {
+    assert.equal(listeners.length, 1, 'the harness event watcher must be subscribed');
+    listeners[0].onSessionEvent({ sessionId, event: { type, seq, data: {} } });
+  };
+  /** 推进 300ms 去抖窗口，并等这一轮刷新彻底落定。 */
+  const settle = async (ms = 300) => {
+    t.mock.timers.tick(ms);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  return { bridge, sent, patches, listeners, data, emit, settle, fixture };
+}
+
+test('the running-session refresh patches only on count or failure changes', async (t) => {
+  const { bridge, sent, patches, data, emit, settle } = runningRefreshFixture(t);
 
   await bridge.accept(event('running-menu-open', '/m', { senderOpenId: 'ou_owner' }));
   await bridge.waitForIdle();
-  assert.equal(fetches, 1, 'the menu build fetches the overview once');
+  assert.equal(data.fetches, 1, 'the menu build fetches the overview once');
   // cardClient 已把 interactive 内容解析成对象。
   const menu = sent.at(-1).content;
   assert.equal(buttonsFromCard(menu).filter((button) => callbackAction(button) === 'running').length, 1,
@@ -15428,28 +15473,21 @@ test('the silent running-session refresh patches only on count or failure change
   // cardClient 从 om_card_1 顺序编号：这张初始菜单卡就是后续 patch 的目标。
   const messageId = 'om_card_1';
 
-  // interval 回调是 fire-and-forget promise：tick 之后用 macrotask 边界把微任务
-  // 链冲干净，确保下一次 tick 前上一次刷新已落定（inFlight 已复位）。
-  const flushRefresh = async () => {
-    await new Promise((resolve) => setImmediate(resolve));
-    await new Promise((resolve) => setImmediate(resolve));
-  };
-
   // 逐行字段全变（改名、asking 翻转、归属变化），数量不变：签名不变，不 patch。
-  overview = { sessions: [{ sessionId: 's-1', title: '任务 A 改名', botId: 'bot-other', asking: true }] };
-  t.mock.timers.tick(5_000);
-  await flushRefresh();
-  assert.equal(fetches, 2, 'the silent refresh must keep re-reading the overview');
+  data.overview = { sessions: [{ sessionId: 's-1', title: '任务 A 改名', botId: 'bot-other', asking: true }] };
+  emit('turn/end', 1);
+  await settle();
+  assert.equal(data.fetches, 2, 'a turn/end event must re-read the overview exactly once');
   assert.equal(patches.length, 0, 'line-level changes must not patch the menu card');
 
   // 数量变化才 patch：原地重写同一张菜单卡，标题行与总入口数量同步更新。
-  overview = { sessions: [
+  data.overview = { sessions: [
     { sessionId: 's-1', title: '任务 A 改名', botId: 'bot-other', asking: true },
     { sessionId: 's-2', title: '任务 B', botId: 'bot-self' },
   ] };
-  t.mock.timers.tick(5_000);
-  await flushRefresh();
-  assert.equal(fetches, 3, 'the count change must trigger exactly one more fetch');
+  emit('turn/start', 2);
+  await settle();
+  assert.equal(data.fetches, 3, 'the count change must trigger exactly one more fetch');
   assert.equal(patches.length, 1, 'exactly one patch for one count change');
   assert.equal(patches[0].path.message_id, messageId, 'the patch rewrites the same menu card');
   // patch 请求体里的 content 才是 JSON 字符串。
@@ -15458,9 +15496,9 @@ test('the silent running-session refresh patches only on count or failure change
   assert.match(JSON.stringify(patched), /查看全部（共 2 个）/u);
 
   // 失败降级同样是可见变化：patch 成降级提示，总入口消失。
-  overview = { sessions: [], unavailable: true };
-  t.mock.timers.tick(5_000);
-  await flushRefresh();
+  data.overview = { sessions: [], unavailable: true };
+  emit('turn/end', 3);
+  await settle();
   assert.equal(patches.length, 2, 'a failure change must patch the menu card');
   const degraded = JSON.parse(patches[1].data.content);
   assert.match(JSON.stringify(degraded), /暂时读不到运行中会话/u);
@@ -15468,14 +15506,158 @@ test('the silent running-session refresh patches only on count or failure change
   assert.equal(buttonsFromCard(degraded).some((button) => callbackAction(button) === 'running_refresh'), true);
 
   // 恢复可读的空态：再 patch 一次，空态一行且无总入口。
-  overview = { sessions: [] };
-  t.mock.timers.tick(5_000);
-  await flushRefresh();
+  data.overview = { sessions: [] };
+  emit('turn/end', 4);
+  await settle();
   assert.equal(patches.length, 3, 'returning to an empty overview must patch too');
   const empty = JSON.parse(patches[2].data.content);
   assert.match(JSON.stringify(empty), /暂无运行中的会话/u);
   assert.equal(buttonsFromCard(empty).some((button) => callbackAction(button) === 'running'), false);
   assert.equal(buttonsFromCard(empty).some((button) => callbackAction(button) === 'running_refresh'), true);
+
+  // 事件驱动、无周期定时器：窗口结束后再推进时间也不会自己再取数。
+  await settle(30_000);
+  assert.equal(data.fetches, 5, 'no periodic timer may re-read the overview on its own');
+});
+
+test('every menu card in one chat follows the running count, not just the last one', async (t) => {
+  const { bridge, sent, patches, data, emit, settle } = runningRefreshFixture(t);
+
+  await bridge.accept(event('running-menu-open-1', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  await bridge.accept(event('running-menu-open-2', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  assert.equal(sent.length, 2, 'two /m messages produce two separate menu cards');
+  assert.equal(data.fetches, 2, 'each menu build fetches its own overview');
+
+  data.overview = { sessions: [
+    { sessionId: 's-1', title: '任务 A', botId: 'bot-self' },
+    { sessionId: 's-2', title: '任务 B', botId: 'bot-other' },
+  ] };
+  emit('turn/end', 1);
+  await settle();
+  assert.equal(data.fetches, 3, 'one event costs exactly one fetch, however many cards exist');
+  assert.deepEqual(
+    patches.map((request) => request.path.message_id).sort(),
+    ['om_card_1', 'om_card_2'],
+    'both menu cards of the chat are patched, not only the newest one',
+  );
+  for (const request of patches) {
+    assert.match(JSON.stringify(JSON.parse(request.data.content)), /\*\*⏱ 运行中会话\*\*（2）/u);
+  }
+});
+
+test('non-turn session events never make the running block re-read the overview', async (t) => {
+  const { bridge, patches, data, emit, settle } = runningRefreshFixture(t);
+
+  await bridge.accept(event('running-menu-open', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  assert.equal(data.fetches, 1);
+
+  // 万一误取数就会看到数量变化并 patch，所以这个改动同时能抓到「偷偷取数」。
+  data.overview = { sessions: [] };
+  emit('tool/call', 1);
+  emit('assistant/message', 2);
+  emit('agent/step', 3);
+  await settle();
+  assert.equal(data.fetches, 1, 'process events must not fetch the overview');
+  assert.equal(patches.length, 0, 'process events must not patch the menu card');
+});
+
+test('several turn events inside one 300ms window collapse into a single fetch', async (t) => {
+  const { bridge, patches, data, emit, settle } = runningRefreshFixture(t);
+
+  await bridge.accept(event('running-menu-open', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  assert.equal(data.fetches, 1);
+
+  data.overview = { sessions: [
+    { sessionId: 's-1', title: '任务 A', botId: 'bot-self' },
+    { sessionId: 's-2', title: '任务 B', botId: 'bot-self' },
+  ] };
+  emit('turn/start', 1);
+  emit('turn/end', 2);
+  emit('turn/start', 3);
+  emit('turn/end', 4);
+  await settle();
+  assert.equal(data.fetches, 2, 'four turn events inside one window cost one extra fetch');
+  assert.equal(patches.length, 1, 'the merged round patches the card once');
+
+  // 窗口结束后不再有第二次取数（去抖不是轮询）。
+  await settle(1_000);
+  assert.equal(data.fetches, 2, 'the debounce window must not keep re-reading after it fired');
+});
+
+test('a mux reconnect compensates for missed turn events with one refresh', async (t) => {
+  const { bridge, patches, listeners, data, settle } = runningRefreshFixture(t);
+
+  await bridge.accept(event('running-menu-open', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  assert.equal(data.fetches, 1);
+  assert.equal(listeners.length, 1, 'the harness event watcher must be subscribed');
+
+  data.overview = { sessions: [
+    { sessionId: 's-1', title: '任务 A', botId: 'bot-self' },
+    { sessionId: 's-2', title: '任务 B', botId: 'bot-self' },
+  ] };
+  // 断线期间的 turn/start、turn/end 不会重放：重连自己补一轮取数。
+  listeners[0].onReconnect?.();
+  await settle();
+  assert.equal(data.fetches, 2, 'a reconnect must re-read the overview once');
+  assert.equal(patches.length, 1, 'the compensated round patches the stale count');
+  assert.match(JSON.stringify(JSON.parse(patches[0].data.content)), /\*\*⏱ 运行中会话\*\*（2）/u);
+  await bridge.waitForIdle();
+});
+
+test('a fourth menu card in one chat evicts the least recently active one', async (t) => {
+  const { bridge, sent, patches, data, emit, settle } = runningRefreshFixture(t);
+
+  for (const index of [1, 2, 3, 4]) {
+    await bridge.accept(event(`running-menu-open-${index}`, '/m', { senderOpenId: 'ou_owner' }));
+    await bridge.waitForIdle();
+  }
+  assert.equal(sent.length, 4, 'four /m messages produce four separate menu cards');
+  assert.equal(data.fetches, 4);
+
+  data.overview = { sessions: [
+    { sessionId: 's-1', title: '任务 A', botId: 'bot-self' },
+    { sessionId: 's-2', title: '任务 B', botId: 'bot-self' },
+  ] };
+  emit('turn/end', 1);
+  await settle();
+  assert.equal(data.fetches, 5, 'the whole chat still shares one fetch per round');
+  assert.deepEqual(
+    patches.map((request) => request.path.message_id).sort(),
+    ['om_card_2', 'om_card_3', 'om_card_4'],
+    'the per-chat cap drops the least recently active card, the rest keep following',
+  );
+});
+
+test('aborting the bridge clears the pending refresh window and stops fetching', async (t) => {
+  const controller = new AbortController();
+  const { bridge, patches, data, emit, settle } = runningRefreshFixture(t, {
+    signal: controller.signal,
+  });
+
+  await bridge.accept(event('running-menu-open', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  assert.equal(data.fetches, 1);
+
+  data.overview = { sessions: [] };
+  emit('turn/start', 1);
+  assert.equal(data.fetches, 1, 'the debounce window must not fetch before it fires');
+
+  controller.abort();
+  // 定时器若没被清掉，这里就会取数并 patch。
+  await settle();
+  assert.equal(data.fetches, 1, 'an aborted bridge must not fetch the overview anymore');
+  assert.equal(patches.length, 0, 'an aborted bridge must not patch the menu card');
+
+  // 关停后再来的事件也不会重新排窗口（#onHarnessEvent 的 abort 早退）。
+  emit('turn/end', 2);
+  await settle();
+  assert.equal(data.fetches, 1, 'post-abort events must not revive the refresh window');
+  await bridge.waitForIdle();
 });
 
 

@@ -4,6 +4,32 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.47] - 2026-11-24
+
+### Changed / 变更
+
+- **飞书助手中心「⏱ 运行中会话」改为事件驱动刷新，并覆盖同一聊天的全部菜单卡**。原来菜单卡发出后按 **chatId** 登记一个 5 秒 `setInterval`（`RUNNING_REFRESH_MS`），同一聊天只留一个定时器、新菜单卡直接改写 `entry.messageId`——于是老卡片从此永不刷新，用户看到的就是「这个会话数永远只给最后一个刷新」。本版本删掉 5 秒轮询，改成：
+  - **事件触发**：`bridge.mjs` 的 `#onHarnessEvent` 在 session-sync 早退**之前**只认 `turn/start`（会话开跑，含新建会话的第一个回合）与 `turn/end`（跑完）两类事件，各投递一次刷新调度；`tool/call`、`assistant/message` 等过程事件一律不取数。mux `onReconnect` 也投递一次（补偿断线期间丢掉的回合边界）。
+  - **去抖合并**：新增 `RUNNING_REFRESH_DEBOUNCE_MS = 300` 的一次性窗口（`unref`，bridge abort 时清除），窗口内多次 turn 事件合并成一轮「取数 + patch」；刷新进行中又来的事件只标 pending，本轮结束后补跑一轮（不丢事件）。全程没有周期定时器。
+  - **单飞取数**：一轮只调用一次 `runningSessionsFor`、只算一次 `[unavailable, count]` 签名，结果由当轮所有待刷卡片共享。
+  - **按 messageId 登记**：`#runningRefresh` 的键从 chatId 改成 messageId，同一聊天可以并存多张菜单卡，事件到来时每一张都跟着更新数字。每聊最多 3 张（`RUNNING_REFRESH_MAX_PER_CHAT`：飞书每聊 5 QPS，一次事件在同一聊最多 3 次 patch，留余量给即时消息），超出淘汰该聊最久未活动的那张；全局最多 200 张（`RUNNING_REFRESH_MAX_TOTAL`），超出淘汰全局最久未活动的一张。
+  - **惰性注销**：10 分钟无交互、该 messageId 已不在 `#cardKeys`、或 `route.menuContext` 已被别的卡原地替换、连续 3 次 patch 失败，都在刷新轮次里直接注销该卡（不为它再加任何定时器）。`#stopRunningRefresh` / `#clearRunningRefresh` / `#touchRunningRefresh` 相应改成按 messageId。
+  - **不变的部分**：签名 `[unavailable, count]` 不变就不 patch，变了才 `message.patch` 同一张卡、不新发消息；就地修改 `route.menuContext.runningSessions`（保持对象引用相等，`#handleNewSessionMenu` 靠它判断卡片归属）。未新增任何用户可见文案，三语词条无需变动。
+  - 事件丢失（mux 掉帧、宿主重启等极端情况）时的人工恢复方式：点菜单卡上的「🔄 刷新」，或等 mux 重连自动补偿；不再保留「长间隔兜底轮询」。
+  - `src/channels/shared/session-runtime-state.mjs` 里引用该常量的注释同步改为「刷新登记按 10 分钟无交互注销」。
+  - 浏览器侧边栏「机器人会话」面板的 5 秒轮询（`plugin-src/client/bot-sessions-panel.js` 自己的 `RUNNING_REFRESH_MS`）不在本次范围，保持原样。
+
+### Behaviour change / 行为变更
+
+- 菜单卡在**没有新回合事件**时不会自己刷新：运行中数量由 `turn/start`、`turn/end`、mux 重连或本卡交互（含「🔄 刷新」）驱动，而不是每 5 秒回读一次。同一聊天的多张菜单卡会同时更新同一个全局数量，不再只剩最后一张在动。
+
+- **The Feishu assistant-center 「⏱ running sessions」 block is now event-driven and updates every menu card of a chat.** The 5-second `setInterval` registered per chatId is gone (it also made older cards stop refreshing forever). `turn/start`, `turn/end` and a mux reconnect each schedule one refresh; a 300 ms one-shot window coalesces a burst into a single provider read, and every card registered in that round shares that read and its `[unavailable, count]` signature. The registry is keyed by `messageId` (at most 3 cards per chat — Feishu allows 5 QPS per chat, leaving headroom for normal messages — and 200 globally, evicting the least recently active card), and entries are lazily dropped after 10 idle minutes, on a lost card route, or after 3 consecutive patch failures. Patch semantics are unchanged: same signature means no patch, otherwise the same card is rewritten in place. Manual recovery for a lost event is the card's 「🔄 刷新」 button or the next mux reconnect; there is no fallback polling. No user-visible text was added.
+
+### Tests / 测试
+
+- `test/channels/feishu/bridge.test.mjs`：`the silent running-session refresh patches only on count or failure changes` 改写为 `the running-session refresh patches only on count or failure changes`——不再用 5 秒 `setInterval` + `tick(5000)`，改为经 `watchHarness` 式 `_listeners` 直接推 `turn/start` / `turn/end` 事件、用假 `setTimeout` 推进 300ms 去抖窗口；断言「一次事件取数一次、数量不变不 patch、数量变化 patch 同一张卡、unavailable 降级 patch、恢复空态 patch」，并补「推进 30 秒也不会自己再取数」。
+- 新增 6 个用例：同一聊天两张菜单卡在同一次 `turn/end` 后都被 patch（旧实现只刷最后一张）、`tool/call` / `assistant/message` 等非 turn 事件不取数、300ms 窗口内四条 turn 事件只取数一次、mux 重连（`onReconnect`）触发一次补偿取数、每聊第 4 张菜单卡挤掉最久未活动的那张而其余仍刷新、bridge abort 后去抖窗口被清掉且不再取数。
+
 ## [5.8.46] - 2026-11-23
 
 ### Changed / 变更

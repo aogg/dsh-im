@@ -243,13 +243,27 @@ const CARD_OVERLOAD_NOTICE_COOLDOWN_MS = 5_000;
 /** Cards should degrade promptly when one optional Host data source is slow. */
 const CARD_DATA_TIMEOUT_MS = 5_000;
 /**
- * 助手中心「运行中会话」区块的静默刷新：每 5 秒重新取数，内容签名不变就不
- * patch；卡片所在聊天 10 分钟没有新的菜单卡刷新/交互、bridge 关停（signal
- * abort）、或连续 3 次 patch 失败时停止并清理定时器，避免长期占着飞书接口。
+ * 助手中心「运行中会话」区块的刷新节奏（事件驱动，没有任何周期定时器）：
+ * 会话 turn/start、turn/end 与 mux 重连各投递一次「刷新调度」，由
+ * RUNNING_REFRESH_DEBOUNCE_MS 收集窗口把同一批事件合并成一次取数，内容签名
+ * 不变就不 patch；卡片 10 分钟没有新的菜单卡刷新/交互、bridge 关停（signal
+ * abort）、或连续 3 次 patch 失败时注销该卡，避免长期占着飞书接口。
  */
-const RUNNING_REFRESH_MS = 5_000;
+/**
+ * 收集窗口：一个回合会连续冒 turn/start → 多次 tool/call → turn/end，而飞书
+ * 同一聊天只有 5 QPS。300ms 足够把同批事件合并成一轮「取数 + patch」，又短到
+ * 用户感知不到延迟（远低于一次人工操作的可察觉阈值）。
+ */
+const RUNNING_REFRESH_DEBOUNCE_MS = 300;
 const RUNNING_REFRESH_IDLE_MS = 10 * 60_000;
 const RUNNING_REFRESH_MAX_FAILURES = 3;
+/**
+ * 每聊最多登记 3 张菜单卡：飞书单聊限 5 QPS，一次事件在同一聊最多 3 次 patch，
+ * 余量留给正在发送的即时消息；超出时淘汰该聊最久未活动的那张。
+ */
+const RUNNING_REFRESH_MAX_PER_CHAT = 3;
+/** 全局最多登记 200 张菜单卡（与 #cardKeys 同量级），超出淘汰全局最久未活动的。 */
+const RUNNING_REFRESH_MAX_TOTAL = 200;
 const REPAIR_LINK_WAIT_MS = 15_000;
 const REPAIR_POLL_INTERVAL_MS = 1_000;
 const REPAIR_AUTHORIZATION_STATES = new Set([
@@ -936,10 +950,25 @@ export class FeishuHarnessBridge {
    */
   #runningSessionsFor = null;
   /**
-   * chatId → running-block refresh state
-   * ({ messageId, interval, lastActivityAt, failures, inFlight, signature }).
+   * messageId → 运行中区块刷新登记项。键是**卡片消息 id**而不是 chatId：同一
+   * 聊天可以并存多张助手中心菜单卡，事件到来时每一张都要跟着更新数字。
+   * 结构：{
+   *   messageId: string,       卡片消息 id（也是注册表的键）
+   *   chatId: string,          卡片所在聊天 id（patch 目标需要）
+   *   signature: string,       该卡上次成功渲染时的内容签名 [unavailable, count]
+   *   lastActivityAt: number,  最近一次发卡/卡片交互的时间（10 分钟惰性注销）
+   *   failures: number,        连续 patch 失败次数（满 3 次注销该卡）
+   * }
+   * 在途状态不放在登记项里：一轮刷新是单飞的（见 #runningRefreshInFlight），
+   * 同一张卡不可能有两次并行 patch，entry 级的 inFlight 只会是死状态。
    */
   #runningRefresh = new Map();
+  /** 去抖收集窗口的一次性 setTimeout（null 表示窗口未开）。 */
+  #runningRefreshTimer = null;
+  /** 一轮刷新是否还在跑：进行中再来的事件只标 pending，本轮结束后补跑。 */
+  #runningRefreshInFlight = false;
+  /** 本轮刷新期间又来了事件 → 本轮结束后再排一轮，保证事件不丢。 */
+  #runningRefreshPending = false;
   /**
    * Host-owned assistant-hub option registry
    * (`ctx.dshIm.registerAssistantOptionProvider`). Injected by the channel
@@ -1079,7 +1108,8 @@ export class FeishuHarnessBridge {
       harness, state, signal, logger, watch: false,
       deliver: (entry, outcome) => this.#deliverDeferredOutcome(entry, outcome),
     });
-    // 运行中区块的定时器必须在 bridge 关停时一起清掉，否则刷新会继续打飞书接口。
+    // 运行中区块的去抖窗口与全部登记项必须在 bridge 关停时一起清掉，否则关停后
+    // 还会再取数、再打飞书接口。
     if (this.#runningSessionsFor) {
       this.#signal?.addEventListener('abort', () => this.#clearRunningRefresh(), { once: true });
     }
@@ -2741,7 +2771,7 @@ export class FeishuHarnessBridge {
     return this.#signal ? AbortSignal.any([this.#signal, timeout]) : timeout;
   }
 
-  // ── 运行中会话区块（跨机器人 + 5 秒静默刷新）───────────────────────────
+  // ── 运行中会话区块（跨机器人 + 事件驱动刷新）────────────────────────────
 
   /**
    * 取一次运行中会话列表。provider 未注入（旧调用 / 测试）返回 null，菜单卡
@@ -2786,118 +2816,182 @@ export class FeishuHarnessBridge {
     ]);
   }
 
-  #stopRunningRefresh(chatId) {
-    const entry = this.#runningRefresh.get(chatId);
-    if (!entry) return;
-    if (entry.interval) clearInterval(entry.interval);
-    this.#runningRefresh.delete(chatId);
+  /** 注销一张菜单卡的刷新登记（按 messageId，不影响同聊其它菜单卡）。 */
+  #stopRunningRefresh(messageId) {
+    if (!messageId) return;
+    this.#runningRefresh.delete(messageId);
   }
 
+  /**
+   * 清空全部刷新登记与去抖窗口：bridge 关停（signal abort）时调用，保证关停后
+   * 既没有定时器残留，也不会再取数。
+   */
   #clearRunningRefresh() {
-    for (const chatId of [...this.#runningRefresh.keys()]) this.#stopRunningRefresh(chatId);
+    if (this.#runningRefreshTimer) {
+      clearTimeout(this.#runningRefreshTimer);
+      this.#runningRefreshTimer = null;
+    }
+    this.#runningRefreshPending = false;
+    this.#runningRefresh.clear();
   }
 
-  /** 卡片交互也算活动：连续 10 分钟没人碰的卡片不再静默刷新。 */
-  #touchRunningRefresh(chatId) {
-    const entry = this.#runningRefresh.get(chatId);
+  /** 卡片交互也算活动：连续 10 分钟没人碰的卡片在下一轮刷新里惰性注销。 */
+  #touchRunningRefresh(messageId) {
+    const entry = this.#runningRefresh.get(messageId);
     if (entry) entry.lastActivityAt = Date.now();
   }
 
   /**
-   * 菜单卡发出后登记静默刷新。同一聊天只保留一个定时器，新菜单卡接管
-   * messageId（旧卡片的按钮已过期），不额外堆积 interval。
+   * 菜单卡发出后登记刷新。键是 messageId：同一聊天先后发出多张菜单卡时每张都
+   * 单独登记，事件到来时一起更新（旧实现按 chatId 只留一个，只有最后一张会刷新）。
+   * 同一张卡重新登记（原地重渲染）只刷新签名与活动时间，不重复占容量。
    */
   #startRunningRefresh(chatId, { messageId, signature }) {
     if (typeof this.#runningSessionsFor !== 'function' || !messageId) return;
     if (this.#signal?.aborted) return;
-    const now = Date.now();
-    const existing = this.#runningRefresh.get(chatId);
-    if (existing) {
-      existing.messageId = messageId;
-      existing.signature = signature;
-      existing.lastActivityAt = now;
-      existing.failures = 0;
-      return;
-    }
-    const entry = {
+    this.#runningRefresh.delete(messageId);
+    this.#runningRefresh.set(messageId, {
       messageId,
+      chatId,
       signature,
-      lastActivityAt: now,
+      lastActivityAt: Date.now(),
       failures: 0,
-      inFlight: false,
-      interval: null,
-    };
-    entry.interval = setInterval(() => {
-      void this.#refreshRunningBlock(chatId).catch((error) => {
-        this.#logger.warn?.('[dsh-feishu] running session refresh failed:', error?.message ?? error);
-      });
-    }, RUNNING_REFRESH_MS);
-    // unref：进程退出/测试结束时不应被这个定时器吊住。
-    entry.interval.unref?.();
-    this.#runningRefresh.set(chatId, entry);
-    while (this.#runningRefresh.size > 200) {
-      const oldest = this.#runningRefresh.keys().next().value;
-      if (oldest === undefined) break;
-      this.#stopRunningRefresh(oldest);
-    }
+    });
+    this.#enforceRunningRefreshLimits(chatId);
   }
 
   /**
-   * 一次静默刷新：重新取数 → 内容签名不变则不 patch；变化才原地重写同一张
-   * 菜单卡（不新发消息）。任何一步判定卡片已不是菜单卡、聊天已空闲 10 分钟、
-   * bridge 已关停或连续 3 次 patch 失败，都停止并清理定时器。
+   * 登记容量收敛（只在登记时做，不引入任何定时器）：
+   * 1. 每聊最多 RUNNING_REFRESH_MAX_PER_CHAT 张，超出淘汰该聊最久未活动的那张；
+   * 2. 全局最多 RUNNING_REFRESH_MAX_TOTAL 张，超出淘汰全局最久未活动的一张。
    */
-  async #refreshRunningBlock(chatId) {
-    const entry = this.#runningRefresh.get(chatId);
-    if (!entry) return;
+  #enforceRunningRefreshLimits(chatId) {
+    // ////////////////  每聊上限  start  //////////////////////////////////////
+    for (;;) {
+      const sameChat = [...this.#runningRefresh.values()]
+        .filter((entry) => entry.chatId === chatId);
+      if (sameChat.length <= RUNNING_REFRESH_MAX_PER_CHAT) break;
+      sameChat.sort((left, right) => left.lastActivityAt - right.lastActivityAt);
+      this.#stopRunningRefresh(sameChat[0].messageId);
+    }
+    // ////////////////  每聊上限  end /////////////////////////////////////////
+    // ////////////////  全局上限  start  /////////////////////////////////////
+    if (this.#runningRefresh.size <= RUNNING_REFRESH_MAX_TOTAL) return;
+    const oldestFirst = [...this.#runningRefresh.values()]
+      .sort((left, right) => left.lastActivityAt - right.lastActivityAt);
+    for (const entry of oldestFirst) {
+      if (this.#runningRefresh.size <= RUNNING_REFRESH_MAX_TOTAL) break;
+      this.#stopRunningRefresh(entry.messageId);
+    }
+    // ////////////////  全局上限  end ////////////////////////////////////////
+  }
+
+  /**
+   * 刷新调度入口：事件只负责「投递一次调度」，RUNNING_REFRESH_DEBOUNCE_MS 的
+   * 一次性窗口把同一批事件合并成一轮刷新；窗口已开时不再新排定时器。
+   */
+  #scheduleRunningRefresh() {
+    if (typeof this.#runningSessionsFor !== 'function') return;
+    if (this.#signal?.aborted) return;
+    if (this.#runningRefreshTimer) return;
+    this.#runningRefreshTimer = setTimeout(() => {
+      this.#runningRefreshTimer = null;
+      void this.#runRunningRefresh().catch((error) => {
+        this.#logger.warn?.('[dsh-feishu] running session refresh failed:', error?.message ?? error);
+      });
+    }, RUNNING_REFRESH_DEBOUNCE_MS);
+    // unref：进程退出/测试结束时不应被这个一次性定时器吊住。
+    this.#runningRefreshTimer.unref?.();
+  }
+
+  /**
+   * 一轮刷新（单飞）：只取数一次、只算一次签名，结果与签名由当轮所有待刷新
+   * 卡片共享；签名没变的卡不 patch，变了的原地重写同一张卡（不新发消息）。
+   *
+   * 惰性注销（不需要任何额外定时器）：10 分钟无交互、卡片已不是菜单卡
+   * （messageId 不在 #cardKeys 或 menuContext 已被别的卡原地替换）、连续 3 次
+   * patch 失败、bridge 已关停。
+   */
+  async #runRunningRefresh() {
     if (this.#signal?.aborted) {
-      this.#stopRunningRefresh(chatId);
+      this.#clearRunningRefresh();
       return;
     }
-    if (Date.now() - entry.lastActivityAt > RUNNING_REFRESH_IDLE_MS) {
-      this.#stopRunningRefresh(chatId);
+    // 没有登记卡片就不取数：调度可能早于新卡落地，而新卡自己的取数已是最新。
+    if (this.#runningRefresh.size === 0) {
+      this.#runningRefreshPending = false;
       return;
     }
-    if (entry.inFlight) return;
-    entry.inFlight = true;
+    // ////////////////  单飞  start  /////////////////////////////////////////
+    if (this.#runningRefreshInFlight) {
+      // 本轮还在取数/打接口：标 pending，本轮结束后补排一轮，事件不丢。
+      this.#runningRefreshPending = true;
+      return;
+    }
+    this.#runningRefreshInFlight = true;
+    // ////////////////  单飞  end ////////////////////////////////////////////
     try {
+      // ////////////////  取数一次  start  ////////////////////////////////
       const overview = await this.#fetchRunningSessions(this.#cardDataSignal());
-      // 等待期间卡片可能已被替换、定时器已停、bridge 已关停。
-      if (this.#runningRefresh.get(chatId) !== entry || this.#signal?.aborted) return;
+      if (this.#signal?.aborted) return;
       if (!overview) {
-        this.#stopRunningRefresh(chatId);
+        // provider 在等待期间被撤销：登记项已无意义，连窗口一起清掉。
+        this.#clearRunningRefresh();
         return;
       }
       const signature = this.#runningSignature(overview);
-      if (signature === entry.signature) {
-        entry.failures = 0;
-        return;
-      }
-      const menuContext = this.#cardKeys.get(entry.messageId)?.menuContext;
-      if (!menuContext) {
-        // 这张消息已经不是菜单卡（被会话列表/状态卡等原地替换）或路由已过期。
-        this.#stopRunningRefresh(chatId);
-        return;
-      }
-      // 就地改上一个渲染用的上下文：新会话按钮用引用相等判断卡片归属，
-      // 换成新对象会让它判成过期卡片。
-      menuContext.runningSessions = overview;
-      const patched = await this.#patchCardMessage(
-        chatId, entry.messageId, menuCard(menuContext),
-      );
-      if (this.#runningRefresh.get(chatId) !== entry) return;
-      if (!patched) {
-        entry.failures += 1;
-        if (entry.failures >= RUNNING_REFRESH_MAX_FAILURES) {
-          this.#logger.warn?.('[dsh-feishu] running session refresh stopped after repeated card update failures');
-          this.#stopRunningRefresh(chatId);
+      // ////////////////  取数一次  end ////////////////////////////////////
+      // ////////////////  逐卡 patch  start  ////////////////////////////////
+      const now = Date.now();
+      for (const entry of [...this.#runningRefresh.values()]) {
+        if (this.#signal?.aborted) return;
+        // 等上一个 patch 期间这张卡可能被注销或重新登记（同一 messageId 新对象）。
+        if (this.#runningRefresh.get(entry.messageId) !== entry) continue;
+        // 惰性注销一：10 分钟无交互。
+        if (now - entry.lastActivityAt > RUNNING_REFRESH_IDLE_MS) {
+          this.#stopRunningRefresh(entry.messageId);
+          continue;
         }
-        return;
+        const menuContext = this.#cardKeys.get(entry.messageId)?.menuContext;
+        if (!menuContext) {
+          // 惰性注销二：这张消息已不是菜单卡（被会话列表/状态卡原地替换）或路由过期。
+          this.#stopRunningRefresh(entry.messageId);
+          continue;
+        }
+        if (signature === entry.signature) {
+          entry.failures = 0;
+          continue;
+        }
+        // 就地改上一个渲染用的上下文：新会话按钮用引用相等判断卡片归属，
+        // 换成新对象会让它判成过期卡片。
+        menuContext.runningSessions = overview;
+        const patched = await this.#patchCardMessage(
+          entry.chatId, entry.messageId, menuCard(menuContext),
+        );
+        if (this.#runningRefresh.get(entry.messageId) !== entry) continue;
+        if (!patched) {
+          entry.failures += 1;
+          if (entry.failures >= RUNNING_REFRESH_MAX_FAILURES) {
+            this.#logger.warn?.(
+              '[dsh-feishu] running session refresh stopped after repeated card update failures:',
+              `messageId=${entry.messageId}`, `chatId=${entry.chatId}`,
+              `failures=${entry.failures}`,
+            );
+            this.#stopRunningRefresh(entry.messageId);
+          }
+          continue;
+        }
+        entry.failures = 0;
+        entry.signature = signature;
       }
-      entry.failures = 0;
-      entry.signature = signature;
+      // ////////////////  逐卡 patch  end ////////////////////////////////////
     } finally {
-      if (this.#runningRefresh.get(chatId) === entry) entry.inFlight = false;
+      this.#runningRefreshInFlight = false;
+      // 本轮期间又来了事件：补排一轮（仍走 300ms 窗口，避免事件洪峰连环打接口）。
+      if (this.#runningRefreshPending) {
+        this.#runningRefreshPending = false;
+        this.#scheduleRunningRefresh();
+      }
     }
   }
 
@@ -3729,8 +3823,8 @@ export class FeishuHarnessBridge {
       });
     }
     let route = messageId ? this.#cardKeys.get(messageId) : null;
-    // 卡片交互算一次活动：运行中区块的静默刷新按「10 分钟无刷新/交互」停止。
-    if (route?.chatId) this.#touchRunningRefresh(route.chatId);
+    // 卡片交互算一次活动：这张菜单卡的刷新登记按「10 分钟无刷新/交互」惰性注销。
+    if (route && messageId) this.#touchRunningRefresh(messageId);
     // 模型卡窗口起点：null 表示「未定位」（打开时让当前模型居中），
     // 数字表示沿用该窗口（model:select:/reasoning:select: 刷新不跳窗）。
     const modelOffset = route?.modelOffset ?? null;
@@ -5765,7 +5859,8 @@ export class FeishuHarnessBridge {
       menuCard(menuContext),
       { key, updateMessageId, replyTo, conversationWorkspace, menuContext },
     );
-    // 菜单卡发出后才登记静默刷新；同一聊天的新菜单卡接管旧定时器。
+    // 菜单卡发出后才登记刷新（按这张卡的 messageId 登记）：同一聊天先后发出的
+    // 多张菜单卡各自登记，事件到来时每一张都跟着更新数字。
     this.#startRunningRefresh(chatId, {
       messageId,
       signature: this.#runningSignature(runningSessions),
@@ -6428,6 +6523,9 @@ export class FeishuHarnessBridge {
           for (const mirror of this.#sessionSyncTurns.values()) {
             if (!mirror.finishedAt) void this.#checkMirror(mirror);
           }
+          // 重连补偿：断线期间丢掉的 turn/start、turn/end 不会重放，这里直接
+          // 排一轮刷新，把运行中数量拉回真实值（走同一个去抖窗口）。
+          this.#scheduleRunningRefresh();
         },
       });
       Promise.resolve(this.#eventWatcher).catch((error) => {
@@ -6949,6 +7047,14 @@ export class FeishuHarnessBridge {
       || !event
       || typeof event !== 'object'
       || !validEventSeq(event.seq)) return;
+
+    // 运行中会话区块：只有回合边界改变「运行中」数量——turn/start（开跑，含新建
+    // 会话的第一个回合）与 turn/end（跑完）各投递一次刷新调度，tool/call、
+    // assistant/message 等过程事件一律不取数。必须放在下面 session-sync 的早退
+    // 之前：那段早退会把非 turn/end 事件直接丢掉，钩子放在后面就收不到开跑。
+    if (event.type === 'turn/start' || event.type === 'turn/end') {
+      this.#scheduleRunningRefresh();
+    }
 
     // Session-sync mirror: turns opened OUTSIDE the IM (DSH Web / CLI) are
     // rendered into the synced DM with the same #stepCards ladder as IM
