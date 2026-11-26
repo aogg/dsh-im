@@ -40,6 +40,9 @@ function bridgeFixture({
   current = paths[0],
   cardResult = 'ok',
   switchError = null,
+  switchSummary = null,
+  reportSummary = true,
+  nextSessionModel = null,
   accessPolicy,
   parkSwitch = false,
 } = {}) {
@@ -48,6 +51,7 @@ function bridgeFixture({
   const notices = [];
   const edits = [];
   const switches = [];
+  const switchOptions = [];
   let releaseSwitch = null;
   const bridge = new TextHarnessBridge({
     descriptor: { key: 'telegram', label: 'Telegram', reactions: {} },
@@ -74,13 +78,26 @@ function bridgeFixture({
       async listWorkspaceEntries() {
         return paths.map((path) => ({ path, title: titles[path] }));
       },
-      async switchWorkspace(path) {
+      async switchWorkspace(path, options = {}) {
         switches.push(path);
+        switchOptions.push(options);
         if (switchError) throw switchError;
         if (parkSwitch) await new Promise((resolve) => { releaseSwitch = resolve; });
+        const from = current;
         current = path;
+        // 真实的作用域 harness 在提交后回调 summary（新语义：只清发起处）。桩默认
+        // 与它一致；`reportSummary: false` 用来模拟不会回调的老宿主。
+        if (reportSummary) {
+          options.onCommitted?.(switchSummary ?? {
+            switchScope: 'topic',
+            clearedKeys: ['direct:chat-a'],
+            fromWorkspace: from,
+            toWorkspace: path,
+          });
+        }
         return path;
       },
+      ...(nextSessionModel ? { nextSessionModel } : {}),
       assertWorkspaceScope() {},
     },
     logger: { warn() {}, error() {} },
@@ -92,6 +109,7 @@ function bridgeFixture({
     notices,
     edits,
     switches,
+    switchOptions,
     finishSwitch: () => releaseSwitch?.(),
   };
 }
@@ -218,7 +236,62 @@ test('a press switches the workspace and re-marks the pressed card', async () =>
   assert.equal(edits.length, 1, 'the pressed card is updated in place');
   assert.match(edits[0].markup.inline_keyboard[1][0].text, /✓/);
   assert.doesNotMatch(edits[0].markup.inline_keyboard[0][0].text, /✓/);
-  assert.match(notices.at(-1)?.text ?? '', /工作区已切换为/);
+  // 回执现在是四要素通知（+ 模型行），不再是「工作区已切换为」。
+  assert.match(notices.at(-1)?.text ?? '', /已切换工作区：/u);
+});
+
+test('a card press against a host that reports no committed summary keeps the old receipt', async () => {
+  const { paths } = await workspaceFixture(2);
+  // 老宿主/旧作用域 harness 不会回调 onCommitted：回执退回原来那句话，
+  // 不能因为拿不到 summary 就变成空回执。
+  const { bridge, cards, notices } = bridgeFixture({ paths, reportSummary: false });
+  await bridge.accept(message('/ws'));
+  await press(bridge, buttons(cards)[1].callback_data);
+  assert.equal(notices.at(-1)?.text, `工作区已切换为：${paths[1]}`);
+});
+
+test('a card press switches like /ws: topic scope, four-element notice and the model', async () => {
+  const { paths } = await workspaceFixture(2);
+  const summary = {
+    switchScope: 'topic',
+    clearedKeys: ['direct:chat-a'],
+    fromWorkspace: paths[0],
+    toWorkspace: paths[1],
+  };
+  const modelReads = [];
+  const { bridge, cards, notices, switchOptions } = bridgeFixture({
+    paths,
+    switchSummary: summary,
+    nextSessionModel: async (options) => {
+      modelReads.push(options);
+      return {
+        selection: { provider: 'gs', model: 'workspace-memory', reasoningEffort: 'high' },
+        source: 'workspace',
+      };
+    },
+  });
+  await bridge.accept(message('/ws'));
+  await press(bridge, buttons(cards)[1].callback_data);
+
+  // A1：卡片按压与打字的 /ws 是同一语义——带本话题键、只清发起处、来源标注成
+  // 卡片，按压不再是「切了目录但下一条消息还复用旧会话」。
+  assert.equal(switchOptions.length, 1);
+  assert.equal(switchOptions[0].conversationKey, 'direct:chat-a');
+  assert.equal(switchOptions[0].source, 'card:workspace');
+  assert.equal(typeof switchOptions[0].onCommitted, 'function');
+
+  // 回执换成四要素通知 + 模型行，而不是另说一句「工作区已切换为」。
+  const receipt = notices.at(-1)?.text ?? '';
+  const lines = receipt.split('\n');
+  assert.equal(lines.length, 4);
+  assert.equal(lines[0], `已切换工作区：${paths[0]} → ${paths[1]}`);
+  assert.match(lines[1], /影响范围：仅本话题/u);
+  assert.match(lines[2], /本话题下一条消息将新建会话/u);
+  assert.equal(lines[3],
+    '下一条消息使用的模型：gs/workspace-memory（思考强度：high）（该工作区保存的模型）');
+  assert.equal(receipt.includes('工作区已切换为'), false);
+  // 模型按切换后的有效工作区读：带本话题键，才可能命中该目录的记忆。
+  assert.deepEqual(modelReads.map((options) => options.conversationKey), ['direct:chat-a']);
 });
 
 test('a second press while switching does not switch twice', async () => {
@@ -350,7 +423,12 @@ test('a picker can return to its marked workspace after a typed switch', async (
   await press(bridge, originalWorkspace, { providerMessageId: 701 });
 
   assert.deepEqual(switches, [paths[1], paths[0]]);
-  assert.equal(notices.at(-1)?.text, `工作区已切换为：${paths[0]}`);
+  // 卡片按压的回执与 /ws 同一份四要素通知（模型读不到时也照写降级行）。
+  const receipt = notices.at(-1)?.text ?? '';
+  assert.equal(receipt.split('\n')[0], `已切换工作区：${paths[1]} → ${paths[0]}`);
+  assert.match(receipt, /本话题下一条消息将新建会话/u);
+  assert.equal(receipt.split('\n').at(-1),
+    '下一条消息使用的模型：暂时无法读取（沿用 Harness 默认）');
   assert.equal(edits.at(-1)?.messageId, '701');
   assert.match(edits.at(-1)?.markup.inline_keyboard[0][0].text ?? '', /✓/);
   assert.doesNotMatch(edits.at(-1)?.markup.inline_keyboard[1][0].text ?? '', /✓/);
@@ -371,7 +449,7 @@ test('a picker can return to its marked workspace after another chat switches', 
   await press(bridge, originalWorkspace, { providerMessageId: 701 });
 
   assert.deepEqual(switches, [paths[1], paths[0]]);
-  assert.equal(notices.at(-1)?.text, `工作区已切换为：${paths[0]}`);
+  assert.equal(notices.at(-1)?.text.split('\n')[0], `已切换工作区：${paths[1]} → ${paths[0]}`);
   assert.equal(edits.at(-1)?.messageId, '701');
   assert.match(edits.at(-1)?.markup.inline_keyboard[0][0].text ?? '', /✓/);
 });
@@ -380,6 +458,9 @@ test('/ws with an argument keeps the direct-switch text behavior', async () => {
   const { paths } = await workspaceFixture(3);
   const { bridge, sent, cards } = bridgeFixture({ paths });
   await bridge.accept(message('/ws 2'));
+  // 带参数的 /ws 走文字回执（不再发选择卡）；回执本身是四要素通知 + 模型行。
   assert.equal(cards.length, 0);
-  assert.match(sent.join('\n'), /工作区已切换为/);
+  assert.match(sent.join('\n'), /已切换工作区：/u);
+  assert.equal(sent.join('\n').split('\n').at(-1),
+    '下一条消息使用的模型：暂时无法读取（沿用 Harness 默认）');
 });

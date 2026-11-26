@@ -3,6 +3,7 @@ import { mkdir, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
 
 import { t } from './i18n.mjs';
+import { resolveNextMessageModel } from './next-message-model.mjs';
 import { defaultImWorkspace } from './default-workspace.mjs';
 import { prepareDirectoryPath } from './conversation-directory-ensure.mjs';
 import { WORKSPACE_SESSION_STALE } from './workspace-session.mjs';
@@ -36,13 +37,18 @@ function commandResult(message, messages = [message], extra = {}) {
 
 /**
  * 「切换成功」的通知文案：切到哪、影响范围只有发起处、其他话题不受影响、
- * 发起处下一条消息新建会话——四要素缺一不可。
+ * 发起处下一条消息的去向（新建会话 / 继续用刚绑定的会话），再补一行
+ * 「下一条消息使用的模型」——四要素 + 模型，缺一不可。
  *
  * 只在「只影响发起处」的新语义下返回文案；回滚开关置回旧行为（清空全部绑定）
  * 或这次切换没有清任何绑定时返回 null，由调用方沿用原来的回执，保证旧行为
  * 下的输出逐字节不变。
  */
-export function workspaceSwitchNotice(summary, { privateChat = false } = {}) {
+export function workspaceSwitchNotice(summary, {
+  privateChat = false,
+  model = null,
+  adopted = false,
+} = {}) {
   if (!summary || summary.switchScope !== 'topic') return null;
   const cleared = Array.isArray(summary.clearedKeys) ? summary.clearedKeys : [];
   if (cleared.length === 0) return null;
@@ -53,8 +59,30 @@ export function workspaceSwitchNotice(summary, { privateChat = false } = {}) {
   return [
     head,
     t('影响范围：仅{scope}。其他话题的对话不受影响，继续在各自目录里进行。', { scope }),
-    t('{scope}下一条消息将新建会话（使用新目录）。', { scope }),
+    // 采纳已有会话（/session、飞书「使用该会话」）时下一条消息仍挂在刚绑定的
+    // 会话上，说「新建会话」会与上一行「已绑定会话」自相矛盾。
+    adopted
+      ? t('{scope}下一条消息继续使用刚绑定的会话。', { scope })
+      : t('{scope}下一条消息将新建会话（使用新目录）。', { scope }),
+    nextMessageModelLine(model),
   ].join('\n');
+}
+
+/**
+ * 「下一条消息使用的模型」这一行：模型名拼成 provider/model（与 /model、/models
+ * 一致），有思考强度时补上强度，工作区记忆命中时说明模型来自该工作区的记忆。
+ * 读不到也照写一行「暂时无法读取」——用户要的是这句话，不是省略。
+ */
+function nextMessageModelLine(model) {
+  if (!model?.provider || !model?.model) {
+    return t('下一条消息使用的模型：暂时无法读取（沿用 Harness 默认）');
+  }
+  const id = `${model.provider}/${model.model}`;
+  const effort = model.reasoningEffort
+    ? t('（思考强度：{effort}）', { effort: model.reasoningEffort })
+    : '';
+  const note = model.source === 'workspace' ? t('（该工作区保存的模型）') : '';
+  return t('下一条消息使用的模型：{model}', { model: `${id}${effort}${note}` });
 }
 
 /** `/ws`、`/wsnew`、`/session` 共用的发起者信息（事件日志用）。 */
@@ -512,13 +540,21 @@ async function runSessionBindCommand(command, harness, conversationKey, options 
     }
     const title = safeDisplayText(bound?.title) || t('暂无标题');
     // 跨目录采纳 Session 会连带改变机器人默认目录：按新语义只影响本话题，
-    // 回执里补上「其他话题不受影响 / 下一条消息新建会话」的说明。
+    // 回执里补上「其他话题不受影响 / 下一条消息继续用刚绑定的会话」的说明。
+    // 下一条消息挂在刚绑定的会话上，所以模型直接读该会话的当前模型。
+    const noticeModel = bound?.botWorkspaceChanged === true
+      ? await resolveNextMessageModel(harness, { sessionId: boundSessionId })
+      : null;
     const switched = bound?.botWorkspaceChanged === true ? workspaceSwitchNotice({
       switchScope: bound?.switchScope,
       clearedKeys: bound?.clearedKeys,
       fromWorkspace: bound?.previousWorkspace ?? null,
       toWorkspace: workspace,
-    }, { privateChat: options.privateChat === true }) : null;
+    }, {
+      privateChat: options.privateChat === true,
+      model: noticeModel,
+      adopted: true,
+    }) : null;
     const message = [
       t('当前聊天已绑定会话：'),
       t('工作区：{workspace}', { workspace }),
@@ -687,7 +723,15 @@ async function runWorkspaceNewCommand(match, harness, conversationKey, options =
       ...switchRequestOptions(conversationKey, 'command:/wsnew', options),
       onCommitted: (value) => { summary = value; },
     });
-    const notice = workspaceSwitchNotice(summary, { privateChat: options.privateChat === true });
+    // 取模型放在切换成功之后：新会话的工作区记忆要看切换后的有效工作区。
+    // 读不到只会让模型那一行降级，绝不影响切换回执的其余内容。
+    const noticeModel = summary
+      ? await resolveNextMessageModel(harness, { conversationKey })
+      : null;
+    const notice = workspaceSwitchNotice(summary, {
+      privateChat: options.privateChat === true,
+      model: noticeModel,
+    });
     const receipt = existed
       ? t('目录已存在，已切换工作区：{workspace}', { workspace: current })
       : t('已创建并切换工作区：{workspace}', { workspace: current });
@@ -764,8 +808,15 @@ export async function runWorkspaceCommand(text, harness, conversationKey, option
       onCommitted: (value) => { summary = value; },
     });
     // 新语义下回执换成四要素通知（切到哪 / 只影响发起处 / 其他话题不受影响 /
-    // 本话题下一条消息新建会话）；旧行为（回滚开关 'all'）保持原来的文案。
-    const notice = workspaceSwitchNotice(summary, { privateChat: options.privateChat === true });
+    // 本话题下一条消息新建会话 / 下一条消息使用的模型）；旧行为（回滚开关
+    // 'all'）保持原来的文案。模型同样在切换成功之后才取。
+    const noticeModel = summary
+      ? await resolveNextMessageModel(harness, { conversationKey })
+      : null;
+    const notice = workspaceSwitchNotice(summary, {
+      privateChat: options.privateChat === true,
+      model: noticeModel,
+    });
     return commandResult(notice ?? t('工作区已切换为：{workspace}', { workspace: current }));
   } catch (error) {
     const failure = workspaceSwitchFailureText(error);

@@ -98,6 +98,7 @@ import {
   workspacePathSnapshot,
   workspaceSwitchNotice,
 } from '../shared/workspace-command.mjs';
+import { resolveNextMessageModel } from '../shared/next-message-model.mjs';
 import { askInWorkspaceSession } from '../shared/workspace-session.mjs';
 import { createDeferredDeliveryCoordinator, deferredOutcomeText } from '../shared/deferred-delivery-coordinator.mjs';
 import {
@@ -5143,13 +5144,26 @@ export class FeishuHarnessBridge {
         ...(replyTo ? { actorMessageId: String(replyTo) } : {}),
       });
       const title = String(bound?.title ?? '').replace(/\s+/gu, ' ').trim() || t('暂无标题');
-      // 跨目录采纳 Session 会连带改变机器人默认目录：补上只影响本话题的说明。
+      const boundSessionId = typeof bound?.sessionId === 'string' && bound.sessionId
+        ? bound.sessionId
+        : sessionId;
+      // 跨目录采纳 Session 会连带改变机器人默认目录：补上只影响本话题的说明，
+      // 并写明下一条消息用的模型（会话已绑定，读会话自己的模型）。
       const switched = bound?.botWorkspaceChanged === true ? workspaceSwitchNotice({
         switchScope: bound?.switchScope,
         clearedKeys: bound?.clearedKeys,
         fromWorkspace: bound?.previousWorkspace ?? null,
         toWorkspace: bound?.workspace,
-      }, { privateChat: this.#isPrivateChatKey(key) }) : null;
+      }, {
+        privateChat: this.#isPrivateChatKey(key),
+        // 模型读不到只让那一行降级：共享判定自己吞掉失败，绝不走进 #sendFailure。
+        model: await resolveNextMessageModel(this.#harness, {
+          sessionId: boundSessionId,
+          logger: this.#logger,
+          logLabel: 'session binding',
+        }),
+        adopted: true,
+      }) : null;
       await this.#send(chatId, [
         t('已绑定会话「{title}」\nID：{id}', { title, id: bound?.sessionId ?? sessionId }),
         t('发送 /history 查看最近对话。'),
@@ -5194,7 +5208,18 @@ export class FeishuHarnessBridge {
         onCommitted: (value) => { summary = value; },
       });
       // 只在发起处发通知，其他话题完全静默（新语义）；旧行为下沿用原文案。
-      const notice = workspaceSwitchNotice(summary, { privateChat: this.#isPrivateChatKey(key) });
+      // 模型在切换成功之后才取；读不到只会让模型那一行降级，不会走进 #sendFailure。
+      const noticeModel = summary
+        ? await resolveNextMessageModel(this.#harness, {
+          conversationKey: key,
+          logger: this.#logger,
+          logLabel: 'workspace switch',
+        })
+        : null;
+      const notice = workspaceSwitchNotice(summary, {
+        privateChat: this.#isPrivateChatKey(key),
+        model: noticeModel,
+      });
       await this.#send(chatId, notice ?? t('工作区已切换为：{workspace}', { workspace: current }), { replyTo });
       await this.#sendMenuCard(key, chatId, { updateMessageId, replyTo });
     } catch (error) {

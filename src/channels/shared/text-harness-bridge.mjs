@@ -13,7 +13,12 @@ import {
   captureContextEnhancementSource,
   enhanceContextContent,
 } from './context-enhancement.mjs';
-import { runWorkspaceCommand, workspaceSwitchFailureText } from './workspace-command.mjs';
+import {
+  runWorkspaceCommand,
+  workspaceSwitchFailureText,
+  workspaceSwitchNotice,
+} from './workspace-command.mjs';
+import { resolveNextMessageModel } from './next-message-model.mjs';
 import { runStatusCommand } from './status-command.mjs';
 import { buildImPlanningStatus } from './im-status.mjs';
 import { runCompactCommand } from './compact-command.mjs';
@@ -2736,7 +2741,15 @@ export class TextHarnessBridge {
     }
     entry.submitting = true;
     try {
-      const switched = await this.#harness.switchWorkspace(path);
+      // 与打字的 /ws 同一语义：只清本话题的绑定，本话题下一条消息在新目录里新建
+      // 会话。summary 通过 onCommitted 拿回来，回执因此和 /ws 用同一份四要素通知
+      // + 模型行，而不是另说一句「工作区已切换为」。
+      let summary = null;
+      const switched = await this.#harness.switchWorkspace(path, {
+        conversationKey: key,
+        source: 'card:workspace',
+        onCommitted: (value) => { summary = value; },
+      });
       const current = typeof switched === 'string' && switched ? switched : path;
       // Keep the snapshot truthful: the next press compares against this value.
       entry.listing = { ...entry.listing, current };
@@ -2759,7 +2772,18 @@ export class TextHarnessBridge {
           );
         }
       }
-      return await notice(t('工作区已切换为：{workspace}', { workspace: current }));
+      // 模型在切换成功之后才取：读不到只让模型那一行降级，绝不把切换说成失败。
+      const noticeModel = summary
+        ? await resolveNextMessageModel(this.#harness, {
+          conversationKey: key,
+          logger: this.#logger,
+          logLabel: 'workspace card press',
+        })
+        : null;
+      const switchNotice = workspaceSwitchNotice(summary, { model: noticeModel });
+      return await notice(
+        switchNotice ?? t('工作区已切换为：{workspace}', { workspace: current }),
+      );
     } catch (error) {
       // Same classification as the typed command, so a card press and /ws N
       // cannot word the same failure differently.

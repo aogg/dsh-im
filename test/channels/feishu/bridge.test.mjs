@@ -6449,6 +6449,127 @@ test('single-select workspace ids preserve commas', async () => {
   assert.deepEqual(selected, [workspace]);
 });
 
+test('a workspace card switch answers with the four-element notice and the model of the next message', async () => {
+  const fixture = stateFixture();
+  const root = realpathSync(await mkdtemp(join(tmpdir(), 'dsh-workspace-model-')));
+  const from = join(root, 'from');
+  const to = join(root, 'to');
+  mkdirSync(from, { recursive: true });
+  mkdirSync(to, { recursive: true });
+  const sent = [];
+  const switchOptions = [];
+  const modelReads = [];
+  const harness = {
+    ...sessionsHarness(0),
+    currentWorkspace: () => from,
+    listWorkspaces: async () => [from, to],
+    listWorkspaceSessions: async () => ({ workspace: from, sessions: [] }),
+    async switchWorkspace(workspace, options = {}) {
+      switchOptions.push({ workspace, ...options });
+      // 作用域 harness 在提交后回调 summary：新语义下只清发起处。
+      options.onCommitted?.({
+        switchScope: 'topic',
+        clearedKeys: ['p2p:ou_owner'],
+        fromWorkspace: from,
+        toWorkspace: to,
+      });
+      return workspace;
+    },
+    async nextSessionModel(options) {
+      modelReads.push(options);
+      return {
+        selection: { provider: 'gs', model: 'workspace-memory', reasoningEffort: 'high' },
+        source: 'workspace',
+      };
+    },
+  };
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async (outgoing) => sent.push(outgoing), async () => ({ code: 0 })),
+    channel: {},
+    harness,
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+  });
+
+  await bridge.accept(event('menu-workspace-model', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  await bridge.onCardAction({
+    operator: { open_id: 'ou_owner' },
+    action: { value: { action: 'workspace_pick' }, option: to },
+    context: { open_message_id: 'om_card_1' },
+  });
+  await bridge.waitForIdle();
+
+  assert.deepEqual(switchOptions.map((options) => options.workspace), [to]);
+  const receipt = sent
+    .filter((outgoing) => outgoing.msgType === 'text')
+    .map((outgoing) => JSON.parse(outgoing.content).text)
+    .join('\n');
+  const lines = receipt.split('\n');
+  assert.equal(lines.length, 4);
+  assert.equal(lines[0], `已切换工作区：${from} → ${to}`);
+  assert.match(lines[1], /影响范围：仅本私聊/u);
+  assert.match(lines[2], /本私聊下一条消息将新建会话/u);
+  assert.equal(lines[3],
+    '下一条消息使用的模型：gs/workspace-memory（思考强度：high）（该工作区保存的模型）');
+  assert.equal(receipt.includes('工作区已切换为'), false);
+  // 模型按切换后的有效工作区读：必须带本私聊的话题键。
+  assert.deepEqual(modelReads.map((options) => options.conversationKey), ['p2p:ou_owner']);
+});
+
+test('a failing model read never turns a successful workspace switch into a failure receipt', async () => {
+  const fixture = stateFixture();
+  const root = realpathSync(await mkdtemp(join(tmpdir(), 'dsh-workspace-model-fail-')));
+  const from = join(root, 'from');
+  const to = join(root, 'to');
+  mkdirSync(from, { recursive: true });
+  mkdirSync(to, { recursive: true });
+  const sent = [];
+  const harness = {
+    ...sessionsHarness(0),
+    currentWorkspace: () => from,
+    listWorkspaces: async () => [from, to],
+    listWorkspaceSessions: async () => ({ workspace: from, sessions: [] }),
+    async switchWorkspace(workspace, options = {}) {
+      options.onCommitted?.({
+        switchScope: 'topic',
+        clearedKeys: ['p2p:ou_owner'],
+        toWorkspace: to,
+      });
+      return workspace;
+    },
+    async nextSessionModel() { throw new Error('memory unavailable'); },
+    async listModels() { throw new Error('catalog unavailable'); },
+  };
+  const bridge = new FeishuHarnessBridge({
+    client: cardClient(async (outgoing) => sent.push(outgoing), async () => ({ code: 0 })),
+    channel: {},
+    harness,
+    state: fixture.state,
+    status: bridgeStatus(),
+    allowedSenderOpenIds: new Set(['ou_owner']),
+  });
+
+  await bridge.accept(event('menu-workspace-model-fail', '/m', { senderOpenId: 'ou_owner' }));
+  await bridge.waitForIdle();
+  await bridge.onCardAction({
+    operator: { open_id: 'ou_owner' },
+    action: { value: { action: 'workspace_pick' }, option: to },
+    context: { open_message_id: 'om_card_1' },
+  });
+  await bridge.waitForIdle();
+
+  const receipt = sent
+    .filter((outgoing) => outgoing.msgType === 'text')
+    .map((outgoing) => JSON.parse(outgoing.content).text)
+    .join('\n');
+  assert.equal(receipt.includes('切换失败'), false);
+  assert.equal(receipt.split('\n').length, 4);
+  assert.equal(receipt.split('\n')[3],
+    '下一条消息使用的模型：暂时无法读取（沿用 Harness 默认）');
+});
+
 test('workspace titles flow through both cards, refreshes, and path-based dropdown/button/number picks', async (t) => {
   const root = realpathSync(await mkdtemp(join(tmpdir(), 'dsh-workspace-titles-')));
   t.after(() => rm(root, { recursive: true, force: true }));

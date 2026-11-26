@@ -4,6 +4,27 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.48] - 2026-11-26
+
+### Changed / 变更
+
+- **切换工作区的 IM 回执多一行「下一条消息使用的模型」，并保证这一行与真正发消息时用的模型一致**。问题现象：用户切换工作区后，回执只说「已切换 / 只影响本话题 / 下一条消息新建会话」，完全不提模型；而新会话的模型其实是由「该工作区记忆 > 机器人记忆 > Harness 部署默认」这条链决定的，切个目录模型可能就跟着变了，用户却无从得知。根因：回执生成函数 `workspaceSwitchNotice()` 只有三行、没有任何取模型的调用；「新会话选哪个模型」的判定又只写在 `createSession` 里，外面想说得准只能把这套判定再抄一遍（迟早跑偏）。本版本：
+  - `bot-workspace-store.mjs`：把 `createSession` 里的选模判定抽成闭包内的 `resolveNewSessionModel(workspace)`（语义逐字不变），新增只读属性 `nextSessionModel`，返回 `{ selection, source: 'workspace' | 'bot' }` 或 `null`（两级记忆都没有时由调用方再退部署默认）。两处共用同一份判定。
+  - 新增 `src/channels/shared/next-message-model.mjs`：`resolveNextMessageModel(harness, { conversationKey, sessionId, signal, logger })` 三级取值——仍绑定的会话读它自己的模型（`session.models` 的 `current`）→ `nextSessionModel`（工作区记忆 > 机器人记忆）→ 模型目录的部署默认（`current`，并兼容宿主实际返回的 `default`）。每一级失败都记一条带场景标签的 `warn` 后往下一级退，全部失败返回 `null`；整条链 3 秒预算，切换回执不会被模型读取拖住。
+  - `workspace-command.mjs`：`workspaceSwitchNotice()` 增加模型行（`provider/model`，有思考强度时补「（思考强度：high）」，命中工作区记忆时补「（该工作区保存的模型）」），读不到则写「下一条消息使用的模型：暂时无法读取（沿用 Harness 默认）」，不留空也不隐藏；`/ws`、`/wsnew`、`/session` 跨目录采纳三个出口在切换成功后取值接线。
+  - `feishu/bridge.mjs`：会话列表「使用该会话」与卡片「切到该目录」两条入口同样接线；模型读取失败只让那一行降级，绝不会被 `#sendFailure` 说成「切换失败」。
+  - **行为变更**：`/session 会话ID` 跨目录采纳的回执第三行不再说「下一条消息将新建会话」（与上一行「已绑定会话」自相矛盾），改成「{本话题/本私聊}下一条消息继续使用刚绑定的会话。」。
+  - **行为变更**：文本渠道（Telegram 等）的工作区卡片按压对齐成 `/ws` 的语义——现在带本话题键、只清发起处的绑定（`source: 'card:workspace'`），回执换成同一份四要素通知 + 模型行，不再是「工作区已切换为：目录」；因此按压之后该话题下一条消息会新建会话（此前不清绑定、继续复用旧会话）。
+  - i18n：新增 5 条字面量逐字补进 `i18n-en/workspace-switch.mjs` 与 `i18n-ru/workspace-switch.mjs`（占位符逐字节一致，产品名 Harness 不翻译）。
+
+### Tests / 测试
+
+- 新增 `test/next-message-model.test.mjs`：会话命中即短路、新会话记忆（工作区 / 机器人 / 全空）、部署默认的两种目录形状、三级全挂返回 `null` 且每级一条诊断、畸形返回值当读不到、已取消的信号零读取、新增 5 条字面量在中英俄三语齐备。
+- `test/workspace-switch-scope.test.mjs`：四要素文案断言改为四行 + 模型行；新增「回执模型与 `createSession` 实际选模逐字段一致」「模型整体读不到时前三行逐字不变、第四行降级」「切换失败不含模型行、失败文案不变」「`nextSessionModel` 与 `createSession` 一致（含可选模型列表排除后回退机器人记忆）」。
+- `test/channels/telegram/workspace-card.test.mjs`：新增「卡片按压与 `/ws` 同语义」用例（带本话题键、`source: 'card:workspace'`、四要素通知 + 模型行）。
+- `test/channels/feishu/bridge.test.mjs`：新增「卡片切换回执带模型行」「模型读取失败不会把成功说成失败」两个用例。
+- 全部为 `node --test` 单元测试，**未做 e2e**（不启渠道、不连真实 IM）。
+
 ## [5.8.47] - 2026-11-24
 
 ### Changed / 变更

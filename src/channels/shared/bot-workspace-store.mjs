@@ -2860,6 +2860,21 @@ export function createBotWorkspaceScope(
     }
     return base;
   };
+  // 新会话默认模型：该 (bot, workspace) 的工作区记忆 > bot 级记忆 > 默认。
+  // 候选都必须落在「可选模型列表」内（列表可能在其记忆写入后被收紧）：
+  // 工作区记忆被排除时逐级回退，绝不把列表外模型塞给新会话。
+  // createSession 与只读属性 nextSessionModel 共用这一份判定，回执里写的模型
+  // 才不会和真正建会话时选的模型各算一套。
+  const resolveNewSessionModel = (workspace) => {
+    const allowed = allowedModels();
+    const fits = (candidate) => candidate && (!allowed
+      || modelOptionsAllowed(allowed, candidate.provider, candidate.model));
+    const workspaceMemory = workspaces.workspaceModelFor(botId, workspace);
+    if (fits(workspaceMemory)) return { selection: { ...workspaceMemory }, source: 'workspace' };
+    const botMemory = workspaces.modelFor(botId);
+    if (fits(botMemory)) return { selection: { ...botMemory }, source: 'bot' };
+    return null;
+  };
   const dsBinding = (key) => workspaces.dsBotBindingFor?.(botId, key);
   const assertNoDsBinding = (key) => {
     if (dsBinding(key)) {
@@ -3159,6 +3174,23 @@ export function createBotWorkspaceScope(
             workspaces.modelFor(botId),
           ];
           return candidates.find(fitsAllowed) ?? null;
+        };
+      }
+      if (property === 'nextSessionModel') {
+        // 只读：下一条消息新建会话时会选哪个模型（工作区记忆 > 机器人记忆）。
+        // 与 createSession 共用 resolveNewSessionModel()，切换工作区的回执据此
+        // 写明「下一条消息使用的模型」，与实际建会话的结果保持一致。
+        // 两级记忆都没有时返回 null，调用方再退「部署默认模型」。
+        return async (options = {}) => {
+          options?.signal?.throwIfAborted();
+          assertCurrentBotScope(isCurrentScope);
+          const workspace = await memoryWorkspaceFor(
+            typeof options?.conversationKey === 'string' && options.conversationKey
+              ? options.conversationKey
+              : null,
+          );
+          options?.signal?.throwIfAborted();
+          return resolveNewSessionModel(workspace);
         };
       }
       if (property === 'currentBusyMessageMode') {
@@ -3556,18 +3588,9 @@ export function createBotWorkspaceScope(
             assertCurrentBotScope(isCurrentScope);
           }
           // 新会话默认模型：该 (bot, workspace) 的工作区记忆 > bot 级记忆 > 默认。
-          // 候选都必须落在「可选模型列表」内（列表可能在其记忆写入后被收紧）：
-          // 工作区记忆被排除时逐级回退，绝不把列表外模型塞给新会话。
-          let model = null;
-          if (inheritBotModel !== false) {
-            const allowed = allowedModels();
-            const candidates = [
-              workspaces.workspaceModelFor(botId, workspace),
-              workspaces.modelFor(botId),
-            ];
-            model = candidates.find((candidate) => candidate && (!allowed
-              || modelOptionsAllowed(allowed, candidate.provider, candidate.model))) ?? null;
-          }
+          // 判定本身见 resolveNewSessionModel()（nextSessionModel 复用同一份）。
+          const resolved = inheritBotModel === false ? null : resolveNewSessionModel(workspace);
+          const model = resolved?.selection ?? null;
           const sessionId = await target.createSession({
             ...createOptions,
             workspace,

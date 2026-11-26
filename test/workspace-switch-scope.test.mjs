@@ -17,7 +17,7 @@ import {
   normalizeWorkspaceSwitchScope,
   resolveWorkspaceSwitchScope,
 } from '../src/channels/shared/workspace-switch-scope.mjs';
-import { runWorkspaceCommand, workspaceSwitchNotice } from '../src/channels/shared/workspace-command.mjs';
+import { runWorkspaceCommand, workspaceSwitchFailureText, workspaceSwitchNotice } from '../src/channels/shared/workspace-command.mjs';
 import { askInWorkspaceSession } from '../src/channels/shared/workspace-session.mjs';
 
 const NOTIFICATION_BINDING = { events: { completed: true }, workspaces: [], directories: ['/'] };
@@ -39,6 +39,7 @@ async function fixture(t, { botId = 'bot_switch_scope', workspaceSwitchScope } =
   const sessions = new Map();
   const created = [];
   const asked = [];
+  const selectedModels = [];
   let sessionNumber = 0;
   const harness = {
     async createSession(options = {}) {
@@ -56,6 +57,12 @@ async function fixture(t, { botId = 'bot_switch_scope', workspaceSwitchScope } =
     async ask(sessionId, text) {
       asked.push({ sessionId, workspace: sessions.get(sessionId) ?? null, text });
       return 'answer';
+    },
+    // 记录 createSession 真正给会话选了什么模型：nextSessionModel 的读数必须与它
+    // 逐字段一致（同一份判定，不是两套各算一次）。
+    async selectSessionModel(sessionId, selection) {
+      selectedModels.push({ ...selection });
+      return { selected: { ...selection } };
     },
   };
   const scope = createBotWorkspaceScope(harness, {
@@ -76,6 +83,7 @@ async function fixture(t, { botId = 'bot_switch_scope', workspaceSwitchScope } =
     sessions,
     created,
     asked,
+    selectedModels,
   };
 }
 
@@ -340,7 +348,7 @@ test('workspaceSwitchNotice spells out the scope, the other topics and the next 
   });
 
   const lines = notice.split('\n');
-  assert.equal(lines.length, 3);
+  assert.equal(lines.length, 4);
   // ① 切到哪
   assert.equal(lines[0], '已切换工作区：/old/dir → /new/dir');
   // ② 仅本话题 ③ 其他话题不受影响
@@ -349,6 +357,8 @@ test('workspaceSwitchNotice spells out the scope, the other topics and the next 
   // ④ 本话题下一条消息新建会话
   assert.match(lines[2], /本话题下一条消息将新建会话/u);
   assert.match(lines[2], /使用新目录/u);
+  // ⑤ 下一条消息使用的模型：没取到也照写，不留空
+  assert.equal(lines[3], '下一条消息使用的模型：暂时无法读取（沿用 Harness 默认）');
 
   // 私聊主界面：同一份通知但说「本私聊」。
   const privateNotice = workspaceSwitchNotice({
@@ -371,6 +381,59 @@ test('workspaceSwitchNotice spells out the scope, the other topics and the next 
   assert.equal(workspaceSwitchNotice(null), null);
 });
 
+test('the workspace-switch notice writes the model the next message will use', () => {
+  setImHostLanguage('zh');
+  const summary = {
+    switchScope: 'topic',
+    clearedKeys: ['group:A'],
+    fromWorkspace: '/old/dir',
+    toWorkspace: '/new/dir',
+  };
+  const line = (notice) => notice.split('\n')[3];
+
+  // T1：工作区记忆命中的模型：写 provider/model，并说明它来自该工作区的记忆。
+  const fromWorkspace = workspaceSwitchNotice(summary, {
+    model: { provider: 'gs', model: 'deepseek-flash-deepseek.com', source: 'workspace' },
+  });
+  assert.equal(fromWorkspace.split('\n').length, 4);
+  assert.equal(line(fromWorkspace),
+    '下一条消息使用的模型：gs/deepseek-flash-deepseek.com（该工作区保存的模型）');
+
+  // T2：部署默认 / 机器人记忆：只有模型名，不带「该工作区保存」。
+  const fromDefault = workspaceSwitchNotice(summary, {
+    model: { provider: 'gs', model: 'deepseek-flash-deepseek.com', source: 'default' },
+  });
+  assert.equal(line(fromDefault), '下一条消息使用的模型：gs/deepseek-flash-deepseek.com');
+  assert.equal(fromDefault.includes('该工作区保存的模型'), false);
+
+  // B1：记忆里带思考强度时一起写出来，避免显示的和实际跑的不一致。
+  const withEffort = workspaceSwitchNotice(summary, {
+    model: {
+      provider: 'gs', model: 'deepseek-flash-deepseek.com', reasoningEffort: 'high', source: 'bot',
+    },
+  });
+  assert.equal(line(withEffort),
+    '下一条消息使用的模型：gs/deepseek-flash-deepseek.com（思考强度：high）');
+
+  // T3：读不到（null / 残缺的模型选择）都必须明确说读不到。
+  const unavailable = '下一条消息使用的模型：暂时无法读取（沿用 Harness 默认）';
+  assert.equal(line(workspaceSwitchNotice(summary, { model: null })), unavailable);
+  assert.equal(line(workspaceSwitchNotice(summary)), unavailable);
+  assert.equal(line(workspaceSwitchNotice(summary, { model: { provider: 'gs' } })), unavailable);
+
+  // C1：采纳已有会话时第三行不能再说「新建会话」。
+  const adopted = workspaceSwitchNotice(summary, {
+    adopted: true,
+    model: { provider: 'gs', model: 'deepseek-flash-deepseek.com', source: 'session' },
+  });
+  const adoptedLines = adopted.split('\n');
+  assert.equal(adoptedLines.length, 4);
+  assert.equal(adoptedLines[2], '本话题下一条消息继续使用刚绑定的会话。');
+  assert.equal(adoptedLines[3], '下一条消息使用的模型：gs/deepseek-flash-deepseek.com');
+  assert.equal(workspaceSwitchNotice(summary, { adopted: true }).split('\n')[2],
+    '本话题下一条消息继续使用刚绑定的会话。');
+});
+
 test('the /ws command answers with the four-element notice and falls back to the legacy line', async (t) => {
   const f = await fixture(t);
   await seedSession(f, 'group:A', 'session-a');
@@ -381,6 +444,9 @@ test('the /ws command answers with the four-element notice and falls back to the
   assert.match(scoped.message, /其他话题的对话不受影响/u);
   assert.match(scoped.message, /本话题下一条消息将新建会话/u);
   assert.equal(scoped.message.includes(`工作区已切换为：${f.secondWorkspace}`), false);
+  // 没有模型记忆也没有模型目录时仍写一行「暂时无法读取」，不留空。
+  assert.equal(scoped.message.split('\n').at(-1),
+    '下一条消息使用的模型：暂时无法读取（沿用 Harness 默认）');
 
   // 私聊主界面：同样的通知说「本私聊」。
   await seedSession(f, 'p2p:user', 'session-private');
@@ -392,6 +458,119 @@ test('the /ws command answers with the four-element notice and falls back to the
   // 没有发起键（一个绑定都没清）→ 回退到原来的回执文案。
   const legacy = await runWorkspaceCommand(`/workspace ${f.secondWorkspace}`, f.scope.harness);
   assert.equal(legacy.message, `工作区已切换为：${f.secondWorkspace}`);
+});
+
+// ── 5b. 回执里的模型必须与真正建会话时选的模型一致 ────────────────────────────
+
+test('the /ws receipt names the model the next message will actually get', async (t) => {
+  const f = await fixture(t);
+  await seedSession(f, 'group:A', 'session-a');
+  await f.workspaces.setModel(f.botId, { provider: 'gs', model: 'bot-memory' });
+  await f.workspaces.setWorkspaceModel(f.botId, f.secondWorkspace, {
+    provider: 'gs', model: 'workspace-memory', reasoningEffort: 'high',
+  });
+
+  const scoped = await runWorkspaceCommand(`/ws ${f.secondWorkspace}`, f.scope.harness, 'group:A');
+  // 切到新目录后，有效工作区就是新目录 → 命中它的工作区记忆。
+  assert.equal(scoped.message.split('\n').at(-1),
+    '下一条消息使用的模型：gs/workspace-memory（思考强度：high）（该工作区保存的模型）');
+
+  // 下一条消息真的会用这个模型：createSession 的选模结果与它逐字段一致。
+  const sessionId = await f.scope.harness.createSession({ conversationKey: 'group:A' });
+  assert.ok(sessionId);
+  assert.deepEqual(f.selectedModels, [
+    { provider: 'gs', model: 'workspace-memory', reasoningEffort: 'high' },
+  ]);
+});
+
+test('the /ws receipt degrades to one line when the model cannot be read', async () => {
+  // 模型读取整体失败：其它三行逐字不变，只有第四行写「暂时无法读取」，
+  // 切换本身仍然成功（不走失败文案）。
+  const calls = [];
+  const summary = {
+    switchScope: 'topic',
+    clearedKeys: ['group:A'],
+    fromWorkspace: '/old/dir',
+    toWorkspace: '/new/dir',
+  };
+  const harness = {
+    async switchWorkspace(workspace, options = {}) {
+      calls.push(workspace);
+      options.onCommitted?.(summary);
+      return workspace;
+    },
+    async nextSessionModel() { throw new Error('workspace memory unavailable'); },
+    async listModels() { throw new Error('model catalog unavailable'); },
+  };
+  const result = await runWorkspaceCommand('/ws /new/dir', harness, 'group:A');
+  assert.deepEqual(calls, ['/new/dir']);
+  const noticeLines = workspaceSwitchNotice(summary).split('\n');
+  const resultLines = result.message.split('\n');
+  assert.equal(resultLines.length, 4);
+  // 前三行逐字不变（只有模型那一行降级）。
+  assert.deepEqual(resultLines.slice(0, 3), noticeLines.slice(0, 3));
+  assert.equal(resultLines[3], '下一条消息使用的模型：暂时无法读取（沿用 Harness 默认）');
+});
+
+test('a failed /ws switch keeps its exact failure text and never mentions a model', async () => {
+  const error = new Error('nope');
+  error.code = 'workspace-not-found';
+  const harness = {
+    async switchWorkspace() { throw error; },
+    async nextSessionModel() { throw new Error('must not be called'); },
+  };
+  const result = await runWorkspaceCommand('/ws /missing/dir', harness, 'group:A');
+  assert.equal(result.message, workspaceSwitchFailureText(error));
+  assert.equal(result.message.includes('下一条消息使用的模型'), false);
+  assert.equal(result.message.includes('影响范围'), false);
+});
+
+test('the nextSessionModel read agrees with what createSession actually selects', async (t) => {
+  const f = await fixture(t);
+
+  // T6：两级记忆都没有 → null（调用方再退部署默认）。
+  assert.equal(await f.scope.harness.nextSessionModel({ conversationKey: 'group:A' }), null);
+
+  // T4：只有机器人记忆 → source 'bot'。
+  await f.workspaces.setModel(f.botId, { provider: 'gs', model: 'bot-memory' });
+  assert.deepEqual(await f.scope.harness.nextSessionModel({ conversationKey: 'group:A' }), {
+    selection: { provider: 'gs', model: 'bot-memory' },
+    source: 'bot',
+  });
+
+  // 工作区记忆优先（键 = 该会话的有效工作区）。
+  await f.workspaces.setWorkspaceModel(f.botId, f.firstWorkspace, {
+    provider: 'gs', model: 'workspace-memory', reasoningEffort: 'high',
+  });
+  const fromWorkspace = {
+    selection: { provider: 'gs', model: 'workspace-memory', reasoningEffort: 'high' },
+    source: 'workspace',
+  };
+  assert.deepEqual(await f.scope.harness.nextSessionModel({ conversationKey: 'group:A' }),
+    fromWorkspace);
+
+  // T7：读到的就是 createSession 会选的（同一份判定，防空转）。
+  await f.scope.harness.createSession({ conversationKey: 'group:A' });
+  assert.deepEqual(f.selectedModels.at(-1), fromWorkspace.selection);
+
+  // T5：工作区记忆被「可选模型列表」排除 → 回退机器人记忆，且 createSession 同步。
+  await f.workspaces.setModelOptions(f.botId, ['gs/bot-memory']);
+  assert.deepEqual(await f.scope.harness.nextSessionModel({ conversationKey: 'group:A' }), {
+    selection: { provider: 'gs', model: 'bot-memory' },
+    source: 'bot',
+  });
+  await f.scope.harness.createSession({ conversationKey: 'group:A' });
+  assert.deepEqual(f.selectedModels.at(-1), { provider: 'gs', model: 'bot-memory' });
+
+  // 列表把两级记忆都排除 → 新会话不选模型（部署默认），读数同样是 null。
+  // 先清掉机器人记忆：setModelOptions 会把「当前默认模型」自动并回列表，否则
+  // 它仍然可选，这里就测不到「全被排除」。
+  await f.workspaces.setModel(f.botId, null);
+  await f.workspaces.setModelOptions(f.botId, ['gs/other-model']);
+  assert.equal(await f.scope.harness.nextSessionModel({ conversationKey: 'group:A' }), null);
+  const selectedBefore = f.selectedModels.length;
+  await f.scope.harness.createSession({ conversationKey: 'group:A' });
+  assert.equal(f.selectedModels.length, selectedBefore, 'no model is selected for the new session');
 });
 
 // ── 6. 事件日志：begin/commit、同 eventId、clearedKeys、无键切换代际不变 ──────
