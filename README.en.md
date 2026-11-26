@@ -438,7 +438,7 @@ The language is resolved from the first of these that names one:
 2. The explicit selection in DSH's **Language** row, read from the Host user-settings document. This is what "DSH is set to English" means, and it applies to every channel.
 3. The interface language the settings page is actually rendered in. DSH stores no preference when the language came from the browser's language list, so dsh-im mirrors the effective language to the Host and keeps it in `~/.dsh/integrations/dsh-im/interface-language.json`. That way bots keep answering in your language after a Host restart, before any browser has connected.
 
-Chinese is always the fallback language — any text missing from the English dictionary is sent verbatim in Chinese, so this never changes the behavior of existing Chinese users.
+Chinese is always the fallback language. The bot only switches when one of those three layers actually names a language — an explicit English (or other known) selection switches to it, and an explicitly named unknown tag still selects English. When none of them names one (right after a Host restart, for example, before any browser has reported its interface locale) the bot **keeps Chinese and does not switch**. Any text missing from the English dictionary is sent verbatim in Chinese, so this never changes the behavior of existing Chinese users.
 
 Bot messages switch from the next message onward. The Telegram command menu is re-sent to Telegram right away, but **Telegram clients cache the `/` menu**, so your own app can keep showing the previous language for a while even though Telegram already holds the new one. Reopening the app refreshes it, and `getMyCommands` always shows what was actually stored.
 

@@ -123,9 +123,11 @@ test('the controller applies the winning layer and never lets the mirror beat an
   });
 
   setImHostLanguage('zh');
-  // No layer names a locale at all, so the resolver lands on English: an
-  // unknown or absent tag must never surface Chinese.
-  assert.deepEqual(controller.apply(), { language: 'en', tag: null, source: 'default', pinned: false });
+  // No layer names a language at all, so the resolution must not overwrite the
+  // language in effect: Chinese is the shipped default, and the snapshot
+  // reports that same language instead of claiming English.
+  assert.deepEqual(controller.apply(), { language: 'zh', tag: null, source: 'default', pinned: false });
+  assert.equal(getImHostLanguage(), 'zh');
 
   // A browser-derived interface locale reaches the Host only through the mirror.
   await controller.mirror('en');
@@ -137,6 +139,8 @@ test('the controller applies the winning layer and never lets the mirror beat an
   assert.deepEqual(controller.apply(), { language: 'zh', tag: 'zh', source: 'settings', pinned: false });
   assert.equal(store.getLanguageTag(), 'en', 'the mirror is kept for when the selection is cleared');
   preference = undefined;
+  // Clearing the selection returns to the mirrored browser locale, so the
+  // language in effect really does change here.
   assert.equal(controller.apply().language, 'en');
 
   // A subscriber sees exactly the committed switches, not every apply().
@@ -181,6 +185,65 @@ test('the controller keeps the operator pin authoritative and contains a failing
   assert.match(warnings[0][0], /interface language/i);
 });
 
+test('a missing layer never overwrites the active language, and a named tag still selects its dictionary', async (t) => {
+  restoreLanguage(t);
+  const home = await directory(t);
+  const path = interfaceLanguageSettingsPath({ dshHome: home });
+  const store = await new InterfaceLanguageStore(path).load();
+  const controller = createHostLanguageController({ store });
+
+  // No config, no settings selection, no mirror: Chinese is the shipped default
+  // and must survive an apply() that resolves no tag at all.
+  setImHostLanguage('zh');
+  assert.deepEqual(controller.apply(), { language: 'zh', tag: null, source: 'default', pinned: false });
+  assert.equal(getImHostLanguage(), 'zh', 'a missing layer keeps Chinese');
+  assert.deepEqual(controller.snapshot(), { language: 'zh', tag: null, source: 'default', pinned: false });
+
+  // A tag one layer explicitly names is still collapsed to its dictionary: an
+  // unknown non-Chinese tag selects English, exactly as before this change.
+  const explicit = createHostLanguageController({ store, config: 'de' });
+  assert.deepEqual(explicit.apply(), { language: 'en', tag: 'de', source: 'config', pinned: true });
+  assert.equal(getImHostLanguage(), 'en', 'an explicitly named unknown tag selects English');
+
+  // The mirrored browser locale is a real layer, so English stays English.
+  setImHostLanguage('zh');
+  await controller.mirror('en');
+  assert.equal(getImHostLanguage(), 'en', 'a mirrored English locale selects English');
+  assert.deepEqual(controller.snapshot(), { language: 'en', tag: 'en', source: 'mirror', pinned: false });
+
+  // Deleting the mirror document leaves no layer; the next apply() must leave
+  // the language alone instead of reverting to the English default.
+  await rm(path, { force: true });
+  const reloaded = await new InterfaceLanguageStore(path).load();
+  assert.equal(reloaded.getLanguageTag(), null, 'a deleted mirror resolves to no layer');
+  const afterDelete = createHostLanguageController({ store: reloaded });
+  assert.deepEqual(
+    afterDelete.apply(),
+    { language: 'en', tag: null, source: 'default', pinned: false },
+    'a deleted mirror does not undo the language already in effect',
+  );
+  assert.equal(getImHostLanguage(), 'en');
+
+  // Back to Chinese, then apply with no layer at all: Chinese survives.
+  setImHostLanguage('zh');
+  assert.equal(afterDelete.apply().language, 'zh');
+  assert.equal(getImHostLanguage(), 'zh', 'a deleted mirror keeps Chinese when Chinese is in effect');
+
+  // Subscribers see committed switches only, never a no-op re-apply.
+  const seen = [];
+  const stop = afterDelete.observe((next) => seen.push(next));
+  afterDelete.apply();
+  afterDelete.apply();
+  assert.deepEqual(seen, [], 'a no-layer re-apply notifies nobody');
+  await afterDelete.mirror('en');
+  await afterDelete.mirror('en-GB');
+  await afterDelete.mirror('zh-CN');
+  await afterDelete.mirror('zh');
+  stop();
+  await afterDelete.mirror('en');
+  assert.deepEqual(seen, ['en', 'zh'], 'one notification per real switch, and none after unsubscribing');
+});
+
 test('installHostLanguage follows the DSH locale preference live and tolerates an absent settings service', async (t) => {
   restoreLanguage(t);
   const home = await directory(t);
@@ -189,9 +252,9 @@ test('installHostLanguage follows the DSH locale preference live and tolerates a
   const bare = new Context();
   const withoutSettings = installHostLanguage(bare, { dshHome: home });
   await withoutSettings.ready;
-  // Nothing is configured, so the resolver lands on English rather than on the
-  // untranslated identity language.
-  assert.equal(getImHostLanguage(), 'en');
+  // Nothing is configured and nothing is mirrored: with no layer naming a
+  // language the host keeps Chinese instead of switching to English.
+  assert.equal(getImHostLanguage(), 'zh');
   await withoutSettings.mirror('zh');
   assert.equal(getImHostLanguage(), 'zh', 'the mirror still works without a settings provider');
   await withoutSettings.mirror('en');
@@ -258,9 +321,11 @@ test('the language RPC reports the resolved snapshot and mirrors the interface l
     mirror: 'settings.language.mirror',
   });
 
+  // Nothing is resolved yet, so the snapshot reports the language actually in
+  // effect (Chinese) rather than an English default that is not in use.
   assert.deepEqual(await handler(HOST_LANGUAGE_ENDPOINTS.get, {}), {
     ok: true,
-    value: { language: 'en', tag: null, source: 'default', pinned: false },
+    value: { language: 'zh', tag: null, source: 'default', pinned: false },
   });
   assert.deepEqual(await handler(HOST_LANGUAGE_ENDPOINTS.mirror, { locale: 'en-US' }), {
     ok: true,
@@ -268,6 +333,8 @@ test('the language RPC reports the resolved snapshot and mirrors the interface l
   });
   assert.equal(getImHostLanguage(), 'en');
   assert.equal(store.getLanguageTag(), 'en-US');
+  // Clearing the mirror removes the only layer: the language already in effect
+  // stays English instead of being re-decided.
   assert.deepEqual(await handler(HOST_LANGUAGE_ENDPOINTS.mirror, { locale: null }), {
     ok: true,
     value: { language: 'en', tag: null, source: 'default', pinned: false },

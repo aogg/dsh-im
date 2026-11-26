@@ -4,6 +4,23 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.49] - 2026-11-26
+
+### Fixed / 修复
+
+- **恢复「中文始终是兜底语言」：三层都取不到语言信息时，宿主不再把 IM 文案切成英文**。问题现象：DSH 重启后（如 dsh-resume-on-restart 的自动重启），新建飞书会话标题前缀从「飞书 ·」变成「Feishu ·」，机器人之后一律用英文回复；只有重新装一次插件、让设置页把中文回传进 `interface-language.json` 之后才会变回中文，与 README / CHANGELOG 4.19.2 承诺的「中文始终是兜底语言」矛盾。根因：`resolveHostLanguageTag()` 在 config → settings → mirror 三层全空时返回 `{ tag: null, source: 'default' }`，而 `host-language.mjs` 的 `apply()` 无条件执行 `setImHostLanguage(resolved.tag ?? undefined)`；`normalizeImHostLanguage(undefined)` 会归一到 `'en'`（5.5.0 起把「无语言信息」口径化为英文），于是模块初值 `'zh'` 每次开机都被这一次 `apply()` 覆盖。本版本：
+  - `plugin-src/host/host-language.mjs`：`apply()` 只在某一层**确实给出 tag** 时才调用 `setImHostLanguage(tag)`；`tag === null` 时不再覆写当前语言，于是保持进程初值中文，回到 README 的承诺。显式合法但未知/非中文的 tag（`en`、`de`、`ru-RU`…）仍照旧走 `normalizeImHostLanguage`：`en` 与未知 tag → 英文、`ru` → 俄文，5.5.0 的俄语字典口径不变；`normalizeImHostLanguage()` 的纯函数契约（`undefined` → `en`）未改动，改的是「没有层时不覆写」这一层。
+  - `describe()` 的 `language` 改为报告**实际生效**的语言（`normalizeImHostLanguage(resolved.tag ?? getImHostLanguage())`），不再出现 snapshot 说 `en`、实际是 `zh` 的不一致；RPC `settings.language.get` / `settings.language.mirror` 的返回值随之准确。
+  - `apply()` 完成处新增一条带场景标签的诊断日志 `[dsh-im] interface language resolved`（字段 `source` / `tag` / `language` / `pinned` / `mirrorPath`），用于核对「本次生效的语言来自哪一层」；日志不是用户可见文案，未新增任何 i18n 词条。
+  - 未改动 `lib/` 产物（构建入库由后续步骤完成）。
+- 文档：README.md / README.en.md 的「聊天消息语言」段落同步为准确口径（三层都没有语言信息时保持中文兜底；显式未知语言仍英文）。
+
+### Tests / 测试
+
+- `test/host-language.test.mjs`：把「三层全无 → `{language:'en',tag:null,source:'default'}`」的断言改为实际生效语言（`zh`）；新增 `a missing layer never overwrites the active language, and a named tag still selects its dictionary` 用例，覆盖：无层时 `apply()` 不会把语言从 `zh` 改成 `en`、镜像写 `en` 时仍为 `en`、显式 tag `de` 仍为 `en`、镜像文件删除后再 `apply()` 不改语言（中文仍是中文）、subscribe 只在真正变化时通知且退订后不再通知；`installHostLanguage` 无设置服务时的 ready 断言、RPC 快照断言同步为新口径。
+- `test/host-language-bundle.test.mjs`：发布产物用例不再断言「无层时英文」（该行为已改），改为先写入镜像再断言「跟随镜像语言 + 未知 tag 落英文」；无层规则由源码级用例守住。
+- 全部为定向 `node --test` 单元测试，**未做 e2e**（不启渠道、不连真实 IM、不下载浏览器）。
+
 ## [5.8.48] - 2026-11-26
 
 ### Changed / 变更

@@ -29,14 +29,16 @@ export function interfaceLanguageSettingsPath(config = {}) {
 
 /**
  * Own the host message language across its resolution layers. `apply()` is
- * idempotent: it re-resolves the layers and hands the winner to
- * setImHostLanguage, which notifies observers only on a real change.
+ * idempotent: it re-resolves the layers and hands a winning tag to
+ * setImHostLanguage, which notifies observers only on a real change. When no
+ * layer names a tag at all, the active language is left alone.
  */
 export function createHostLanguageController({
   store = null,
   config: configLanguage,
   readSettingsPreference = () => undefined,
   logger = null,
+  mirrorPath = null,
 } = {}) {
   const pinned = normalizeInterfaceLanguageTag(configLanguage);
   let readPreference = typeof readSettingsPreference === 'function'
@@ -67,7 +69,10 @@ export function createHostLanguageController({
   });
 
   const describe = (resolved) => Object.freeze({
-    language: normalizeImHostLanguage(resolved.tag),
+    // A tag one of the layers actually names decides the language. With no
+    // layer at all the host keeps the language already active, so report that
+    // one: a snapshot must never claim English while Chinese is in effect.
+    language: normalizeImHostLanguage(resolved.tag ?? getImHostLanguage()),
     tag: resolved.tag,
     source: resolved.source,
     pinned: pinned !== null,
@@ -75,8 +80,22 @@ export function createHostLanguageController({
 
   const apply = () => {
     const resolved = resolution();
-    setImHostLanguage(resolved.tag ?? undefined);
-    return describe(resolved);
+    // Only a layer that names a tag switches the language. With no layer at all
+    // the process keeps its identity language (Chinese, the shipped default the
+    // README promises) instead of overwriting it with the English fallback that
+    // normalizeImHostLanguage(undefined) would select.
+    if (resolved.tag !== null) setImHostLanguage(resolved.tag);
+    const description = describe(resolved);
+    // Diagnostic, not user-visible text: one labelled line saying which layer
+    // decided the language and what it is now.
+    logger?.info?.(
+      '[dsh-im] interface language resolved'
+      + ` source=${description.source} tag=${description.tag ?? '-'}`
+      + ` language=${description.language} pinned=${description.pinned}`
+      + ` mirrorPath=${mirrorPath ?? '-'}`
+      + ' (界面语言 / 解析来源 / 标签 / 生效语言 / 是否配置固定 / 镜像文件)',
+    );
+    return description;
   };
 
   return Object.freeze({
@@ -118,12 +137,13 @@ export function installHostLanguage(ctx, config = {}, internals = {}) {
   const logger = typeof ctx?.logger === 'function'
     ? ctx.logger('dsh-im:language')
     : (ctx?.logger ?? null);
-  const store = internals.store
-    ?? new InterfaceLanguageStore(interfaceLanguageSettingsPath(config));
+  const mirrorPath = interfaceLanguageSettingsPath(config);
+  const store = internals.store ?? new InterfaceLanguageStore(mirrorPath);
   const controller = createHostLanguageController({
     store,
     config: config.language ?? process.env.DSH_IM_LANGUAGE,
     logger,
+    mirrorPath,
   });
   // Only the injected context may access settings. Waiting for its current
   // lifecycle work does not wait for an absent provider to arrive.
