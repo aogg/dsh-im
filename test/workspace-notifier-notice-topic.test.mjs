@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
+import { createNotificationQueue } from '../plugin-src/host/notification-queue.mjs';
 import { createWorkspaceNotifier } from '../plugin-src/host/workspace-notifier.mjs';
 
 // ── 非 IM 会话：事件通知合成托管话题并按来源回投 ───────────────────────────
@@ -40,6 +41,7 @@ function notifierHarness({
   includePresentConversation = true,
   presentWorkspaceResult = false,
   logger = null,
+  queue = null,
 } = {}) {
   const delivered = [];
   const calls = { ensure: [], resolve: [], presentConversation: [], presentWorkspace: [] };
@@ -79,6 +81,7 @@ function notifierHarness({
   const notifier = createWorkspaceNotifier({
     deliveryService: service,
     logger: logger ?? { debug() {}, warn() {} },
+    queue,
   });
   return { notifier, service, delivered, calls };
 }
@@ -239,4 +242,84 @@ test('presentQuestion falls back when the topic is unavailable or conversation p
     assert.equal(calls.presentWorkspace.length, 1, `${variant.name}: 回落工作区提问`);
     assert.equal(calls.presentWorkspace[0][0], 'session-1');
   }
+});
+
+test('the delivery queue never lets the second notice of a session overtake the topic-creating first one', async () => {
+  // 队列负责「有序、节流」，所以必须证明：同一会话首条通知**先发出去** → 话题
+  // 建好 → 后续通知才进话题。这里把首条发送卡在队列里，再让第二条回合的事件进来：
+  // 如果 notify() 不等队列（或队列打乱同会话顺序），第二条会看不到话题锚点、走回
+  // 主 feed，甚至重复建话题——那才是 bug。
+  const topic = topicMatch();
+  let created = false;
+  const sends = [];
+  let openGate;
+  const gate = new Promise((resolve) => { openGate = resolve; });
+  let gated = false;
+  const ensureCalls = [];
+  const service = {
+    listWorkspaceNotificationTargets: async () => [DEFAULT_TARGET],
+    listSessionSyncTargets: async () => [],
+    resolveSessionOriginTarget: async () => (created ? topic : null),
+    sendWorkspaceNotice: async (botId, target, text, options) => {
+      sends.push({
+        targetId: target.targetId,
+        hasOriginTopic: Boolean(options?.originTopic),
+        text,
+      });
+      if (!gated) {
+        gated = true;
+        await gate;
+      }
+      return { sent: true };
+    },
+    ensureSessionNoticeTopic: async () => {
+      ensureCalls.push(created);
+      created = true;
+      return topic;
+    },
+    presentWorkspaceQuestion: async () => false,
+  };
+  const queue = createNotificationQueue({ minIntervalMs: 0, logger: { debug() {}, warn() {}, info() {} } });
+  const notifier = createWorkspaceNotifier({
+    deliveryService: service,
+    logger: { debug() {}, warn() {} },
+    queue,
+  });
+  const waitFor = async (predicate, label) => {
+    const deadline = Date.now() + 5_000;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  };
+  // 第 1 回合：turn/end 的 Promise 会一直卡到队列把这条通知发出去。
+  const turnRun = (turn) => (async () => {
+    await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn } }, 'other');
+    await notifier.enqueue(SESSION.id, SESSION, userMessage(`第 ${turn} 回合提示词`, `rpc-${turn}`), 'im');
+    await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/end', data: { turn, reason: { kind: 'completed' } } }, 'other');
+  })();
+  const runs = [turnRun(1)];
+  await waitFor(() => gated, 'the first notice to be in flight');
+  // 首条还卡在队列里时，第 2 回合的事件才进来（真实场景：首条没发完用户又跑一回合）。
+  runs.push(turnRun(2));
+  assert.equal(ensureCalls.length, 1, '首条通知发出前已经合成话题');
+  const firstTurn = sends.filter((entry) => entry.text.includes('本条提示词：第 1 回合提示词'));
+  assert.ok(firstTurn.length >= 1, '第一条通知属于第 1 回合');
+  assert.equal(firstTurn[0].targetId, DEFAULT_TARGET.targetId, '首条按工作区目标发送');
+  assert.equal(firstTurn[0].hasOriginTopic, false, '首条还不知道话题锚点');
+  // 给第二回合充分的机会去抢跑：只要 notifier 不等队列，这里就会多出第 2 回合的发送。
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(sends.filter((entry) => entry.text.includes('本条提示词：第 2 回合提示词')).length, 0,
+    '首条还没发完，第二条不能抢跑');
+  assert.equal(ensureCalls.length, 1, '这段时间里没有重复合成话题');
+  openGate();
+  await Promise.all(runs);
+  await notifier.whenIdle();
+  assert.equal(sends.length, 4, '两个回合各自两个目标（工作区目标 + 话题来源）');
+  const order = sends.map((entry) => (entry.text.includes('本条提示词：第 1 回合提示词') ? 1 : 2));
+  assert.deepEqual(order, [1, 1, 2, 2], '第 1 回合的两条都先于第 2 回合');
+  assert.deepEqual(sends.filter((entry) => entry.targetId === '__origin_notice__').map((e) => e.hasOriginTopic),
+    [true, true], '话题来源的两条都带话题锚点');
+  assert.equal(ensureCalls.length, 1, '只合成一次话题，后续回合复用锚点');
+  await queue.close();
 });
