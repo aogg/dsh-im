@@ -10,6 +10,7 @@ import {
   BotPromptsPanel,
 } from '../plugin-src/client/bot-prompts-panel.js';
 import { IMSettingsTab } from '../plugin-src/client/index.js';
+import { IM_DEFAULT_PROMPT_MAX_LENGTH, IM_DEFAULT_PROMPT_TEXT } from '../src/channels/shared/im-default-prompt.mjs';
 
 const { act, create } = TestRenderer;
 
@@ -23,7 +24,11 @@ function textOf(node) {
   return textOf(node?.children ?? node?.props?.children ?? '');
 }
 
-/** 与 prompts.get 的返回同形：技能定义 + 三张工具卡（name/description/parameters）。 */
+/**
+ * 与 prompts.get 的返回同形：技能定义 + 三张工具卡（name/description/parameters）。
+ * 故意不带 defaultPrompt：页面必须按产品默认值播种可编辑输入框，而不是留空
+ * （见第一个用例的最后两条断言）。
+ */
 function promptsValue() {
   return {
     skill: {
@@ -179,6 +184,27 @@ test('the ready panel renders the skill card, badges and all three tool cards', 
   // 枚举参数显示可选值。
   assert.match(textOf(historyRows[0]), /messages \| files/);
   assert.match(text, /可选值/);
+
+  // 新口径：技能卡与工具表住在第二个子页签「技能与工具」里，默认打开的是可编辑的
+  // 「默认系统提示词」；两个面板都挂着，只把不活跃的那个标 hidden。
+  const subTabs = renderer.root.findAll((node) => node.type === 'button'
+    && node.props.role === 'tab');
+  assert.deepEqual(subTabs.map((node) => textOf(node)), ['默认系统提示词', '技能与工具'],
+    'the prompts view now has two sub-tabs in this order');
+  const tabPanels = renderer.root.findAll((node) => node.props.role === 'tabpanel');
+  assert.equal(tabPanels.length, 2, 'one panel per sub-tab');
+  assert.equal(tabPanels[0].props.hidden, false, '默认系统提示词 is the sub-tab that opens first');
+  assert.equal(tabPanels[1].props.hidden, true, '技能与工具 is the inactive second sub-tab');
+  assert.equal(tabPanels[1].findAll((node) => node.type === 'section'
+      && typeof node.props.className === 'string'
+      && node.props.className.includes('dim-botPromptsSkill')).length, 1,
+    'the skill card renders inside the skills-and-tools sub-tab');
+  // 夹具不带 defaultPrompt：输入框按产品默认值播种，长度上限也用产品上限。
+  const textarea = renderer.root.find((node) => node.type === 'textarea');
+  assert.equal(textarea.props.value, IM_DEFAULT_PROMPT_TEXT,
+    'a payload without defaultPrompt seeds the product default');
+  assert.equal(textarea.props.maxLength, IM_DEFAULT_PROMPT_MAX_LENGTH,
+    'a payload without defaultPrompt keeps the product bound');
 });
 
 test('a thrown read shows the error state and the retry recovers', async (t) => {
@@ -227,7 +253,7 @@ test('an ok:false answer shows the error state and the retry can recover', async
 
   // 宿主错误码不直接外露，读者语言留在这一侧。
   assert.doesNotMatch(textOf(renderer.toJSON()), /bad-request/);
-  assert.match(textOf(renderer.toJSON()), /无法读取技能定义，请稍后重试。/);
+  assert.match(textOf(renderer.toJSON()), /无法读取提示词设置，请稍后重试。/);
   const retry = renderer.root.find((node) => node.type === 'button' && textOf(node) === '重新读取');
   await act(async () => {
     retry.props.onClick();
@@ -251,7 +277,7 @@ test('the initial read keeps the loading state until the answer lands', async (t
     await act(async () => { renderer.unmount(); await flush(); });
   });
 
-  assert.match(textOf(renderer.toJSON()), /正在读取技能定义…/);
+  assert.match(textOf(renderer.toJSON()), /正在读取提示词设置…/);
   const refresh = renderer.root.find((node) => node.type === 'button'
     && textOf(node) === '正在读取…');
   assert.equal(refresh.props.disabled, true, 'the refresh button is disabled while loading');
@@ -261,7 +287,7 @@ test('the initial read keeps the loading state until the answer lands', async (t
     await flush();
   });
   assert.match(textOf(renderer.toJSON()), /im-completion-summary/);
-  assert.doesNotMatch(textOf(renderer.toJSON()), /正在读取技能定义…/);
+  assert.doesNotMatch(textOf(renderer.toJSON()), /正在读取提示词设置…/);
 });
 
 test('an empty or malformed payload keeps the quiet unavailable state', async (t) => {
@@ -352,13 +378,13 @@ test('an unwired promptsRpcCall degrades to the error state instead of crashing'
     await flush();
   });
   const alert = renderer.root.find((node) => node.props.role === 'alert');
-  assert.match(textOf(alert), /技能定义暂不可用。/);
+  assert.match(textOf(alert), /提示词设置暂不可用。/);
   const retry = renderer.root.find((node) => node.type === 'button' && textOf(node) === '重新读取');
   await act(async () => {
     retry.props.onClick();
     await flush();
   });
-  assert.match(textOf(renderer.toJSON()), /技能定义暂不可用。/, 'retrying without a wiring stays calm');
+  assert.match(textOf(renderer.toJSON()), /提示词设置暂不可用。/, 'retrying without a wiring stays calm');
 });
 
 test('both sides declare the same prompts RPC channel', () => {

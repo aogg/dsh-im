@@ -24,6 +24,10 @@ import {
   IM_SOURCE_GUIDANCE_ORDER,
   imSourceGuidance,
 } from '../src/channels/shared/im-source-guidance.mjs';
+import {
+  IM_DEFAULT_PROMPT_CONTEXT,
+  IM_DEFAULT_PROMPT_ORDER,
+} from '../src/channels/shared/im-default-prompt.mjs';
 import { installInjectedContext } from '../plugin-src/host/injected-context.mjs';
 
 const SOURCE = { channel: 'feishu', senderName: '张三' };
@@ -471,6 +475,8 @@ test('the Host installer materializes guidance as session prompt context', async
     get: (id) => published.get(id),
     forget: (id) => published.delete(id),
   };
+  // 存档是全局一份、可被设置页改写：可变的读取器让这个用例能驱动它的当前值。
+  let savedDefaultPrompt = '自定义提示词';
   installInjectedContext({
     systemPrompt: {
       context: (definition) => {
@@ -482,14 +488,42 @@ test('the Host installer materializes guidance as session prompt context', async
       registrations.push({ name, listener });
       return () => {};
     },
-  }, { registry });
+  }, {
+    registry,
+    // 默认系统提示词是一份全局文档：只对 dsh-im 渠道创建的会话注入。
+    readDefaultPrompt: () => savedDefaultPrompt,
+    channelOf: (sessionId) => (sessionId === 's1' ? 'feishu' : null),
+  });
 
-  assert.equal(contexts.length, 1);
-  assert.equal(contexts[0].name, IM_SOURCE_GUIDANCE_CONTEXT);
-  assert.equal(contexts[0].order, IM_SOURCE_GUIDANCE_ORDER);
-  assert.equal(contexts[0].text({ agent: { session: { id: 's1' } } }), '严肃一点');
-  assert.equal(contexts[0].text({ agent: { session: { id: 'unknown' } } }), '');
-  assert.equal(contexts[0].text(undefined), '');
+  // 两个动态上下文：来源指引（125）+ 默认系统提示词（126），Host 按 order 依次拼接。
+  assert.equal(contexts.length, 2, 'source guidance and the default prompt are both registered');
+  const contextNamed = (name) => {
+    const found = contexts.filter((definition) => definition.name === name);
+    assert.equal(found.length, 1, `exactly one context is registered as ${name}`);
+    return found[0];
+  };
+
+  const guidance = contextNamed(IM_SOURCE_GUIDANCE_CONTEXT);
+  assert.equal(guidance.order, IM_SOURCE_GUIDANCE_ORDER);
+  assert.equal(IM_SOURCE_GUIDANCE_ORDER, 125, 'the guidance row keeps its published order');
+  assert.equal(guidance.text({ agent: { session: { id: 's1' } } }), '严肃一点');
+  assert.equal(guidance.text({ agent: { session: { id: 'unknown' } } }), '');
+  assert.equal(guidance.text(undefined), '');
+
+  const defaultPrompt = contextNamed(IM_DEFAULT_PROMPT_CONTEXT);
+  assert.equal(defaultPrompt.order, IM_DEFAULT_PROMPT_ORDER);
+  assert.equal(IM_DEFAULT_PROMPT_ORDER, 126, 'the default prompt follows the guidance row');
+  assert.ok(IM_SOURCE_GUIDANCE_ORDER < IM_DEFAULT_PROMPT_ORDER,
+    'the guidance row is assembled before the default prompt');
+  // 注入的就是存档原文，不套任何包装。
+  assert.equal(defaultPrompt.text({ agent: { session: { id: 's1' } } }), '自定义提示词');
+  // 不是 dsh-im 渠道创建的会话（Web/桌面/子代理）永远拿不到这段全局提示词。
+  assert.equal(defaultPrompt.text({ agent: { session: { id: 'unknown' } } }), '');
+  assert.equal(defaultPrompt.text(undefined), '');
+  // 清空（或只剩空白）等于关闭注入：不产生一条空上下文。
+  savedDefaultPrompt = '   ';
+  assert.equal(defaultPrompt.text({ agent: { session: { id: 's1' } } }), '',
+    'a whitespace-only saved text injects nothing');
 
   // A disposed Agent releases its session's guidance.
   const disposed = registrations.find((entry) => entry.name === 'agent/disposed');
@@ -514,9 +548,12 @@ test('the Host installer materializes guidance as session prompt context', async
 test('the Host installer waits for systemPrompt through ctx.inject', () => {
   const injected = [];
   const contexts = [];
+  // 每次 inject 回调里注册了几行：两行必须来自同一次 inject，Host 只解析一次服务。
+  const registeredPerInject = [];
   installInjectedContext({
     inject: (services, callback) => {
       injected.push(services);
+      const before = contexts.length;
       callback({
         systemPrompt: {
           context: (definition) => {
@@ -525,12 +562,18 @@ test('the Host installer waits for systemPrompt through ctx.inject', () => {
           },
         },
       });
+      registeredPerInject.push(contexts.length - before);
     },
     on: () => () => {},
   }, { registry: { get: () => undefined, forget: () => {} } });
   assert.deepEqual(injected, [['systemPrompt']]);
-  assert.equal(contexts.length, 1);
-  assert.equal(contexts[0].name, IM_SOURCE_GUIDANCE_CONTEXT);
+  assert.deepEqual(registeredPerInject, [2], 'one inject call registers both contexts');
+  assert.deepEqual(contexts.map((definition) => definition.name),
+    [IM_SOURCE_GUIDANCE_CONTEXT, IM_DEFAULT_PROMPT_CONTEXT],
+    'source guidance first, then the default prompt');
+  assert.deepEqual(contexts.map((definition) => definition.order),
+    [IM_SOURCE_GUIDANCE_ORDER, IM_DEFAULT_PROMPT_ORDER],
+    'the two rows keep the orders the Host assembles them by');
 });
 
 test('every source-field selection round-trips, including the fields with no readable value', () => {
