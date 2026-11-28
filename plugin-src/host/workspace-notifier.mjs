@@ -15,7 +15,6 @@ import {
 } from '../../src/channels/shared/notification-actions.mjs';
 import { normalizeBindingPath } from '../../src/channels/shared/workspace-binding.mjs';
 import { createNotificationQueue, notificationQueueOptions } from './notification-queue.mjs';
-import { isDefinitelyNotBotSession } from './bot-session-gate.mjs';
 import {
   DEFAULT_NOTIFICATION_RESOLVE_TIMEOUT_MS,
   runNotificationProviders,
@@ -2287,31 +2286,42 @@ export function installWorkspaceNotifier(ctx, deliveryService, {
   /**
    * 事件通知的**入口门**（要求：第一行、O(1)、不构造 Promise、不 enqueue）。
    *
-   * 现状问题：宿主内**所有**会话（Web / 桌面 / 子代理）每个 session 事件都进
-   * notifier，而 turn/start 要做「14 个适配器 × 全部机器人」的扫描 + 配置深拷贝，
-   * turn/end 还要再来一轮。绝大多数事件跟 IM 通知毫无关系。
+   * 口径（5.8.52 起）：**回合级事件通知对宿主内的所有会话生效**——Web / 桌面 /
+   * 命令行 / 子代理的 turn/end，只要工作区绑定命中，就产一条完成（或异常）通知。
+   * 所以这里只剩一道**配置级**前置门，与会话身份完全无关：
    *
-   * 三道判据按代价从低到高排：
-   *   ① 全局：没有任何机器人勾选任何事件通知 → 整条扇出链永远不会有接收者，
-   *      直接 return（读的是带代际缓存的布尔，O(1)）。
-   *   ② 存在 session-sync 目标 → 非 IM 会话也可能有镜像通知，不能按机器人会话
-   *      门过滤，放行（与既有 `targetsFor` 的「同步目标让位」口径一致）。
-   *   ③ 机器人会话门：确定不是机器人会话（档案已就绪且没命中）→ return。
-   * 任何一道判不了（服务没提供方法/档案未安装/预加载未完成）都保守放行，
-   * 保证行为与改造前逐字节一致。
+   *   ① 没有任何机器人勾选任何回合级事件（completed / failed / question /
+   *      timeout）→ 整条扇出链永远不会有接收者，直接 return（读的是带代际缓存
+   *      的布尔，O(1)）。
+   *
+   * 为什么执行过程通知不在这里：命令执行 / 工具调用 / 思考流式的「过程卡」由
+   * 渠道自己的会话同步订阅驱动（`session-sync-coordinator`、
+   * `modern-harness-api` 的 mux 与 assistant-stream、飞书过程卡与直播 COT），
+   * 本 notifier **从不产出任何过程消息**——`tool/call`、`tool/result`、
+   * `assistant/message` 只在本回合的内存 state 里计数/累加，随 turn/end 一起
+   * 丢弃。因此放开这道门不会给非机器人会话带来任何一张过程卡，也不会让
+   * assistant-stream 的累积重新开始（它仍然按「有没有订阅者」短路）。用户口径
+   * 的另一半「非机器人会话不用监听命令执行过程」因此天然成立，不需要在这里
+   * 加第二道门。
+   *
+   * 为什么 session-sync 与事件通知解耦：5.8.45 曾把「存在 session-sync 目标」
+   * 当放行依据，那只为绕过当时的「机器人会话门」而存在；门③删除后它既无作用
+   * 也无意义。现在三个功能各自单一门：事件通知 = 本门 + 工作区绑定；会话双向
+   * 同步 = `hasAnySessionSyncTarget()`；DS Bot 提问卡 = `hasAnyDsBotBinding()`。
+   * `targetsFor()` 里「已镜像目标让位」的判定**保留**，它解决的是「同一条消息
+   * 别在同一聊天里出现两次」，与放行无关。
    */
-  const shouldHandleSession = (sessionId) => {
+  const shouldHandleSession = () => {
     if (typeof deliveryService?.hasAnyNotificationEvent === 'function'
       && deliveryService.hasAnyNotificationEvent() === false) return false;
-    if (typeof deliveryService?.hasAnySessionSyncTarget === 'function'
-      && deliveryService.hasAnySessionSyncTarget() === true) return true;
-    return !isDefinitelyNotBotSession(sessionId);
+    return true;
   };
   const disposeEvent = ctx.on('session/event', (session, event) => {
     const sessionId = sessionIdOf(session);
     if (!sessionId) return;
-    // 入口短路：不是机器人会话就当作与本插件无关，连 Promise 都不排。
-    if (!shouldHandleSession(sessionId)) return;
+    // 入口短路：这台宿主没有任何机器人勾选回合级事件时，连 Promise 都不排。
+    // 会话身份不参与判定——事件通知对所有会话生效（见上面的门注释）。
+    if (!shouldHandleSession()) return;
     const origin = event?.type === 'user/message' ? notifier.inputOrigin(inputScope, event) : 'other';
     void notifier.enqueue(sessionId, session, event, origin);
   }, { global: true });

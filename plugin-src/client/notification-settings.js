@@ -349,7 +349,10 @@ export function NotificationSettingsPage({ account, rpcCall }) {
     h('div', { className: 'dim-deliverySectionHeading' },
       h('div', null,
         h('h3', null, '事件通知'),
-        h('p', null, '这个机器人除了聊天，也可以把绑定工作区里的任务进展发到这里。可多选，也可只开其中一种。'))),
+        // 范围口径（5.8.52 起）：事件通知对工作区里的**所有会话**生效；聊天窗口里
+        // 的过程卡片只属于机器人自己创建的会话。两句话必须一起出现，否则用户会把
+        // 「我网页里那个会话为什么没有过程卡」当成 bug（它本来就没有）。
+        h('p', null, '这个机器人除了聊天，也会把绑定工作区里的任务进展发到这里：这些事件对工作区里的所有会话（网页、桌面、命令行、子代理）生效；聊天窗口里的过程卡片（工具执行、思考过程、动手后汇总）只属于机器人自己创建的会话。可多选，也可只开其中一种。'))),
     h('section', { className: 'dim-targetRow' },
       h('div', { className: 'dim-targetSummary' },
         h('div', { className: 'dim-targetTitle' }, h('strong', null, '通知事件'))),
@@ -471,7 +474,7 @@ export function WorkspaceBindingSettingsPage({ account, rpcCall }) {
     h('section', { className: 'dim-targetRow' },
       h('div', { className: 'dim-targetSummary' },
         h('div', { className: 'dim-targetTitle' }, h('strong', null, '绑定工作区')),
-        h('p', null, '绑定后，这些工作区里新开的会话也会自动通知，不必再次配置。')),
+        h('p', null, '绑定后，这些工作区里新开的会话（网页、桌面、命令行、子代理）也会自动通知，不必再次配置；过程卡片仍只出现在机器人自己创建的会话里。')),
       // 「全部工作区」开关：勾上后无需逐条绑定——所有工作区（含 ssh:// 远端
       // 与以后新建的）都发通知，IM 里也能切换到任意工作区。精确/文件夹列表
       // 仍然可用，便于之后关掉开关时直接接管。

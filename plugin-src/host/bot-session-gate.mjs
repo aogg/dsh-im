@@ -2,11 +2,15 @@
  * 进程级「机器人会话门」单例。
  *
  * 为什么是独立模块：bot-session-registry 已经是这套判据的唯一权威档案，但
- * 需要用它做 O(1) 前置门的监听器分散在 workspace-notifier / session-sync-
- * coordinator / ds-bot-question-sync / session-title-prefix 里；如果它们直接
- * import 档案模块，就会形成循环依赖（档案要复用 session-title-prefix 的渠道
- * 前缀判据）。所以门只依赖「档案装进来的一份只读视图」，方向永远是
- * 「监听器 → 门 → (安装方写入档案)」，谁也不反过来依赖监听器。
+ * 需要用它做 O(1) 前置门的监听器（**过程类**：`session-title-prefix` 的 IM 专属
+ * 标题前缀与启动回扫）在别的模块里；如果它们直接 import 档案模块，就会形成循环
+ * 依赖（档案要复用 session-title-prefix 的渠道前缀判据）。所以门只依赖「档案装
+ * 进来的一份只读视图」，方向永远是「监听器 → 门 → (安装方写入档案)」，谁也不反
+ * 过来依赖监听器。
+ *
+ * 注意：5.8.52 起 `workspace-notifier` 的**回合级事件通知**不再问这道门（事件通知
+ * 对所有会话生效，见 `workspace-notifier.mjs` 的 `shouldHandleSession`）；本模块
+ * 只服务过程类监听，不要拿它去筛事件通知。
  *
  * 语义（三条都必须成立才算「可判定为无关」）：
  *   1. 有档案被安装（没有安装 = 无法判定，一律放行，保持历史行为）；
@@ -43,8 +47,9 @@ export function currentBotSessionGate() {
 }
 
 /**
- * 这个 sessionId 是否「确定不是机器人会话」——所有重量级 session/event 监听器
- * 的入口短路都问它。
+ * 这个 sessionId 是否「确定不是机器人会话」——**过程类** session/event 监听器
+ * （`session-title-prefix` 的 IM 专属标题前缀与启动回扫）的入口短路问它。
+ * 回合级事件通知**不再**问它：那类通知对所有会话生效。
  *
  * 恒为 O(1)（一次 Map/Set 命中）：绝不做扫描、不构造 Promise、不读盘。
  * 返回 false 时调用方必须继续走原逻辑，保证「档案缺失/未就绪/未安装」与改造前

@@ -4,6 +4,31 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.52] - 2026-11-28
+
+### Behaviour change / 行为变更（**显式反向变更，请先读这段**）
+
+- **回合级事件通知恢复覆盖「所有会话」**——这是对 5.8.45「非机器人会话不再产生工作区事件通知」的**反向变更**。问题现象：Web / 桌面 / 命令行会话跑完一个回合，IM 侧**一条完成通知都没有**；超时、异常结束同样静默；只有机器人自己创建的会话才发。根因是 `plugin-src/host/workspace-notifier.mjs` 的 `session/event` 入口门有第二、三道判据：②「存在 session-sync 目标就放行」，③「`isDefinitelyNotBotSession(sessionId)` 为真就 return」。这道门把**回合级事件通知**（完成 / 异常结束 / 交互提问 / 超时）和「会话是不是机器人创建的」绑在了一起，而用户口径从来不是这样：**事件通知要覆盖所有会话，只有「命令执行过程通知」才限定机器人创建的会话**。本版本：
+  - 删除门②与门③，只保留门①（**纯配置门**：没有任何机器人勾选任何回合级事件时整条链路短路，读的是带代际缓存的布尔，O(1)）。`shouldHandleSession()` 不再接收 `sessionId`，不再参考会话身份。
+  - 删除 `workspace-notifier.mjs` 对 `isDefinitelyNotBotSession` 的 import。`plugin-src/host/bot-session-gate.mjs` **模块本身保留**：`session-title-prefix.mjs` 的 IM 专属标题前缀与启动回扫仍在用它。
+  - 门注释重写为新语义：为什么事件通知对所有会话生效、为什么过程通知不在这道门后面、为什么 session-sync 与事件通知解耦（三个功能各自单一门：事件通知 = 门① + 工作区绑定；会话双向同步 = `hasAnySessionSyncTarget()`；DS Bot 提问卡 = `hasAnyDsBotBinding()`）。
+  - `targetsFor()` 里「已镜像目标让位」的判定**保留**：它解决的是「同一条消息不在同一聊天出现两次」，与放行判定无关。
+- **执行过程通知一律不变**：`modern-harness-api.mjs` 的 mux 广播与 `agent/assistant-stream` 累积（仍按「有没有订阅者」短路）、`session-sync-coordinator.mjs`、`ds-bot-question-sync.mjs`、`session-title-prefix.mjs`、`injected-context.mjs`、飞书 `bridge.mjs` 过程卡阶梯与 `live-cot.mjs` —— **一行没改**。`workspace-notifier` 从不产出任何过程消息：`tool/call`、`tool/result`、`assistant/message` 只在本回合的内存 state 里计数/累加，随 `turn/end` 一起丢弃。因此非机器人会话放开后仍然**没有任何过程卡、没有流式推送**，只有回合末那一条终态通知。
+- **性能开销不会回升**：5.8.45 省下的两笔一个都没回来——配置代际缓存仍让每回合的适配器扫描约 0 次；`assistant-stream` 在没有订阅者时仍一步返回，不为 Web/桌面会话的每个 chunk 建累积对象。本次新增的成本只有「一次 Map 命中 + 字符串比较」的事件分发，加每回合一次发送（本来就是要发的）。
+- 客户端文案同步：设置页「事件通知」区块说明改为「这些事件对工作区里的**所有会话**（网页、桌面、命令行、子代理）生效；聊天窗口里的**过程卡片**（工具执行、思考过程、动手后汇总）只属于机器人自己创建的会话」；「绑定工作区」处补一句「过程卡片仍只出现在机器人自己创建的会话里」；`i18n.js` / `i18n-ru.js` 两条词条同步（占位符逐字一致）。
+
+### Tests / 测试
+
+- 改写 `test/bot-session-gate.test.mjs`：文件头口径从「只有机器人会话才进重量级监听」改为「回合级事件对所有会话生效、过程类监听仍只认机器人会话」；`closed switches and non-bot sessions reach no adapter scan` 用例的 ② 段（原 `:186-190`）由「非机器人会话 notifier 扫描为 0」**翻转**为「非机器人会话回合级事件必发 1 条通知」，同时保留「过程类监听（session-sync 无目标时、title-prefix、assistant-stream/mux）对非机器人会话零扫描」的断言。
+- 新增正向用例（同文件）：非机器人会话 `turn/end` → 恰好 1 条完成通知且**真的发出**（经注入的投递队列）；`turn/start` + `tool/call`/`tool/result`/`assistant/message` + `turn/end` → 全程零过程消息、只有回合末 1 条终态通知；非机器人会话派生子代理并全部结束 → 只发 1 条合并通知（族级压发首次在 Web 会话上生效）；四类事件勾选全关 → 零通知、零队列条目；`sessionSync` 全关 / 全开两种情况下通知都正常发出且不在同一聊天重复。
+- 全量回归：IM 会话完成/异常/提问/超时/话题回投/来源回投与新投递队列的既有用例全部保持绿色；定向 `node --test` 单元测试，**未做 e2e**（不启渠道、不连真实 IM、不下载浏览器）。
+
+### Docs / 文档
+
+- `docs/方案/非IM会话通知话题聚合方案.md`：新增「版本沿革」（5.8.45 暂时关闭 → 5.8.52 重新放开）与 §1.1「边界：子代理会话不建话题」。
+- `docs/方案/事件通知会话超时通知方案.md` §4.3：补同一口径（含「子代理不建话题」，并明确该判定随后续 P1 落地）。
+- `package.json` 版本 5.8.51 → 5.8.52；`lib/` 产物由本次构建重新生成。
+
 ## [5.8.51] - 2026-11-28
 
 ### Changed / 变更
