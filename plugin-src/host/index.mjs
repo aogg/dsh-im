@@ -31,6 +31,7 @@ import {
   recordBreadcrumbFields,
 } from './completion-summary-skill.mjs';
 import { installPromptsRpc } from './prompts-rpc.mjs';
+import { createImDefaultPromptStore } from './im-default-prompt-store.mjs';
 import { installUpdateRpc } from './update-rpc.mjs';
 import { createNotificationActionProviders } from './notification-action-providers.mjs';
 import { createNotificationProviders } from './notification-providers.mjs';
@@ -284,6 +285,31 @@ export function createImHostPlugin(internals = {}) {
       // 文件（integrations/dsh-im/completion-summary-skill.json，dshHome 解析
       // 与下面 bot-sessions.json 同口径），phase 区分直连/兜底/定时三条路径。
       const resolvedDshHome = resolve(config.dshHome ?? process.env.DSH_HOME ?? join(homedir(), '.dsh'));
+      // 全局默认系统提示词（IM 会话专用）的持久化存档。路径与 bot-sessions.json
+      // 同口径（config.dshHome 优先，其次 env DSH_HOME，最后 ~/.dsh）：测试实例
+      // 用独立 dshHome 启动时，这份设置也完全隔离，不碰生产的那一份。
+      // 存档构造只做一次很小的同步读，任何读损伤都在 store 内部降级为内置默认
+      // 文本；这里再包一层，保证即使构造本身出意外也只是「不注入」，不影响
+      // 插件启动与渠道激活。生命周期在 dispose 时 close（最后一次落盘）。
+      let defaultPromptStore = null;
+      try {
+        defaultPromptStore = createImDefaultPromptStore({
+          file: join(resolvedDshHome, 'integrations', 'dsh-im', 'im-default-prompt.json'),
+          logger,
+        });
+        if (typeof ctx?.effect === 'function') {
+          ctx.effect(
+            () => () => defaultPromptStore.close(),
+            'dsh-im-host: IM default system prompt store',
+          );
+        }
+      } catch (error) {
+        logger.warn?.(
+          '[dsh-im][默认系统提示词] failed to open the default prompt store;'
+            + ' the built-in text stays in force',
+          error,
+        );
+      }
       const summarySkillBreadcrumbPath = join(
         resolvedDshHome,
         'integrations', 'dsh-im', 'completion-summary-skill.json',
@@ -465,6 +491,7 @@ export function createImHostPlugin(internals = {}) {
         await activateChannels(
           readyCtx, config, deliveryService, botSessionArchive,
           assistantOptionProviders, workspaceSwitchProviders,
+          { defaultPrompt: defaultPromptStore },
         );
       };
       if (typeof ctx?.inject === 'function') {
@@ -486,7 +513,7 @@ export function createImHostPlugin(internals = {}) {
 
   async function activateChannels(
     ctx, config, deliveryService, botSessionRegistry = null, assistantOptions = null,
-    workspaceSwitchOptions = null,
+    workspaceSwitchOptions = null, hostServices = {},
   ) {
     // Bind the bot message language before any channel connects, so the first
     // command menu a platform stores is already in the interface language.
@@ -544,7 +571,17 @@ export function createImHostPlugin(internals = {}) {
       installGroupHistoryTools(ctx);
     }
     try {
-      startInjectedContext(ctx, { logger });
+      // 默认系统提示词：与来源指引同一层（systemPrompt.context），但只对
+      // 「该会话由 dsh-im 渠道创建」生效——判定来自机器人会话档案，非 IM 会话
+      // （Web/桌面/子代理）一律注入空字符串。存档缺失时退回内置默认文本；
+      // 用户清空文本后 readDefaultPrompt 返回 ''，注入自然关闭。
+      startInjectedContext(ctx, {
+        logger,
+        ...(hostServices?.defaultPrompt
+          ? { readDefaultPrompt: () => hostServices.defaultPrompt.text() }
+          : {}),
+        channelOf: (sessionId) => botSessionRegistry?.channelOf?.(sessionId) ?? null,
+      });
     } catch (error) {
       logger.error?.('[dsh-im] failed to activate injected-context pairing; prompts keep the inline prefix', error);
     }
@@ -597,10 +634,15 @@ export function createImHostPlugin(internals = {}) {
         logger.error?.('[dsh-im] failed to activate bot session listing; continuing with channels', error);
       }
       try {
-        // The prompts page shows the completion-summary skill and the model
-        // tools it relies on; it reads the live skill registration plus the
-        // pure tool metadata, so it needs no other service to be up.
-        startPrompts(ctx, { authority: config.rpcAuthority, logger });
+        // The prompts page edits the global default system prompt, then shows
+        // the completion-summary skill and the model tools it relies on; it
+        // reads the live skill registration plus the pure tool metadata, so it
+        // needs no other service to be up.
+        startPrompts(ctx, {
+          authority: config.rpcAuthority,
+          logger,
+          defaultPrompt: hostServices?.defaultPrompt ?? null,
+        });
       } catch (error) {
         logger.error?.('[dsh-im] failed to activate the prompts panel RPC; continuing with channels', error);
       }

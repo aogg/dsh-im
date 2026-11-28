@@ -5,6 +5,12 @@ import {
   IM_SOURCE_GUIDANCE_ORDER,
   imSourceGuidance,
 } from '../../src/channels/shared/im-source-guidance.mjs';
+import {
+  IM_DEFAULT_PROMPT_CONTEXT,
+  IM_DEFAULT_PROMPT_ORDER,
+  IM_DEFAULT_PROMPT_TEXT,
+  imDefaultPromptInjection,
+} from '../../src/channels/shared/im-default-prompt.mjs';
 
 /** Row label for a quoted reply, in the mirrored Host interface language. */
 const REPLY_LABELS = Object.freeze({ zh: '\u5f15\u7528', en: 'Quoted' });
@@ -77,7 +83,8 @@ function contextLabel() {
 
 /**
  * Pair every injected context block with the user message that carried it, and
- * materialize the source guidance as session-level prompt context.
+ * materialize the source guidance and the global default system prompt as
+ * session-level prompt context.
  *
  * The prompt RPC cannot carry a message source, so a channel writes its source
  * block, guidance and quoted reply into the prompt text. `agent/pre-step` is
@@ -94,28 +101,84 @@ function contextLabel() {
  * why the message-side copy is kept until a channel has published a matching
  * value for that Session.
  *
+ * The default prompt is the same mechanism with a different source: one global
+ * document the settings page edits, injected verbatim (no tags, no prefix) and
+ * only for Sessions a dsh-im channel created. `channelOf` answers that
+ * attribution from the bot session archive, so a Web/desktop/subagent Session
+ * never sees it; its value is read on each assembly, and an empty text means the
+ * operator turned the injection off.
+ *
  * @param ctx - owning Host context.
  * @param options.logger - Host logger for a rewrite that could not be trusted.
  * @param options.registry - guidance registry; tests inject their own.
+ * @param options.readDefaultPrompt - reads the saved default prompt text.
+ * @param options.channelOf - `sessionId -> channel name | null`; null means the
+ *   Session was not created by a dsh-im channel and gets no default prompt.
  * @returns the Cordis disposer, or null when the context cannot listen.
  */
-export function installInjectedContext(ctx, { logger, registry = imSourceGuidance } = {}) {
+export function installInjectedContext(ctx, {
+  logger,
+  registry = imSourceGuidance,
+  readDefaultPrompt = () => IM_DEFAULT_PROMPT_TEXT,
+  channelOf = () => null,
+} = {}) {
   if (typeof ctx?.on !== 'function') return null;
 
-  const startGuidanceContext = (promptCtx) => {
+  /** The saved text, or '' when the store cannot answer (never throws inward). */
+  const defaultPromptValue = () => {
+    try {
+      const value = typeof readDefaultPrompt === 'function' ? readDefaultPrompt() : '';
+      return typeof value === 'string' ? value : '';
+    } catch (error) {
+      logger?.warn?.('[dsh-im] unable to read the default prompt; injecting nothing:',
+        error?.message ?? error);
+      return '';
+    }
+  };
+
+  /**
+   * The text injected for one assembly. Deliberately the saved text itself — the
+   * Host keeps it in the runtime-context snapshot, so a reader of the trajectory
+   * sees exactly what the model was told, with no wrapper around it.
+   */
+  const defaultPromptFor = (assembly) => {
+    const sessionId = assembly?.agent?.session?.id;
+    try {
+      if (!channelOf(sessionId)) return '';
+      return imDefaultPromptInjection(defaultPromptValue());
+    } catch (error) {
+      logger?.warn?.(
+        `[dsh-im][默认系统提示词] channel lookup failed sessionId=${String(sessionId)}; injecting nothing:`,
+        error?.message ?? error,
+      );
+      return '';
+    }
+  };
+
+  const startPromptContexts = (promptCtx) => {
     if (typeof promptCtx?.systemPrompt?.context !== 'function') return null;
-    return promptCtx.systemPrompt.context({
-      name: IM_SOURCE_GUIDANCE_CONTEXT,
-      order: IM_SOURCE_GUIDANCE_ORDER,
-      text: (assembly) => registry.get(assembly?.agent?.session?.id) ?? '',
-    });
+    const disposers = [
+      promptCtx.systemPrompt.context({
+        name: IM_SOURCE_GUIDANCE_CONTEXT,
+        order: IM_SOURCE_GUIDANCE_ORDER,
+        text: (assembly) => registry.get(assembly?.agent?.session?.id) ?? '',
+      }),
+      promptCtx.systemPrompt.context({
+        name: IM_DEFAULT_PROMPT_CONTEXT,
+        order: IM_DEFAULT_PROMPT_ORDER,
+        text: (assembly) => defaultPromptFor(assembly),
+      }),
+    ];
+    return () => {
+      for (const dispose of disposers) dispose?.();
+    };
   };
   if (typeof ctx.inject === 'function') {
     // Same gating the outbound artifact tool uses: register once the service
     // exists instead of requiring it at load time.
-    ctx.inject(['systemPrompt'], startGuidanceContext);
+    ctx.inject(['systemPrompt'], startPromptContexts);
   } else {
-    startGuidanceContext(ctx);
+    startPromptContexts(ctx);
   }
 
   const disposeDisposed = ctx.on('agent/disposed', ({ agent }) => {

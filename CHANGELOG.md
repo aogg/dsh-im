@@ -4,6 +4,31 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.50] - 2026-11-28
+
+### Added / 新增
+
+- **IM 会话的全局默认系统提示词（可在设置里编辑、可清空关闭）**。问题现象：机器人把用户消息原样交给 Harness，模型完全不知道这条消息是从飞书/微信/Telegram 等即时通信渠道进来的，回答常常写成网页里那种长篇 Markdown（大标题、多层列表、宽表格），在 IM 气泡里很难读；想让它「短一点、适合手机读」只能每次自己在消息里补一句。根因：插件侧只有「上下文增强」那套**来源字段 + 增强提示词**，两者都只描述「这条消息是谁发的、在哪个群」，没有一层「当前对话来自 IM」的通道级事实，也没有任何地方能持久化一段全局提示词；把它塞进用户消息正文又会污染会话历史，还会被上下文增强的拆解逻辑当成用户原话。本版本：
+  - 新增 `src/channels/shared/im-default-prompt.mjs`（共享常量 + 纯函数）：上下文名 `dsh-im:default-prompt`、顺序 `126`（排在来源指引 `125` 之后）、默认文本逐字 `当前消息由 im 发送，回答时要考虑在 im 中查看。`、长度上限 `4000` 字符，以及 `imDefaultPromptInjection()`（空白文本一律视为「不注入」）。
+  - 注入走 DSH 的**系统提示词动态上下文**（`systemPrompt.context({ name, order, text })`），不是往用户消息里拼字符串：`plugin-src/host/injected-context.mjs` 的 `installInjectedContext()` 与来源指引同一次 `ctx.inject(['systemPrompt'], …)` 注册，`text()` 返回**保存的原文本身**（不加标签、不加前缀），因此轨迹页看到的就是读者写的那句话。注入范围只限**由 dsh-im 渠道创建的会话**：判定来自机器人会话档案的 `channelOf(sessionId)`（`bot-session-registry.mjs`），非 IM 会话（Web / 桌面 / 子代理）一律返回空字符串。
+  - 新增 `plugin-src/host/im-default-prompt-store.mjs`：`$DSH_HOME/integrations/dsh-im/im-default-prompt.json`（`{ version: 1, text }`），dshHome 解析口径与 `bot-sessions.json` 完全一致（`config.dshHome` → env `DSH_HOME` → `~/.dsh`），测试用独立 dshHome 启动时这份设置天然隔离。写法照抄 `first-prompt-store` / `session-notice-topic-store`：启动同步读一次（系统提示词上下文是同步求值，不能有「还没读进来」的窗口）、原子 `tmp + rename`、文件 0600 / 目录 0700、debounce 合并写、串行化；文件缺失或内容损坏都降级为**默认值**（不是空），只 warn 一条，绝不拖垮插件启动。在 `index.mjs` 的 `apply` 里创建，`ctx.effect` 里 `close()` 做最后一次落盘。
+  - 设置页「提示词」视图改为**子页签**：`默认系统提示词`（可编辑：多行文本框 + 字数计数 + 保存 + 恢复默认 + `aria-live` 的保存中/已保存/保存失败反馈 + 默认值提示）与 `技能与工具`（原来的完成总结技能卡与工具表原样搬入，行为不变）；页签用仓库既有的 `role="tablist"/"tab"/"tabpanel"` + ←→/Home/End 写法，两个面板都保持挂载、非活动面板 `hidden`（与上下文增强弹窗同一形状）。整页说明改为覆盖两个页签，不再有「只读」的整页表述。
+  - 管理 RPC（沿用 `/dsh-im-prompts`）：`prompts.get` 返回体新增 `defaultPrompt: { text, defaultText, maxLength }`（`skill` / `tools` 形状不变）；新增 `prompts.setDefaultPrompt`，载荷严格为 `{ text: string }`（多余键 / 非字符串 / 超长一律 `bad-request`，Host 只回稳定 code），成功后立即落盘并返回 `{ ok: true, value: { text, defaultText, maxLength } }`；没有存档的装配下读取仍回默认值、写入回 `prompts-unavailable`。
+  - 文案：默认提示词文本与用户输入是**数据**，不经过 `t()` / `h()` 本地化改写（模型看到的必须逐字一致）；新增的用户可见文案按仓库规则进 `plugin-src/client/i18n.js`（英文）与 `plugin-src/client/i18n-ru.js`（俄文，占位符逐字一致）。
+  - 未改动「上下文增强」的任何行为与数据结构；未改动用户消息正文、文件写入与投递链路。
+
+### Docs / 文档
+
+- 新增 `docs/default-im-prompt.md`：这段默认提示词注入在哪一层、什么时候生效、怎么编辑、怎么关闭，以及它和「上下文增强」的区别。
+- `package.json` 版本 5.8.49 → 5.8.50；`lib/` 产物由本次构建重新生成。
+
+### Tests / 测试
+
+- 本次仅交付实现；下列用例仍按改动前的口径断言，**由测试角色同步更新**（实现不迁就旧断言）：
+  - `test/client-bot-prompts.test.mjs`：读取失败的提示句已从「技能定义…」改为「提示词设置…」（3 个用例：`an ok:false answer …`、`the initial read keeps the loading state …`、`an unwired promptsRpcCall …`），并需要补两个子页签的用例。
+  - `test/injected-context.test.mjs`：`installInjectedContext` 现在注册 2 个上下文（来源指引 + 默认提示词），`contexts.length === 1` 的断言需要改为 2（2 个用例）。
+  - 需要新增：存储读写与降级、`prompts.get`/`prompts.setDefaultPrompt` 的形状与拒绝口径、注入只对 IM 会话生效且原文逐字。
+
 ## [5.8.49] - 2026-11-26
 
 ### Fixed / 修复

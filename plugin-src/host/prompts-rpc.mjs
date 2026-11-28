@@ -6,12 +6,51 @@ import {
 } from './completion-summary-skill.mjs';
 import { outboundArtifactToolMeta } from '../../src/channels/shared/semantic/artifact.mjs';
 import { groupHistoryToolsMeta } from '../../src/channels/shared/group-history-access.mjs';
+import {
+  IM_DEFAULT_PROMPT_MAX_LENGTH,
+  IM_DEFAULT_PROMPT_TEXT,
+} from '../../src/channels/shared/im-default-prompt.mjs';
 
 export const PROMPTS_RPC_CHANNEL = '/dsh-im-prompts';
-export const PROMPTS_ENDPOINTS = Object.freeze({ get: 'prompts.get' });
+export const PROMPTS_ENDPOINTS = Object.freeze({
+  get: 'prompts.get',
+  setDefaultPrompt: 'prompts.setDefaultPrompt',
+});
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** 稳定错误形状：Host 只回 code（+ 英文定位串），用户可见句子留在客户端。 */
+function refusal(code, message) {
+  return { ok: false, error: { code, message, details: {} } };
+}
+
+/**
+ * 「IM 默认系统提示词」的管理视图形状：当前值、默认值、长度上限。存档缺失
+ * （老版本、嵌入式宿主、单测夹具）时按产品默认值回答，页面永远有东西可编辑。
+ */
+function defaultPromptPayload(store) {
+  const text = typeof store?.text === 'function' ? store.text() : IM_DEFAULT_PROMPT_TEXT;
+  return {
+    text: typeof text === 'string' ? text : IM_DEFAULT_PROMPT_TEXT,
+    defaultText: IM_DEFAULT_PROMPT_TEXT,
+    maxLength: IM_DEFAULT_PROMPT_MAX_LENGTH,
+  };
+}
+
+/**
+ * `prompts.setDefaultPrompt` 的严格载荷：恰好一个 `text` 字符串键。多余键、
+ * 非字符串、超长都是 bad-request——静默忽略多余键会让客户端以为自己保存了
+ * 别的东西，超长则必须让读者知道没保存成功。
+ */
+function defaultPromptTextPayload(payload) {
+  if (!isRecord(payload)) return null;
+  const keys = Object.keys(payload);
+  if (keys.length !== 1 || keys[0] !== 'text') return null;
+  const text = payload.text;
+  if (typeof text !== 'string' || text.length > IM_DEFAULT_PROMPT_MAX_LENGTH) return null;
+  return text;
 }
 
 /** Only the model-facing metadata crosses the RPC; execute stays server-side. */
@@ -69,16 +108,34 @@ async function liveSkill(ctx, skillName, logger) {
 
 /**
  * Answer the prompts page: the completion-summary skill (live registration
- * preferred, built-in constant as the floor) plus the tool list with only
- * name/description/parameters — never execute.
+ * preferred, built-in constant as the floor), the tool list with only
+ * name/description/parameters — never execute — and the global default system
+ * prompt (`prompts.setDefaultPrompt` edits it).
  */
-export function createPromptsHandler(ctx, { skillName = COMPLETION_SUMMARY_SKILL_NAME, logger } = {}) {
+export function createPromptsHandler(
+  ctx,
+  { skillName = COMPLETION_SUMMARY_SKILL_NAME, logger, defaultPrompt = null } = {},
+) {
   return async (endpoint, payload, signal) => {
+    if (endpoint === PROMPTS_ENDPOINTS.setDefaultPrompt) {
+      const text = defaultPromptTextPayload(payload);
+      if (text === null) return refusal('bad-request', 'Invalid prompts request.');
+      if (typeof defaultPrompt?.set !== 'function') {
+        // 没有存档（嵌入式宿主/老装配）：明确说不支持，而不是假装保存成功。
+        return refusal('prompts-unavailable', 'The default prompt store is unavailable.');
+      }
+      try {
+        defaultPrompt.set(text);
+        // 保存即落盘：用户点「保存」之后就该经得住重启，不等 debounce 窗口。
+        await defaultPrompt.flush?.();
+        return { ok: true, value: defaultPromptPayload(defaultPrompt) };
+      } catch (error) {
+        logger?.warn?.(`[dsh-im] prompts.setDefaultPrompt failed [${error?.code ?? error?.name}]`, error);
+        return refusal('prompts-unavailable', error?.message || 'The default prompt could not be saved.');
+      }
+    }
     if (endpoint !== PROMPTS_ENDPOINTS.get || !isRecord(payload) || Object.keys(payload).length > 0) {
-      return {
-        ok: false,
-        error: { code: 'bad-request', message: 'Invalid prompts request.', details: {} },
-      };
+      return refusal('bad-request', 'Invalid prompts request.');
     }
     try {
       const skill = await liveSkill(ctx, skillName, logger);
@@ -87,6 +144,7 @@ export function createPromptsHandler(ctx, { skillName = COMPLETION_SUMMARY_SKILL
         value: {
           skill: skillPayload(skill ?? COMPLETION_SUMMARY_SKILL),
           tools: toolsMeta(),
+          defaultPrompt: defaultPromptPayload(defaultPrompt),
         },
       };
     } catch (error) {
@@ -102,11 +160,14 @@ export function createPromptsHandler(ctx, { skillName = COMPLETION_SUMMARY_SKILL
   };
 }
 
-export function installPromptsRpc(ctx, { authority, skillName = COMPLETION_SUMMARY_SKILL_NAME, logger } = {}) {
+export function installPromptsRpc(
+  ctx,
+  { authority, skillName = COMPLETION_SUMMARY_SKILL_NAME, logger, defaultPrompt = null } = {},
+) {
   return registerManagementRpc(
     ctx,
     PROMPTS_RPC_CHANNEL,
-    createPromptsHandler(ctx, { skillName, logger }),
+    createPromptsHandler(ctx, { skillName, logger, defaultPrompt }),
     { authority: resolveRpcAuthority(authority) },
   );
 }

@@ -818,6 +818,29 @@ const CSS = String.raw`
 .dim-botPromptsRequired { color: var(--dsw-alias-state-error-primary, #d54941); font-weight: 600; }
 .dim-botPromptsOptional { color: var(--dsw-alias-label-tertiary, #8f959e); }
 .dim-botPromptsEmpty { padding: 10px 16px; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 12px; line-height: 18px; }
+/* Prompts view sub-tabs: the editable default system prompt and the read-only
+   skills/tools section. Same ARIA tab shape and look as the context-enhancement
+   dialog; both panels stay mounted, so the inactive one is hidden explicitly. */
+.dim-botPromptsTabsPage { min-width: 0; display: grid; gap: 14px; }
+.dim-botPromptsTabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px; padding: 3px; border: 1px solid var(--dsw-alias-border-l1, #eef0f3); border-radius: 8px; background: var(--dsw-alias-bg-module-platform, #f7f8fa); }
+.dim-botPromptsTab { min-width: 0; min-height: 34px; padding: 5px 12px; border: 0; border-radius: 6px; color: var(--dsw-alias-label-secondary, #646a73); background: transparent; font: inherit; font-weight: 500; cursor: pointer; transition: color .15s ease, background .15s ease, box-shadow .15s ease; }
+.dim-botPromptsTab:hover:not([aria-selected="true"]) { color: var(--dsw-alias-label-primary, #1f2329); background: var(--dsw-alias-interactive-bg-hover, #eef0f3); }
+.dim-botPromptsTab[aria-selected="true"] { color: var(--dsw-alias-state-business-primary, #3370ff); background: var(--dsw-alias-bg-layer-1, #fff); box-shadow: 0 1px 3px rgb(31 35 41 / 12%); }
+.dim-botPromptsTab:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3370ff); outline-offset: 2px; }
+.dim-botPromptsTabPanel[hidden] { display: none; }
+.dim-botPromptsEditor { min-width: 0; display: grid; gap: 10px; }
+.dim-botPromptsHelp, .dim-botPromptsNote { margin: 0; color: var(--dsw-alias-label-secondary, #646a73); font-size: 12px; line-height: 18px; }
+.dim-botPromptsDefault { margin: 0; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
+.dim-botPromptsFieldLabel { color: var(--dsw-alias-label-secondary, #646a73); font-size: 12px; line-height: 18px; font-weight: 650; }
+.dim-botPromptsTextarea { box-sizing: border-box; display: block; width: 100%; min-height: 168px; padding: 10px 12px; resize: vertical; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 10px; color: var(--dsw-alias-label-primary, #1f2329); background: var(--dsw-alias-bg-layer-1, #fff); font: inherit; font-size: 13px; line-height: 20px; }
+.dim-botPromptsTextarea::placeholder { color: var(--dsw-alias-label-tertiary, #8f959e); opacity: 1; }
+.dim-botPromptsTextarea:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3370ff); outline-offset: 2px; border-color: var(--dsw-alias-state-business-primary, #3370ff); }
+.dim-botPromptsMeta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.dim-botPromptsCounter { color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 11px; line-height: 17px; }
+.dim-botPromptsStatus { min-height: 17px; color: var(--dsw-alias-label-tertiary, #8f959e); font-size: 11px; line-height: 17px; }
+.dim-botPromptsStatus[data-tone="success"] { color: var(--dsw-alias-state-success-primary, #20a162); }
+.dim-botPromptsStatus[data-tone="error"] { color: var(--dsw-alias-state-error-primary, #d54941); }
+.dim-botPromptsActions { display: flex; flex-wrap: wrap; gap: 8px; }
 .dim-groupHistoryControl { width: 104px; }
 .dim-groupHistoryInput { box-sizing: border-box; width: 100%; appearance: textfield; }
 .dim-groupHistoryInput::-webkit-inner-spin-button, .dim-groupHistoryInput::-webkit-outer-spin-button { margin: 0; appearance: none; }
