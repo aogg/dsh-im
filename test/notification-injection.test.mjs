@@ -7,7 +7,6 @@ import { test } from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 
 import { createNotificationActionProviders } from '../plugin-src/host/notification-action-providers.mjs';
-import { createNotificationGuard } from '../plugin-src/host/notification-guards.mjs';
 import { createNotificationProviders } from '../plugin-src/host/notification-providers.mjs';
 import {
   hostLifecyclePaths,
@@ -57,7 +56,7 @@ function harness({
   providers = null,
   providerConfig = null,
   actionProviders = null,
-  guard = null,
+  queue = null,
   targets = TARGETS,
   sendWorkspaceNotice = null,
 } = {}) {
@@ -71,7 +70,7 @@ function harness({
   const notifier = createWorkspaceNotifier({
     deliveryService: service,
     logger,
-    guard,
+    queue,
     actionProviders,
     notificationProviders: providers,
     notificationProviderConfig: providerConfig,
@@ -140,24 +139,25 @@ test('a provider rewrites the body and the structured notice before the fan-out'
   assert.ok(seen[0].endsWith('补充：来自插件'), 'the button collector sees the rewritten text');
 });
 
-test('a cancel stops the whole fan-out and never consumes the rate guard', async () => {
+test('a cancel stops the whole fan-out and never enqueues anything', async () => {
   const registry = createNotificationProviders();
   registry.register({
     id: 'maintenance',
     events: ['completed'],
     resolve: () => ({ cancel: true, reason: '维护窗口' }),
   });
-  let admitCalls = 0;
-  const guard = {
-    admit() {
-      admitCalls += 1;
-      return true;
+  let enqueueCalls = 0;
+  const queue = {
+    enqueue() {
+      enqueueCalls += 1;
+      return Promise.resolve(true);
     },
+    close: async () => ({ drained: true, remaining: 0, perSession: [] }),
   };
-  const run = harness({ providers: registry, guard });
+  const run = harness({ providers: registry, queue });
   await runTurn(run.notifier);
   assert.equal(run.delivered.length, 0, 'not one target received anything');
-  assert.equal(admitCalls, 0, 'cancellation happens before the rate guard');
+  assert.equal(enqueueCalls, 0, 'cancellation happens before anything is queued');
   assert.ok(run.logs.some(({ level, line }) => level === 'debug'
     && line === '[dsh-im] notification (completed) cancelled by maintenance: 维护窗口'));
 
@@ -694,11 +694,10 @@ test('the host lifecycle passes the registry to crash and shutdown notices', asy
   exitNotice.dispose();
 });
 
-test('the rate guard still admits notifications when no provider cancelled', async () => {
-  const guard = createNotificationGuard();
+test('notifications still reach every target when no provider cancelled', async () => {
   const registry = createNotificationProviders();
   registry.register({ id: 'rewriter', events: ['completed'], resolve: (context) => ({ text: `${context.text}!` }) });
-  const run = harness({ providers: registry, guard });
+  const run = harness({ providers: registry });
   await runTurn(run.notifier);
   assert.equal(run.delivered.length, TARGETS.length);
   assert.ok(run.delivered[0].text.endsWith('!'));

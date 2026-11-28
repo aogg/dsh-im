@@ -152,7 +152,9 @@ test('a never-settling channel cannot block the notification lifecycle', async (
   // ③ 启动通知被尝试过（渠道挂起不阻止它），且它的失败被吞掉。
   assert.equal(startupAttempts.length, 1, '渠道挂起时启动通知仍被排定');
   assert.equal(startupAttempts[0].service, deliveryService);
-  assert.ok(startupAttempts[0].guard, '启动通知与 notifier 共享同一守卫');
+  // 宿主级启动通知刻意不入投递队列（进程刚起来/正在退出，排队等于丢），
+  // 因此它现在也不带任何限流守卫。
+  assert.equal(startupAttempts[0].guard, null, '启动通知不带限流守卫（宿主级通知不入队）');
   await new Promise((resolveTimer) => setTimeout(resolveTimer, 20));
   assert.match(warnings.find((line) => line.includes('startup notice failed unexpectedly')) ?? '',
     /simulated delivery outage|startup notice/u, '启动通知失败只落一条 warn，不上抛');

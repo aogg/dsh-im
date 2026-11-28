@@ -54,12 +54,17 @@
 
 ## 防轰炸
 
-保留既有 `${sessionId}:${turn}:${event}` LRU（2000 条）之外，新增共享的 `createNotificationGuard`（`plugin-src/host/notification-guards.mjs`），回合通知与宿主级通知共用一个实例：
+> 5.8.51 起本节实现已被替换：原来的「令牌桶 + 同错误合并」是**丢弃式**限流（配额不足就丢掉通知，只有一行 debug），与「通知不能丢」直接冲突。现在改为**投递队列**，详见 CHANGELOG `[5.8.51]` 与 `plugin-src/host/notification-queue.mjs` 的文件头注释。
 
-- **令牌桶限速**：按 bot+target 限速，默认 5 条/分钟，令牌按时间连续回填；
-- **同错误合并**：warning/info 级通知按错误指纹（`kind` + `message` 前 80 字）在窗口内合并，默认 5 分钟；同指纹的重复错误只发第一条；
-- **阈值配置**：插件配置 `notificationLimits`（如 `{ "notificationLimits": { "perMinute": 10, "errorMergeMs": 60000 } }`），未配置走默认值；
-- **观测盲区**：`targets` 为空时记录 debug 日志（含工作区与事件名），被限速/合并拦截的目标数同样记 debug，不再静默丢弃。
+保留既有 `${sessionId}:${turn}:${event}` 幂等去重（LRU 2000 条，防重复投递，不是限流）之外：
+
+- **投递队列**：每个 `(botId, targetId)` 一条队列；同一会话内严格 FIFO，跨会话按「该会话最近一次入队」倒序（最新优先）；
+- **有界**：每目标排队上限默认 1000 条，溢出丢**全局入队序号最旧**的那条，并对该目标每个溢出窗口只告警一次；
+- **节奏（技术底线）**：同一 `(bot,target)` 两条之间最小间隔默认 1000ms，定时器 unref；间隔期间积压不回退、不丢弃；
+- **关闭**：宿主停止时尽力 3 秒排空，超时未发完的记一条带剩余条数与每会话条数摘要的 warn，不静默丢弃；
+- **宿主级通知**（启动/停止/异常退出）不入队，直接发送（进程即将退出，排队等于丢）；
+- **配置**：插件配置 `notificationLimits`（如 `{ "notificationLimits": { "queueMaxPerTarget": 1000, "queueMinIntervalMs": 1000, "errorMergeMs": 0 } }`），未配置走默认值；旧键 `perMinute` 仍解析但已不生效（读到记一条 debug）；`errorMergeMs` 默认 0（关闭），显式配置 >0 才恢复同错误合并；
+- **观测**：`targets` 为空时记录 debug 日志（含工作区与事件名）；溢出丢弃、关闭超时、发送失败都有明确日志，不再静默。
 
 ## 配置示例
 
@@ -97,7 +102,7 @@
 
 - `src/channels/shared/workspace-binding.mjs`：ssh:// 比较键与远程目录 `/` 前缀匹配。
 - `src/channels/shared/bot-workspace-store.mjs`：`NOTIFICATION_EVENTS` 增加 `shutdown`/`crash`（缺省 true 的读回语义，文档版本保持 6）；绑定条目接受 ssh:// 形式。
-- `plugin-src/host/notification-guards.mjs`（新增）：令牌桶 + 同错误合并守卫。
+- `plugin-src/host/notification-queue.mjs`（5.8.51 替换掉最初的 `notification-guards.mjs` 令牌桶）：投递队列（顺序 / 上限 / 节流 / 排空）。
 - `plugin-src/host/workspace-notifier.mjs`：severity 分级、消息首行标签、`shutdownNoticeText`/`crashNoticeText`/`sendHostEventNotice`、守卫接线、空 targets/被拦截 debug 日志。
 - `plugin-src/host/host-lifecycle.mjs`（新增）：心跳、干净退出标记、启动对账、SIGTERM/SIGINT 处理。
 - `plugin-src/host/delivery-service.mjs`：`listStartupNotificationTargets(event)` 支持宿主级事件参数（默认 `startup`，行为不变）。

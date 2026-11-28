@@ -4,6 +4,32 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.51] - 2026-11-28
+
+### Changed / 变更
+
+- **事件通知不再「防刷屏式丢弃」，改为一律进投递队列（有界、最新优先、按节奏发）**。问题现象：同一台宿主上连续完成多个会话时，IM 侧只收到前几条，其余**没有任何提示**地消失——日志里只有一行 debug。根因：`plugin-src/host/notification-guards.mjs` 的令牌桶按 `botId+targetId` 限速（默认每 60 秒 5 条，每 12 秒回填 1 个令牌），配额不足就由 `workspace-notifier.mjs` 的 `guard.admit()` **直接丢掉**这条通知；再加一层「同错误 5 分钟合并窗口」，重复的错误正文同样被丢。用户明确要求：不要防刷屏，要队列。本版本：
+  - 新增 `plugin-src/host/notification-queue.mjs`（不依赖任何渠道实现、不碰文件、不认识正文，交付物只是「一条 `deliver()` 回调 + 最终是否发出」，因此可独立单测）：
+    - **每个 `(botId, targetId)` 各自一条队列**，不同聊天互不阻塞；
+    - **顺序**：会话键 = `sessionId`，同一会话内严格 FIFO；跨会话取「该会话最近一次入队序号」（进程内单调递增计数器，不用时间戳比时间，避免同毫秒并列）最大的那个会话的**队头**。即「每会话 FIFO + 跨会话最新优先（先进后出）」。文件头注释里写明了 A(a1,a2)/B(b1)/C(c1) 的完整推演（出队 a1、a2、c1、b1），避免以后被改错；
+    - **有界**：每目标排队上限默认 1000 条（`queueMaxPerTarget`），溢出丢**全局入队序号最旧**的那条（不丢新来的），并对该目标**每溢出窗口只告警一次**（该目标下一次真实发送成功后复位，窗口内继续溢出只记 debug）；
+    - **节奏**（技术底线，不是防刷屏）：同一 `(bot,target)` 两条之间最小间隔默认 1000ms（`queueMinIntervalMs`），目的是避免平台 429；间隔期间积压、不回退、不丢弃；间隔定时器一律 `unref()`，绝不阻止宿主退出；
+    - **关闭**：`close()` 尽力在 3 秒（`drainTimeoutMs`）内排空，超时未发完的排队项结算为「未投递」并记一条带**剩余条数 + 每会话条数摘要 + 累计溢出丢弃数**的 warn，不允许静默丢弃；关闭中/关闭后的新入队直接发送（排队等于丢）。
+  - **删除丢弃式限流**：`plugin-src/host/notification-guards.mjs` 整体删除（令牌桶不再存在），`workspace-notifier.mjs` 的 `notify()` 改为「每个目标一条队列条目，等它真的发出去再返回」；`installWorkspaceNotifier` 的 `guard` 选项换成 `queue`（不注入队列时直接发送，行为与改造前一致，只是不再有任何限流丢弃）；`plugin-src/host/index.mjs` 用 `config.notificationLimits` 建队列并注入。
+  - **同错误合并窗口默认关闭**：`errorMergeMs` 默认改为 `0`（配置项保留，一键恢复），它同样会丢内容；仍然保留的是**幂等去重**（`sent` 集合的 `会话:回合:事件`、超时通知的族内阈值记账），那是防重复不是限流。
+  - **宿主级通知（启动 / 停止 / 异常退出）刻意不入队**，走原直接发送路径，并在代码里注明原因（进程即将退出，排队会丢）；`sendHostEventNotice` / `scheduleStartupNotice` / `host-lifecycle.mjs` 不再接收限流守卫。
+  - 配置：`notificationLimits` 新键 `queueMaxPerTarget`（1000）、`queueMinIntervalMs`（1000）、`errorMergeMs`（0）、`drainTimeoutMs`（3000）；旧键 `perMinute` 仍解析但**不再用于丢弃**，读到就记一条 deprecation debug，避免老配置静默无效。客户端没有任何「每分钟 N 条」的防刷屏控件（`grep perMinute plugin-src/client` 为空），因此无需调整设置页。
+  - **不变**：族级压发（父/子会话合并）仍在**入队之前**生效；非 IM 会话话题聚合仍在发送时触发，同一会话 FIFO 保证「首条先发 → 建话题 → 后续进话题」；通知正文、字段块、按钮、话题回投、来源回投、IM 会话行为逐字不变；`session-sync`、`ds-bot-question-sync`、`session-title-prefix`、`modern-harness-api` 的 mux/assistant-stream 一律未动。
+  - 文档：`docs/方案/dsh-im通知兼容远程工作区实施与实测记录.md` 的「防轰炸」一节重写为新口径（配置键同步）；`docs/方案/机器人通知操作按钮插件注入方案.md` 里指向旧守卫的三处表述同步。
+
+### Tests / 测试
+
+- 新增 `test/notification-queue.test.mjs`（11 个用例，假时钟注入）：每会话 FIFO + 跨会话最新优先（含 A/B/C 例子）、10 会话单条入队的先进后出、多目标互不阻塞、最小间隔节流、`unref` 断言、溢出丢最旧且每窗口只告警一次（成功发送后重新告警）、发送失败返回 false 不上抛、`errorMergeMs` 默认关 / 显式开、关闭排空成功、关闭超时 warn（剩余条数 + 每会话摘要）、关闭后入队直接发、配置键映射与 `perMinute` deprecation。
+- `test/workspace-notification.test.mjs`：删除「令牌桶 + 合并窗口」两个用例（机制已不存在），改为「每个目标各一条队列条目 + 会话键 / 错误指纹进队列 + 默认不合并」「队列路径与直接路径的正文/交付选项逐字一致」「连续 10 个会话完成 → 10 条全部发出且顺序符合规则」；`sendHostEventNotice` 用例改为「宿主级通知不过任何限流、全量发送」。
+- `test/notification-injection.test.mjs`：取消用例从「不消耗限流额度」改为「不产生任何队列条目」；「守卫放行时照常发送」改为「无 provider 取消时照常发送」。
+- `test/host-startup-notice.test.mjs`：共享守卫断言改为「注入一条队列（1000 / 1000 / errorMerge 0），宿主级安装器不再拿守卫」；`test/host-notification-decouple.test.mjs` 同步。
+- 全部为定向 `node --test` 单元测试，**未做 e2e**（不启渠道、不连真实 IM、不下载浏览器）。
+
 ## [5.8.50] - 2026-11-28
 
 ### Added / 新增

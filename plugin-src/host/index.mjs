@@ -21,7 +21,7 @@ import { installInjectedContext } from './injected-context.mjs';
 import { installSessionSyncCoordinator } from './session-sync-coordinator.mjs';
 import { installWorkspaceNotifier, scheduleStartupNotice } from './workspace-notifier.mjs';
 import { installHostLifecycle } from './host-lifecycle.mjs';
-import { createNotificationGuard } from './notification-guards.mjs';
+import { createNotificationQueue, notificationQueueOptions } from './notification-queue.mjs';
 import { installSessionTitlePrefix } from './session-title-prefix.mjs';
 import { installBotSessionRegistry } from './bot-session-registry.mjs';
 import { installBotSessionsRpc } from './bot-sessions-rpc.mjs';
@@ -411,22 +411,28 @@ export function createImHostPlugin(internals = {}) {
       // local-first and independent of channel readiness: the heartbeat and
       // the exit marker are plain files under dshHome, the notifier subscribes
       // to Host session events that fire on their own schedule, and the
-      // startup notice is a guarded best-effort send that fails soft (with one
-      // short delayed re-lookup) while the channel adapters are still mounting.
+      // startup notice is a best-effort direct send (host-level notices never
+      // queue) that fails soft (with one short delayed re-lookup) while the
+      // channel adapters are still mounting.
       const notificationLogger = typeof ctx?.logger === 'function'
         ? ctx.logger(name)
         : (ctx?.logger ?? console);
       if (typeof ctx?.on === 'function') {
         try {
-          // One rate/merge guard shared by turn notifications and the host
-          // lifecycle notices; thresholds come from the plugin config with
-          // built-in defaults (5 notices per bot+target per minute, same error
-          // merged for 5 minutes).
-          const guard = createNotificationGuard(config.notificationLimits ?? undefined);
+          // 通知投递队列：每个 (bot,target) 一条，顺序（每会话 FIFO + 跨会话
+          // 最新优先）+ 上限（默认 1000）+ 最小间隔（默认 1000ms）都在
+          // notification-queue.mjs 里；参数来自 `config.notificationLimits`
+          // （queueMaxPerTarget / queueMinIntervalMs / errorMergeMs，旧键
+          // perMinute 仍解析但已不用于丢弃，读到会记一条 debug）。
+          // 宿主级通知（启动/停止/异常退出）刻意不入队，直接发送。
+          const notificationQueue = createNotificationQueue({
+            logger: notificationLogger,
+            ...notificationQueueOptions(config.notificationLimits ?? null, { logger: notificationLogger }),
+          });
           const notifier = startWorkspaceNotifier(ctx, deliveryService, {
             logger: notificationLogger,
             inputScope: ctx.root ?? ctx,
-            guard,
+            queue: notificationQueue,
             // Phase 2 collection: the process-wide provider registry lives on
             // the delivery service; the optional config overrides the 400ms
             // resolve budget.
@@ -464,7 +470,6 @@ export function createImHostPlugin(internals = {}) {
           startHostLifecycle(ctx, deliveryService, {
             logger: notificationLogger,
             config,
-            guard,
             actionProviders: deliveryService.actionProviders,
             notificationProviders,
             notificationProviderConfig: config.notificationProviders ?? null,
@@ -475,7 +480,6 @@ export function createImHostPlugin(internals = {}) {
           // an unhandled one.
           startStartupNotice(deliveryService, {
             logger: notificationLogger,
-            guard,
             actionProviders: deliveryService.actionProviders,
             notificationProviders,
             notificationProviderConfig: config.notificationProviders ?? null,
@@ -684,7 +688,7 @@ export function createImHostPlugin(internals = {}) {
           logger,
           inputScope: ctx.root ?? ctx,
         });
-        // The notification guard, the workspace notifier, the host lifecycle
+        // The notification queue, the workspace notifier, the host lifecycle
         // and the startup notice are installed in apply() BEFORE the channels
         // (see the comment there): a channel that never settles must not
         // swallow them. What deliberately stays behind the join is the Session

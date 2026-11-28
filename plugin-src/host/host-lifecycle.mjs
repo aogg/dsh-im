@@ -170,7 +170,6 @@ export async function reconcileHostCrashNotice(deliveryService, {
   heartbeatFile,
   cleanExitFile,
   bootId,
-  guard = null,
   actionProviders = null,
   notificationProviders = null,
   notificationProviderConfig = null,
@@ -206,7 +205,6 @@ export async function reconcileHostCrashNotice(deliveryService, {
   const crash = crashNotice(now());
   await sendHostEventNotice(deliveryService, 'crash', crash.text, {
     logger,
-    guard,
     notice: crash.notice,
     actionProviders,
     notificationProviders,
@@ -228,7 +226,6 @@ export function installHostExitNotice(ctx, deliveryService, {
   logger = console,
   cleanExitFile,
   bootId,
-  guard = null,
   deadlineMs = EXIT_NOTICE_DEADLINE_MS,
   processLike = process,
   signals = ['SIGTERM', 'SIGINT'],
@@ -272,7 +269,6 @@ export function installHostExitNotice(ctx, deliveryService, {
         const shutdown = shutdownNotice();
         await sendHostEventNotice(deliveryService, 'shutdown', shutdown.text, {
           logger,
-          guard,
           notice: shutdown.notice,
           notificationProviders,
           notificationProviderConfig,
@@ -319,7 +315,6 @@ export function installHostExitNotice(ctx, deliveryService, {
 export function installHostLifecycle(ctx, deliveryService, {
   logger = console,
   config = {},
-  guard = null,
   actionProviders = null,
   notificationProviders = null,
   notificationProviderConfig = null,
@@ -358,7 +353,6 @@ export function installHostLifecycle(ctx, deliveryService, {
     heartbeatFile: paths.heartbeatFile,
     cleanExitFile: paths.cleanExitFile,
     bootId,
-    guard,
     // The crash notice goes through the same collector as turn notices; host
     // events still skip the action-provider resolve (§4.3), so this only
     // supplies the collector's registry argument. The notification-provider
@@ -390,7 +384,6 @@ export function installHostLifecycle(ctx, deliveryService, {
     logger,
     cleanExitFile: paths.cleanExitFile,
     bootId,
-    guard,
     deadlineMs,
     processLike,
     writeFileImpl,

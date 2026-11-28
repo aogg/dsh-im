@@ -24,7 +24,7 @@ import {
   shutdownNoticeText,
 } from '../plugin-src/host/workspace-notifier.mjs';
 import { createNotificationActionProviders } from '../plugin-src/host/notification-action-providers.mjs';
-import { createNotificationGuard } from '../plugin-src/host/notification-guards.mjs';
+import { createNotificationQueue } from '../plugin-src/host/notification-queue.mjs';
 
 async function storeWithBot() {
   const directory = await mkdtemp(join(tmpdir(), 'dsh-im-notification-'));
@@ -171,7 +171,7 @@ test('notification config accepts the additive all switch, defaults false, rejec
 
 function harness({
   workspace, delivered, workspaceEntries, targets = null, originTarget = null,
-  actionProviders = null, notificationActions = null, logger = null,
+  actionProviders = null, notificationActions = null, logger = null, queue = null,
 } = {}) {
   const service = {
     listWorkspaceNotificationTargets: async () => (targets ?? [{
@@ -198,6 +198,7 @@ function harness({
     workspaceEntries,
     actionProviders,
     notificationActions,
+    queue,
   });
   return { notifier, workspace, service };
 }
@@ -817,93 +818,164 @@ test('an empty recipient list logs a diagnosable warn instead of staying silent'
   assert.match(warnings[0], /session=session-1/u);
 });
 
-test('the notifier routes sends through the guard bucket and merge window', async () => {
-  let nowMs = 0;
-  // 桶容量 1：第二个回合被令牌桶拦下。
-  const bucketService = {
-    listWorkspaceNotificationTargets: async () => [{
-      channel: 'feishu', botId: 'bot-a', targetId: 'tgt_one',
-      target: { targetId: 'tgt_one', kind: 'user', route: {} },
-    }],
-    listSessionSyncTargets: async () => [],
-    sendWorkspaceNotice: async (botId, target, text) => ({ sent: true, text }),
-  };
-  const bucketNotifier = createWorkspaceNotifier({
-    deliveryService: bucketService,
-    logger: { warn() {}, debug() {} },
-    guard: createNotificationGuard({ perMinute: 1, errorMergeMs: 0, now: () => nowMs }),
-  });
-  await runTurn(bucketNotifier, SESSION);
-  await bucketNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 2 } }, 'other');
-  await bucketNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } }, 'other');
-  await bucketNotifier.whenIdle();
-  assert.ok(true, '被拦下的发送不抛错');
-
-  // 同错误合并：同一 kind+message 前 80 字在窗口内只发第一条。
+test('the notifier hands every target to the delivery queue instead of dropping over a quota', async () => {
+  // 改造前这里有一个 (bot,target) 令牌桶 + 同错误合并窗口，配额不足直接丢通知。
+  // 现在通知一律入队（队列自己按顺序/上限/节流投递）：notifier 只负责「把这一条
+  // 交给队列并等结果」，没有任何「拦下就丢」的分支。
   const delivered = [];
-  const mergeService = {
+  const enqueued = [];
+  const service = {
     listWorkspaceNotificationTargets: async () => [{
       channel: 'feishu', botId: 'bot-a', targetId: 'tgt_one',
-      target: { targetId: 'tgt_one', kind: 'user', route: {} },
+      target: { targetId: 'tgt_one', kind: 'user', route: { openId: 'ou_one' } },
+    }, {
+      channel: 'telegram', botId: 'bot-b', targetId: 'tgt_two',
+      target: { targetId: 'tgt_two', kind: 'chat', route: { chatId: '100' } },
     }],
     listSessionSyncTargets: async () => [],
-    sendWorkspaceNotice: async (botId, target, text) => {
-      delivered.push(text);
+    sendWorkspaceNotice: async (botId, target, text, options) => {
+      delivered.push({ botId, targetId: target.targetId, text, options });
       return { sent: true };
     },
   };
-  const mergeNotifier = createWorkspaceNotifier({
-    deliveryService: mergeService,
+  const queue = {
+    enqueue(item) {
+      enqueued.push(item);
+      return item.deliver().then(() => true, () => false);
+    },
+    close: async () => ({ drained: true, remaining: 0, perSession: [] }),
+  };
+  const notifier = createWorkspaceNotifier({
+    deliveryService: service,
     logger: { warn() {}, debug() {} },
-    guard: createNotificationGuard({ perMinute: 100, errorMergeMs: 300_000, now: () => nowMs }),
+    queue,
   });
-  const boom = { kind: 'error', error: { message: 'boom' } };
-  await runTurn(mergeNotifier, SESSION, { reason: boom });
-  await mergeNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 3 } }, 'other');
-  await mergeNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/end', data: { turn: 3, reason: boom } }, 'other');
-  await mergeNotifier.whenIdle();
-  assert.equal(delivered.length, 1, '同错误 5 分钟内合并为一条');
 
-  // 换一个 message 指纹立即放行；出窗后同指纹也放行。
-  nowMs = 60_000;
-  await mergeNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 4 } }, 'other');
-  await mergeNotifier.enqueue(SESSION.id, SESSION, {
-    type: 'turn/end',
-    data: { turn: 4, reason: { kind: 'error', error: { message: 'another failure' } } },
-  }, 'other');
-  await mergeNotifier.whenIdle();
-  assert.equal(delivered.length, 2, '不同错误指纹不被合并');
-  nowMs = 360_000;
-  await mergeNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 5 } }, 'other');
-  await mergeNotifier.enqueue(SESSION.id, SESSION, { type: 'turn/end', data: { turn: 5, reason: boom } }, 'other');
-  await mergeNotifier.whenIdle();
-  assert.equal(delivered.length, 3, '合并窗口过期后同错误重新发送');
+  await runTurn(notifier, SESSION);
+
+  assert.equal(enqueued.length, 2, '每个目标各一条队列条目');
+  assert.deepEqual(enqueued.map((item) => item.targetId), ['tgt_one', 'tgt_two']);
+  assert.deepEqual(enqueued.map((item) => item.sessionId), [SESSION.id, SESSION.id],
+    '会话键 = sessionId：同会话内 FIFO，跨会话最新优先');
+  assert.equal(enqueued[0].error, null, '成功通知不带错误指纹');
+  assert.equal(delivered.length, 2, '两个目标都真的发出去了');
+  assert.match(delivered[0].text, /✅\[完成\] 任务完成/);
+
+  // 失败通知把 kind + message 作为错误指纹交给队列：只有显式配置
+  // errorMergeMs > 0 时才可能被合并，默认（0）两条一模一样的失败也要各发一条。
+  enqueued.length = 0;
+  delivered.length = 0;
+  const boom = { kind: 'error', error: { message: 'boom' } };
+  await runTurn(notifier, SESSION, { reason: boom });
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/start', data: { turn: 2 } }, 'other');
+  await notifier.enqueue(SESSION.id, SESSION, { type: 'turn/end', data: { turn: 2, reason: boom } }, 'other');
+  await notifier.whenIdle();
+  assert.equal(enqueued.length, 4, '两次失败 × 两个目标，一条都没被合并掉');
+  assert.deepEqual(enqueued[0].error, { kind: 'error', message: 'boom' }, '错误指纹进队列，由队列决定是否合并');
+  assert.equal(delivered.length, 4, '默认不合并：重复错误正文照发');
 });
 
-test('notification guard enforces the token bucket and the same-error merge', () => {
-  let nowMs = 0;
-  const guard = createNotificationGuard({ perMinute: 2, errorMergeMs: 300_000, now: () => nowMs });
-  assert.equal(guard.admit('bot', 'tgt'), true);
-  assert.equal(guard.admit('bot', 'tgt'), true);
-  assert.equal(guard.admit('bot', 'tgt'), false, '同分钟超出容量被拦下');
-  assert.equal(guard.admit('bot', 'tgt_two'), true, '不同 target 有独立桶');
-  nowMs = 30_000;
-  assert.equal(guard.admit('bot', 'tgt'), true, '半分钟后回填一条');
-  assert.equal(guard.admit('bot', 'tgt'), false);
+test('notifications enqueued by the notifier keep the pre-queue body and options byte for byte', async () => {
+  // 队列只接管顺序与节奏，正文/按钮/结构化 notice 与直接发送路径必须逐字一致。
+  const delivered = [];
+  const { notifier } = harness({ workspace: '/code/www/demo', delivered });
+  const queuedDelivered = [];
+  const queuedService = harness({ workspace: '/code/www/demo', delivered: queuedDelivered });
+  const queued = createNotificationQueue({ minIntervalMs: 0, logger: { debug() {}, warn() {}, info() {} } });
+  const queuedNotifier = createWorkspaceNotifier({
+    deliveryService: queuedService.service,
+    logger: { warn() {}, debug() {} },
+    queue: queued,
+  });
+  await runTurn(notifier, SESSION);
+  await runTurn(queuedNotifier, SESSION);
+  assert.equal(delivered.length, 1);
+  assert.equal(queuedDelivered.length, 1);
+  assert.equal(queuedDelivered[0].text, delivered[0].text, '正文逐字一致');
+  // noticeId / notificationId 是每次通知新生成的实例 id（本来就不该相等），
+  // 其余交付选项必须逐字一致：按钮、结构化 notice 的正文/头部/严重度。
+  const stripIds = (options) => ({
+    ...options,
+    notice: options.notice
+      ? { ...options.notice, noticeId: '<id>' }
+      : options.notice,
+    actions: options.actions
+      ? { ...options.actions, notificationId: '<id>' }
+      : options.actions,
+  });
+  assert.deepEqual(stripIds(queuedDelivered[0].options), stripIds(delivered[0].options),
+    '交付选项逐字一致（除实例 id）');
+  await queued.close();
+});
 
-  const merge = createNotificationGuard({ perMinute: 100, errorMergeMs: 300_000, now: () => nowMs });
-  assert.equal(merge.admit('b', 't', { kind: 'error', message: 'boom' }), true);
-  nowMs = 60_000;
-  assert.equal(merge.admit('b', 't', { kind: 'error', message: 'boom' }), false, '同指纹在窗口内合并');
-  assert.equal(merge.admit('b', 't', { kind: 'error', message: 'different failure' }), true, '不同指纹放行');
-  nowMs = 360_001;
-  assert.equal(merge.admit('b', 't', { kind: 'error', message: 'boom' }), true, '出窗后重新发送');
-  // 指纹只取 kind + message 前 80 字。
-  assert.equal(merge.admit('b', 'u', { kind: 'error', message: 'x'.repeat(90) }), true);
-  assert.equal(merge.admit('b', 'u', { kind: 'error', message: `${'x'.repeat(85)}tail` }), false,
-    '前 80 字相同的错误视为同一指纹');
-  assert.equal(merge.errorMerged('b', 'u', { kind: 'error', message: 'x'.repeat(200) }), true);
-  merge.dispose();
+test('ten web sessions completing at once are all delivered, newest session first', async () => {
+  // 用户要的「不丢」：改造前的 5 条/分钟令牌桶会静默丢掉 4~5 条。现在 10 条全部
+  // 发出，且顺序符合「每会话 FIFO + 跨会话最新优先」（这里每个会话只有一条）。
+  const delivered = [];
+  const enqueueOrder = [];
+  let openGate;
+  const gate = new Promise((resolve) => { openGate = resolve; });
+  let gated = false;
+  const service = {
+    listWorkspaceNotificationTargets: async () => [{
+      channel: 'feishu', botId: 'bot-a', targetId: 'tgt_one',
+      target: { targetId: 'tgt_one', kind: 'user', route: { openId: 'ou_one' } },
+    }],
+    listSessionSyncTargets: async () => [],
+    sendWorkspaceNotice: async (botId, target, text) => {
+      delivered.push(text.match(/Session ID：(\S+)/u)?.[1] ?? null);
+      if (!gated) {
+        // 第一条卡住：保证 10 条通知在同一个排队窗口里入队（顺序判定的输入）。
+        gated = true;
+        await gate;
+      }
+      return { sent: true };
+    },
+  };
+  const inner = createNotificationQueue({ minIntervalMs: 0, logger: { debug() {}, warn() {}, info() {} } });
+  const queue = {
+    enqueue(item) {
+      enqueueOrder.push(item.sessionId);
+      return inner.enqueue(item);
+    },
+    close: () => inner.close(),
+    stats: () => inner.stats(),
+  };
+  const notifier = createWorkspaceNotifier({
+    deliveryService: service,
+    logger: { warn() {}, debug() {} },
+    queue,
+  });
+  const sessions = Array.from({ length: 10 }, (_, index) => ({
+    id: `session-${index + 1}`,
+    title: `会话 ${index + 1}`,
+    header: { cwd: `/code/www/demo-${index + 1}` },
+  }));
+  const waitFor = async (predicate, label) => {
+    const deadline = Date.now() + 5_000;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+  };
+  // 十个会话并发跑完：先让这十条通知全部在队列里排好（第一条卡在 gate 上），
+  // 再放行，检验真实出队顺序与「一条都不丢」。
+  const runs = sessions.map((session) => (async () => {
+    await notifier.enqueue(session.id, session, { type: 'turn/start', data: { turn: 1 } }, 'other');
+    await notifier.enqueue(session.id, session, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } }, 'other');
+  })());
+  await waitFor(() => inner.stats().pending === 10, 'all ten notices to be queued');
+  openGate();
+  await Promise.all(runs);
+  await notifier.whenIdle();
+
+  assert.equal(enqueueOrder.length, 10);
+  assert.equal(delivered.length, 10, '十条全部发出（一条都不丢）');
+  assert.equal(new Set(delivered).size, 10, '没有重复投递');
+  assert.equal(delivered[0], enqueueOrder[0], '最早入队的那条先出（它占住了第一次发送）');
+  assert.deepEqual(delivered.slice(1), enqueueOrder.slice(1).reverse(),
+    '其余按会话最近入队倒序：最后入队的会话先出');
+  await notifier.close();
 });
 
 test('host-level event targets enumerate per event key with channel dedupe', async () => {
@@ -951,7 +1023,7 @@ test('host-level event targets enumerate per event key with channel dedupe', asy
   assert.deepEqual(await ids(), [], 'startup 未勾选时为空');
 });
 
-test('sendHostEventNotice delivers to admitted targets and degrades explicitly', async () => {
+test('sendHostEventNotice delivers to every target and degrades explicitly', async () => {
   const sends = [];
   const debugs = [];
   const warnings = [];
@@ -968,14 +1040,15 @@ test('sendHostEventNotice delivers to admitted targets and degrades explicitly',
       return { sent: true };
     },
   };
-  // 每个不同 target 有独立令牌桶，这里用守卫替身钉住「过滤 + debug」行为；
-  // 真实令牌桶的耗尽语义已在前面的 guard 专项用例覆盖。
-  const guard = { admit: (botId, targetId) => targetId !== 'tgt_three' };
-  assert.equal(await sendHostEventNotice(service, 'shutdown', shutdownNoticeText(), { logger, guard }), 2);
-  assert.equal(sends.length, 2);
+  // 宿主级通知（启动/停止/异常退出）刻意不入投递队列：进程正在启动或正在退出，
+  // 排队等于丢给一个不会再有下一拍的队列。改造后它也**不再过任何限流**——就算
+  // 调用方还按旧签名传一个「全拦」的守卫替身，也一条都拦不住（丢弃路径已删除）。
+  const guard = { calls: 0, admit() { this.calls += 1; return false; } };
+  assert.equal(await sendHostEventNotice(service, 'shutdown', shutdownNoticeText(), { logger, guard }), 3);
+  assert.equal(sends.length, 3, '三个目标全部发送');
+  assert.equal(guard.calls, 0, '宿主级通知不再调用任何限流守卫');
+  assert.deepEqual(debugs, [], '不再有 suppressed debug');
   assert.match(sends[0].text, /^🛑\[停止\] DSH 宿主已停止\n时间：\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/u);
-  assert.equal(debugs.length, 1, '被守卫拦下的目标记 debug');
-  assert.match(debugs[0], /suppressed for 1 target/u);
 
   // 查询失败只警告不抛出；没有勾选者保持安静。
   const failing = {

@@ -116,7 +116,7 @@ test('Host activation schedules the startup notice once through the injected hoo
   assert.equal(fixture.errors.length, 0, '正常路径没有错误日志');
 });
 
-test('Host activation wires one shared guard through notifier, lifecycle and startup hook', async () => {
+test('Host activation wires one notification queue into the notifier and none into host-level notices', async () => {
   const order = [];
   const lifecycleInstalls = [];
   const notifierInstalls = [];
@@ -144,13 +144,16 @@ test('Host activation wires one shared guard through notifier, lifecycle and sta
 
   assert.deepEqual(order, ['notifier', 'lifecycle', 'startup'],
     '崩溃对账（生命周期安装）先于启动通知排定');
-  const guard = notifierInstalls[0].guard;
-  assert.ok(guard, 'notifier 拿到共享守卫');
-  assert.equal(guard.capacity, 5, '守卫默认 5 条/分钟');
-  assert.equal(guard.mergeWindow, 300_000, '同错误合并默认 5 分钟');
-  assert.equal(lifecycleInstalls[0].guard, guard, '宿主生命周期共用同一守卫');
+  // 通知一律入队（不再有「配额不足就丢」的令牌桶）：notifier 拿到的是一条
+  // 投递队列，默认每目标上限 1000 条、最小间隔 1000ms。
+  const queue = notifierInstalls[0].queue;
+  assert.ok(queue, 'notifier 拿到投递队列');
+  assert.equal(queue.maxPerTarget, 1000, '队列默认每目标上限 1000 条');
+  assert.equal(queue.minIntervalMs, 1000, '队列默认最小间隔 1000ms');
+  assert.equal(queue.errorMergeMs, 0, '同错误合并默认关闭（不再丢内容）');
+  assert.equal(lifecycleInstalls[0].guard, undefined, '宿主生命周期不再拿限流守卫');
   assert.deepEqual(lifecycleInstalls[0].config, {});
-  assert.equal(startupOptions[0].guard, guard, '启动通知共用同一守卫');
+  assert.equal(startupOptions[0].guard, undefined, '宿主级启动通知不入队、也不带守卫');
 });
 
 test('a failing host lifecycle installation cannot break activation either', async () => {
