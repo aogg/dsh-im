@@ -19,6 +19,7 @@ import {
 } from '../../model-setting.js';
 import { useWorkspaceSnapshotFence } from '../../workspace-snapshot-fence.js';
 import {
+  BotEnabledControl,
   BotSettingsButton,
   BotStatusMeta,
   ChannelListHeading,
@@ -90,7 +91,8 @@ function Heading({ totals, adding, busy, onAdd, onCredential, credentialOpen, ad
           'aria-pressed': credentialOpen,
           'aria-label': '使用 Client ID 和 Client Secret 绑定钉钉机器人',
         }, h(CredentialActionIcon), credentialOpen ? '收起凭据' : '手动接入')),
-      totals.configured > 0
+      // 全部停用时 configured 是 0，但机器人记录还在：徽标仍要显示「0 / 0 在线」。
+      totals.configured > 0 || (totals.disabled ?? 0) > 0
         ? h('div', { className: 'ddt-badge dim-onlineBadge' },
             h('span', null, localizeTemplate('{connected} / {configured} 在线', { connected: totals.connected, configured: totals.configured })))
         : null));
@@ -243,12 +245,14 @@ export function AccountCard({
   onRequestRemove,
   onConfirmRemove,
   onCancelRemove,
+  onEnabledToggle,
 }) {
+  const enabled = account.enabled !== false;
   const state = busy === 'reconnect' ? 'connecting' : account.state;
-  const tone = account.connected ? 'success' : state === 'error' ? 'error' : 'warning';
-  const stateLabel = account.connected ? '运行正常' : state === 'connecting' ? '正在连接' : '连接未就绪';
-  const summary = account.error?.message ?? (account.connected ? null : account.health.summary);
-  return h('article', { className: 'ddt-card dim-botCard', tabIndex: -1, 'data-bot-id': account.botId },
+  const tone = !enabled ? 'disabled' : account.connected ? 'success' : state === 'error' ? 'error' : 'warning';
+  const stateLabel = !enabled ? '已停用' : account.connected ? '运行正常' : state === 'connecting' ? '正在连接' : '连接未就绪';
+  const summary = !enabled ? null : (account.error?.message ?? (account.connected ? null : account.health.summary));
+  return h('article', { className: 'ddt-card dim-botCard', tabIndex: -1, 'data-bot-id': account.botId, 'data-enabled': enabled ? 'true' : 'false' },
     h('div', { className: 'ddt-cardBody dim-botCardBody' },
       h(CollapsibleAccountSection, {
         settings: h(BotSettingsButton, {
@@ -272,6 +276,12 @@ export function AccountCard({
             onClick: (event) => { event.stopPropagation(); },
             onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); },
           },
+          h(BotEnabledControl, {
+            enabled,
+            busy: Boolean(busy),
+            removing,
+            onToggle: onEnabledToggle,
+          }),
           h(BotStatusMeta, {
             className: 'ddt-health',
             dotClassName: 'ddt-dot',
@@ -307,7 +317,7 @@ export function AccountCard({
       h('div', { className: 'ddt-accountFooter dim-cardFooter' },
         h('div', { className: 'dim-cardFooterLayout' },
           h('div', { className: 'ddt-actions dim-cardActions' },
-            h(Button, { className: 'dim-cardAction', onClick: onReconnect, disabled: Boolean(busy) },
+            h(Button, { className: 'dim-cardAction', onClick: onReconnect, disabled: Boolean(busy) || !enabled },
               busy === 'reconnect' ? '检查中…' : account.connected ? '检查连接' : '重试连接'),
             h(Button, { className: 'dim-cardAction', kind: 'danger', onClick: onRequestRemove, disabled: Boolean(busy) },
               '移除接入')),
@@ -345,6 +355,7 @@ function AccountList(props) {
         feedback: props.feedbackByBot[account.botId]?.message,
         removing: props.removeTarget === account.botId,
         onReconnect: () => props.onReconnect(account),
+        onEnabledToggle: (next) => props.onEnabledToggle?.(account, next),
         onWorkspaceSave: (workspace) => props.onWorkspaceSave(account, workspace),
         onAliasSave: (alias) => props.onAliasSave(account, alias),
         onModelSave: (model) => props.onModelSave(account, model),
@@ -744,12 +755,12 @@ export function DingtalkSettingsTab({ rpcCall }) {
         discardStaleFeedback(snapshot);
       }
       const successMessage = typeof success === 'function' ? success(snapshot) : success;
-      if (operation === 'reconnect') {
+      if (operation === 'reconnect' || operation === 'enable' || operation === 'disable') {
         setFeedbackByBot((current) => ({
           ...current,
           [account.botId]: {
             message: successMessage,
-            clearWhenDisconnected: snapshot.testMessage?.sent === true,
+            clearWhenDisconnected: operation === 'reconnect' && snapshot.testMessage?.sent === true,
           },
         }));
       }
@@ -766,7 +777,8 @@ export function DingtalkSettingsTab({ rpcCall }) {
           })
           : '连接检查失败，请稍后重试。'
         : localizeTemplate('操作失败：{error}', { error: localizeText(visibleError.message) });
-      if (operation === 'reconnect') {
+      if (operation === 'reconnect' || operation === 'enable' || operation === 'disable') {
+        // 失败：配置没变，卡片维持原状态，把原因放在卡片现有的反馈位。
         setFeedbackByBot((current) => ({
           ...current,
           [account.botId]: { message: failureMessage, clearWhenDisconnected: false },
@@ -780,6 +792,14 @@ export function DingtalkSettingsTab({ rpcCall }) {
       if (mountedRef.current) setBotBusy(account.botId, null);
     }
   }, [announce, discardStaleFeedback, invoke, loadStatus, setBotBusy, workspaceFence]);
+
+  const setEnabled = React.useCallback((account, enabled) => runBotAction({
+    account,
+    operation: enabled ? 'enable' : 'disable',
+    endpoint: DINGTALK_ENDPOINTS.setEnabled,
+    payload: { botId: account.botId, enabled },
+    success: enabled ? '已启用' : '已停用',
+  }), [runBotAction]);
 
   const reconnect = React.useCallback((account) => runBotAction({
     account,
@@ -939,6 +959,7 @@ export function DingtalkSettingsTab({ rpcCall }) {
                   feedbackByBot,
                   removeTarget,
                   onReconnect: (account) => void reconnect(account),
+                  onEnabledToggle: (account, next) => void setEnabled(account, next),
                   onWorkspaceSave: saveWorkspace,
                   onAliasSave: (account, alias) => saveBotSetting(
                     account, 'alias', DINGTALK_ENDPOINTS.setAlias, { alias },

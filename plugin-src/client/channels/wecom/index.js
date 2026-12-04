@@ -20,6 +20,7 @@ import {
 } from '../../model-setting.js';
 import { useWorkspaceSnapshotFence } from '../../workspace-snapshot-fence.js';
 import {
+  BotEnabledControl,
   BotSettingsButton,
   BotStatusMeta,
   ChannelListHeading,
@@ -80,7 +81,8 @@ function Heading({ totals, adding, busy, onAdd, onCredential, credentialOpen, ad
           'aria-pressed': credentialOpen,
           'aria-label': '使用 Bot ID 和 Secret 绑定企业微信机器人',
         }, h(CredentialActionIcon), credentialOpen ? '收起凭据' : '手动接入')),
-      totals.configured > 0
+      // 全部停用时 configured 是 0，但机器人记录还在：徽标仍要显示「0 / 0 在线」。
+      totals.configured > 0 || (totals.disabled ?? 0) > 0
         ? h('div', { className: 'ddt-badge dim-onlineBadge' },
             h('span', null, localizeTemplate('{connected} / {configured} 在线', { connected: totals.connected, configured: totals.configured })))
         : null));
@@ -181,11 +183,13 @@ export function AccountCard({
   onRequestRemove,
   onConfirmRemove,
   onCancelRemove,
+  onEnabledToggle,
 }) {
-  const tone = account.connected ? 'success' : account.state === 'error' ? 'error' : 'warning';
-  const stateLabel = account.connected ? '运行正常' : account.state === 'connecting' ? '正在连接' : '连接未就绪';
-  const summary = account.error?.message ?? (account.connected ? null : account.health.summary);
-  return h('article', { className: 'ddt-card dim-botCard', 'data-bot-id': account.botId },
+  const enabled = account.enabled !== false;
+  const tone = !enabled ? 'disabled' : account.connected ? 'success' : account.state === 'error' ? 'error' : 'warning';
+  const stateLabel = !enabled ? '已停用' : account.connected ? '运行正常' : account.state === 'connecting' ? '正在连接' : '连接未就绪';
+  const summary = !enabled ? null : (account.error?.message ?? (account.connected ? null : account.health.summary));
+  return h('article', { className: 'ddt-card dim-botCard', 'data-bot-id': account.botId, 'data-enabled': enabled ? 'true' : 'false' },
     h('div', { className: 'ddt-cardBody dim-botCardBody' },
       h(CollapsibleAccountSection, {
         settings: h(BotSettingsButton, {
@@ -208,6 +212,12 @@ export function AccountCard({
             onClick: (event) => { event.stopPropagation(); },
             onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); },
           },
+          h(BotEnabledControl, {
+            enabled,
+            busy: Boolean(busy),
+            removing,
+            onToggle: onEnabledToggle,
+          }),
           h(BotStatusMeta, {
             className: 'ddt-health',
             dotClassName: 'ddt-dot',
@@ -243,7 +253,7 @@ export function AccountCard({
       h('div', { className: 'ddt-accountFooter dim-cardFooter' },
         h('div', { className: 'dim-cardFooterLayout' },
           h('div', { className: 'ddt-actions dim-cardActions' },
-            h(Button, { className: 'dim-cardAction', onClick: onReconnect, disabled: Boolean(busy) }, busy === 'reconnect' ? '检查中…' : account.connected ? '检查连接' : '重试连接'),
+            h(Button, { className: 'dim-cardAction', onClick: onReconnect, disabled: Boolean(busy) || !enabled }, busy === 'reconnect' ? '检查中…' : account.connected ? '检查连接' : '重试连接'),
             h(Button, { className: 'dim-cardAction', kind: 'danger', onClick: onRequestRemove, disabled: Boolean(busy) }, '移除接入')),
           summary ? h('div', { className: 'ddt-summary dim-cardSummary' }, summary) : null,
           account.error ? h(ConnectionError, { error: account.error, showMessage: false }) : null,
@@ -484,6 +494,31 @@ export function WecomSettingsTab({ rpcCall }) {
     }
   }, [invoke, loadStatus, workspaceFence]);
 
+  const setEnabled = React.useCallback(async (account, enabled) => {
+    setFeedbackByBot((current) => {
+      const next = { ...current };
+      delete next[account.botId];
+      return next;
+    });
+    try {
+      // 返回的是渠道自己的状态投影，直接渲染新状态，不等下一次轮询。
+      await botAction(
+        account,
+        enabled ? 'enable' : 'disable',
+        WECOM_ENDPOINTS.setEnabled,
+        { botId: account.botId, enabled },
+      );
+      if (mounted.current) {
+        setFeedbackByBot((current) => ({ ...current, [account.botId]: enabled ? '已启用' : '已停用' }));
+      }
+    } catch {
+      // 失败：配置没变，卡片维持原状态，把原因放在卡片现有的反馈位。
+      if (mounted.current) {
+        setFeedbackByBot((current) => ({ ...current, [account.botId]: '操作失败，请稍后重试。' }));
+      }
+    }
+  }, [botAction]);
+
   const reconnect = React.useCallback(async (account) => {
     setFeedbackByBot((current) => {
       const next = { ...current };
@@ -547,6 +582,7 @@ export function WecomSettingsTab({ rpcCall }) {
             feedback: feedbackByBot[account.botId],
             removing: removeTarget === account.botId,
             onReconnect: () => void reconnect(account),
+            onEnabledToggle: (next) => void setEnabled(account, next),
             onWorkspaceSave: (workspace) => botAction(
               account,
               'workspace',

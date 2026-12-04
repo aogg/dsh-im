@@ -1,4 +1,5 @@
 import { extractConnectionEvidence, atConnectionStage, createConnectionDiagnostics } from '../shared/connection-error.mjs';
+import { isBotDisabled } from '../shared/bot-enabled.mjs';
 import { connectionTestMessage } from '../shared/connection-test.mjs';
 import { publicMessageFailure } from '../shared/message-failure.mjs';
 import { t } from '../shared/i18n.mjs';
@@ -67,7 +68,13 @@ export class SlackController {
     if (this.#closed) return this.status();
     for (const config of this.#configStore.list()) {
       await this.#withBotTransition(config.botId, async () => {
-        if (this.#closed || this.#runtimes.get(config.botId)?.status?.ready) return;
+        if (this.#closed) return;
+        // 停用的机器人不建连；运行期残留的连接主动停掉（状态漂移兜底）。
+        if (isBotDisabled(config)) {
+          if (this.#runtimes.has(config.botId)) await this.#stopRuntime(config.botId);
+          return;
+        }
+        if (this.#runtimes.get(config.botId)?.status?.ready) return;
         try {
           const resolved = await this.#resolveCredentials(config);
           if (!resolved) {
@@ -156,6 +163,12 @@ export class SlackController {
   async reconnectBot(botId) {
     const config = this.#configStore.get(botId);
     if (!config) throw new Error('Unknown Slack bot');
+    // 停用中的机器人不允许被重连接口绕过开关拉起来。
+    if (isBotDisabled(config)) {
+      const error = new Error(t('机器人已停用，请先启用。'));
+      error.code = 'bot-disabled';
+      throw error;
+    }
     await this.#withBotTransition(botId, async () => {
       const resolved = await this.#resolveCredentials(config);
       if (!resolved) throw new Error('Slack bot credentials are missing');
@@ -261,15 +274,17 @@ export class SlackController {
   status() {
     const bots = this.#configStore.list().map((config) => {
       const runtimeStatus = this.#runtimes.get(config.botId)?.status ?? null;
-      const connected = runtimeStatus?.ready === true
+      const enabled = !isBotDisabled(config);
+      const connected = enabled && runtimeStatus?.ready === true
         && runtimeStatus.connectionState === 'connected'
         && runtimeStatus.harnessReachable === true;
-      const state = connected ? 'connected'
+      const state = !enabled ? 'disabled' : connected ? 'connected'
         : runtimeStatus?.connectionState === 'connecting' ? 'connecting'
           : this.#errors.has(config.botId) || runtimeStatus?.connectionState === 'failed'
             ? 'error' : 'offline';
       return {
         botId: config.botId,
+        enabled,
         state,
         connected,
         configured: true,
@@ -280,8 +295,8 @@ export class SlackController {
           idMasked: maskSlackBotId(config.platformId),
         },
         health: {
-          status: connected ? 'healthy' : state === 'error' ? 'error' : 'offline',
-          summary: connected ? t(`Slack${SLACK_DESCRIPTOR.connectionLabel}运行正常`)
+          status: !enabled ? 'offline' : connected ? 'healthy' : state === 'error' ? 'error' : 'offline',
+          summary: !enabled ? t('已停用') : connected ? t(`Slack${SLACK_DESCRIPTOR.connectionLabel}运行正常`)
             : state === 'error' ? t('Slack连接未就绪，插件会自动重试')
               : t('Slack连接当前离线'),
           lastCheckedAt: runtimeStatus?.lastCheckedAt ?? null,
@@ -295,16 +310,74 @@ export class SlackController {
         error: structuredClone(runtimeStatus?.error ?? this.#errors.get(config.botId) ?? null),
       };
     });
-    const connected = bots.filter((bot) => bot.connected).length;
+    // 看护按「已连接数 < 已配置数」重试，所以 configured 只统计启用中的机器人。
+    const enabledBots = bots.filter((bot) => bot.enabled);
+    const connected = enabledBots.filter((bot) => bot.connected).length;
     return {
       schemaVersion: 1,
       revision: this.#revision,
       state: bots.length === 0 ? 'disconnected'
-        : connected === bots.length ? 'connected'
-          : connected > 0 ? 'degraded' : 'offline',
+        : enabledBots.length === 0 ? 'offline'
+          : connected === enabledBots.length ? 'connected'
+            : connected > 0 ? 'degraded' : 'offline',
       bots,
-      totals: { configured: bots.length, connected },
+      totals: {
+        configured: enabledBots.length,
+        connected,
+        // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+        ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
+      },
     };
+  }
+
+  /**
+   * 启用或停用一台机器人。
+   *
+   * 顺序固定为「先落盘、再停连接」：即使停连接失败，配置已是停用，下一轮
+   * initialize 会跳过它，最终一致；反过来会留下「连接已断但配置仍启用」的
+   * 中间态，用户看到开关自己跳回去。
+   * @param {string} botId 机器人 ID
+   * @param {boolean} enabled true=启用 false=停用
+   * @returns {Promise<object>} 新的状态快照
+   */
+  async setBotEnabled(botId, enabled) {
+    if (this.#closed) throw new Error('Slack controller is closed');
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean');
+    const config = this.#configStore.get(botId);
+    if (!config) throw new Error('Unknown Slack bot');
+    await this.#withBotTransition(botId, async () => {
+      if (this.#closed) throw new Error('Slack controller is closed');
+      const nextConfig = { ...config };
+      // 显式写 true/false：部分渠道的 store 会与已存记录合并，删键会被旧的
+      // enabled:false 复活；归一化只把 false 落盘，true 不会写进老配置形状。
+      nextConfig.enabled = enabled;
+      const savedConfig = await atConnectionStage(
+        'account.save',
+        () => this.#configStore.save(nextConfig),
+        'account-config',
+      );
+      if (!enabled) {
+        await this.#stopRuntime(botId);
+        this.#errors.delete(botId);
+      } else {
+        const resolved = await this.#resolveCredentials(savedConfig);
+        if (!resolved) {
+          this.#errors.set(botId, safeError('missing-token', t('Slack机器人凭据缺失，请移除后重新接入。')));
+        } else {
+          try {
+            await this.#startRuntime(savedConfig, resolved);
+            this.#errors.delete(botId);
+          } catch (error) {
+            this.#errors.set(botId, this.#failure(error,
+              'connection-failed',
+              t('Slack Socket Mode 连接未就绪，插件会自动重试。'),
+            ));
+          }
+        }
+      }
+      this.#touch();
+    });
+    return this.status();
   }
 
   async close() {

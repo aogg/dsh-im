@@ -1,9 +1,11 @@
+import { atConnectionStage } from '../shared/connection-error.mjs';
 import { connectionTestMessage } from '../shared/connection-test.mjs';
 import { publicMessageFailure } from '../shared/message-failure.mjs';
 import { t } from '../shared/i18n.mjs';
 import { deriveMatrixBotIdentity, maskMatrixBotId } from './matrix-config-store.mjs';
 import { inspectMatrixCredentials, isMatrixUserId, validateMatrixHomeserver } from './matrix-api.mjs';
 import { MATRIX_DESCRIPTOR } from './matrix-bridge.mjs';
+import { isBotDisabled } from '../shared/bot-enabled.mjs';
 
 function cleanString(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
@@ -57,7 +59,13 @@ export class MatrixController {
     if (this.#closed) return this.status();
     for (const config of this.#configStore.list()) {
       await this.#withBotTransition(config.botId, async () => {
-        if (this.#closed || this.#runtimes.get(config.botId)?.status?.ready) return;
+        if (this.#closed) return;
+        // 停用的机器人不建连；运行期残留的连接主动停掉（状态漂移兜底）。
+        if (isBotDisabled(config)) {
+          if (this.#runtimes.has(config.botId)) await this.#stopRuntime(config.botId);
+          return;
+        }
+        if (this.#runtimes.get(config.botId)?.status?.ready) return;
         const resolved = await this.#resolveCredentials(config);
         if (!resolved) {
           this.#errors.set(config.botId, safeError(
@@ -175,6 +183,12 @@ export class MatrixController {
       await this.#stopRuntime(botId);
       const config = this.#configStore.get(botId);
       if (!config) return this.status();
+      // 停用中的机器人不允许被重连接口绕过开关拉起来。
+      if (isBotDisabled(config)) {
+        const error = new Error(t('机器人已停用，请先启用。'));
+        error.code = 'bot-disabled';
+        throw error;
+      }
       const resolved = await this.#resolveCredentials(config);
       if (!resolved) {
         this.#errors.set(botId, safeError(
@@ -258,15 +272,17 @@ export class MatrixController {
       // online/offline, the summary line and "最近检查" from these fields. Emit
       // them here so a connected bot is reported as connected instead of falling
       // back to the offline defaults, matching the other token channels.
-      const hasError = Boolean(this.#errors.get(config.botId));
-      const connected = state?.ready === true
+      const enabled = !isBotDisabled(config);
+      const hasError = enabled && Boolean(this.#errors.get(config.botId));
+      const connected = enabled && state?.ready === true
         && state?.connectionState === 'connected'
         && state?.harnessReachable !== false;
-      const botState = connected ? 'connected'
+      const botState = !enabled ? 'disabled' : connected ? 'connected'
         : state?.connectionState === 'connecting' ? 'connecting'
           : hasError || state?.connectionState === 'failed' ? 'error' : 'offline';
       return {
         botId: config.botId,
+        enabled,
         name: maskMatrixBotId(config.platformId),
         bot: {
           name: cleanString(config.name) ?? maskMatrixBotId(config.platformId),
@@ -274,15 +290,15 @@ export class MatrixController {
           idMasked: maskMatrixBotId(config.platformId),
         },
         idMasked: maskMatrixBotId(config.platformId),
-        ready: Boolean(state?.ready),
-        connectionState: state?.connectionState ?? (hasError ? 'failed' : 'idle'),
+        ready: enabled && Boolean(state?.ready),
+        connectionState: !enabled ? 'disabled' : state?.connectionState ?? (hasError ? 'failed' : 'idle'),
         harnessReachable: state ? state.harnessReachable !== false : false,
         connected,
         state: botState,
         configured: true,
         health: {
-          status: connected ? 'healthy' : botState === 'error' ? 'error' : 'offline',
-          summary: connected
+          status: !enabled ? 'offline' : connected ? 'healthy' : botState === 'error' ? 'error' : 'offline',
+          summary: !enabled ? t('已停用') : connected
             ? t('Matrix 长轮询接收和 Harness 回复全部正常。')
             : hasError || botState === 'error'
               ? t('Matrix 连接未就绪，插件会自动重试。')
@@ -300,26 +316,82 @@ export class MatrixController {
         lastMessageError: publicMessageFailure(state?.lastMessageError) ?? null,
       };
     });
-    const ready = bots.filter((bot) => bot.ready).length;
+    // 看护与界面都按「启用中的机器人」统计；停用不计入 bots/ready/failed。
+    const enabledBots = bots.filter((bot) => bot.enabled);
+    const ready = enabledBots.filter((bot) => bot.ready).length;
     return {
       revision: this.#revision,
-      ready: this.#runtimes.size > 0 && ready === this.#runtimes.size,
+      ready: enabledBots.length > 0 && ready === enabledBots.length,
       totals: {
-        bots: bots.length,
+        bots: enabledBots.length,
         ready,
-        failed: bots.filter((bot) => bot.connectionState === 'failed').length,
+        failed: enabledBots.filter((bot) => bot.connectionState === 'failed').length,
+        // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+        ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
       },
       summary: {
-        healthy: this.#runtimes.size > 0 && ready === this.#runtimes.size
+        healthy: enabledBots.length > 0 && ready === enabledBots.length
           ? t('Matrix 长轮询接收和 Harness 回复全部正常。')
-          : ready === 0 && bots.length > 0
-            ? t('Matrix 长轮询尚未建立，请检查 homeserver 与凭据。')
-            : t('Matrix 正在处理消息；当前存在未恢复的连接。'),
+          : enabledBots.length === 0 && bots.length > 0
+            ? t('Matrix 机器人已全部停用。')
+            : ready === 0 && bots.length > 0
+              ? t('Matrix 长轮询尚未建立，请检查 homeserver 与凭据。')
+              : t('Matrix 正在处理消息；当前存在未恢复的连接。'),
         attention: bots.flatMap((bot) => bot.lastMessageError
           ? [`${bot.name}：${bot.lastMessageError.message}`] : []),
       },
       bots,
     };
+  }
+
+  /**
+   * 启用或停用一台机器人。
+   *
+   * 顺序固定为「先落盘、再停连接」：即使停连接失败，配置已是停用，下一轮
+   * initialize 会跳过它，最终一致；反过来会留下「连接已断但配置仍启用」的
+   * 中间态，用户看到开关自己跳回去。
+   * @param {string} botId 机器人 ID
+   * @param {boolean} enabled true=启用 false=停用
+   * @returns {Promise<object>} 新的状态快照
+   */
+  async setBotEnabled(botId, enabled) {
+    if (this.#closed) throw new Error('Matrix controller is closed');
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean');
+    const config = this.#configStore.get(botId);
+    if (!config) throw new Error('Unknown Matrix bot');
+    await this.#withBotTransition(botId, async () => {
+      if (this.#closed) throw new Error('Matrix controller is closed');
+      const nextConfig = { ...config };
+      // 显式写 true/false：部分渠道的 store 会与已存记录合并，删键会被旧的
+      // enabled:false 复活；归一化只把 false 落盘，true 不会写进老配置形状。
+      nextConfig.enabled = enabled;
+      const savedConfig = await this.#configStore.save(nextConfig);
+      if (!enabled) {
+        await this.#stopRuntime(botId);
+        this.#errors.delete(botId);
+      } else {
+        const resolved = await this.#resolveCredentials(savedConfig);
+        if (!resolved) {
+          this.#errors.set(botId, safeError(
+            'missing-token',
+            t('Matrix机器人凭据缺失，请移除后重新接入。'),
+          ));
+        } else {
+          try {
+            await this.#startRuntime(savedConfig, resolved);
+            this.#errors.delete(botId);
+          } catch (error) {
+            this.#errors.set(botId, safeError(
+              'connection-failed',
+              error?.message ?? t('Matrix 连接未就绪，插件会自动重试。'),
+            ));
+            this.#logger.warn?.(`[dsh-im:matrix] bot ${botId} failed to enable:`, error);
+          }
+        }
+      }
+      this.#touch();
+    });
+    return this.status();
   }
 
   async close() {

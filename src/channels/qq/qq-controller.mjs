@@ -1,4 +1,5 @@
 import { extractConnectionEvidence, atConnectionStage, createConnectionDiagnostics } from '../shared/connection-error.mjs';
+import { isBotDisabled } from '../shared/bot-enabled.mjs';
 import { randomUUID } from 'node:crypto';
 
 import { connectionTestMessage } from '../shared/connection-test.mjs';
@@ -91,7 +92,13 @@ export class QqController {
     if (this.#closed) return this.status();
     for (const config of this.#configStore.list()) {
       await this.#withBotTransition(config.botId, async () => {
-        if (this.#closed || this.#runtimes.get(config.botId)?.status?.ready) return;
+        if (this.#closed) return;
+        // 停用的机器人不建连；运行期残留的连接主动停掉（状态漂移兜底）。
+        if (isBotDisabled(config)) {
+          if (this.#runtimes.has(config.botId)) await this.#stopRuntime(config.botId);
+          return;
+        }
+        if (this.#runtimes.get(config.botId)?.status?.ready) return;
         try {
           const appSecret = await this.#resolveSecret(config.secretRef);
           if (!appSecret) {
@@ -250,6 +257,12 @@ export class QqController {
   async reconnectBot(botId) {
     const config = this.#configStore.get(botId);
     if (!config) throw new Error('Unknown QQ bot');
+    // 停用中的机器人不允许被重连接口绕过开关拉起来。
+    if (isBotDisabled(config)) {
+      const error = new Error(t('机器人已停用，请先启用。'));
+      error.code = 'bot-disabled';
+      throw error;
+    }
     await this.#withBotTransition(botId, async () => {
       const secret = await this.#resolveSecret(config.secretRef);
       if (!secret) throw new Error('QQ bot secret is missing');
@@ -343,22 +356,24 @@ export class QqController {
   status() {
     const bots = this.#configStore.list().map((config) => {
       const runtimeStatus = this.#runtimes.get(config.botId)?.status ?? null;
-      const connected = runtimeStatus?.ready === true
+      const enabled = !isBotDisabled(config);
+      const connected = enabled && runtimeStatus?.ready === true
         && runtimeStatus.qqConnectionState === 'connected'
         && runtimeStatus.harnessReachable === true;
-      const state = connected ? 'connected'
+      const state = !enabled ? 'disabled' : connected ? 'connected'
         : runtimeStatus?.qqConnectionState === 'connecting' ? 'connecting'
           : this.#errors.has(config.botId) || runtimeStatus?.qqConnectionState === 'failed'
             ? 'error' : 'offline';
       return {
         botId: config.botId,
+        enabled,
         state,
         connected,
         configured: true,
         bot: { name: t('QQ机器人'), appIdMasked: maskQqAppId(config.appId) },
         health: {
-          status: connected ? 'healthy' : state === 'error' ? 'error' : 'offline',
-          summary: connected ? t('QQ WebSocket 长连接运行正常')
+          status: !enabled ? 'offline' : connected ? 'healthy' : state === 'error' ? 'error' : 'offline',
+          summary: !enabled ? t('已停用') : connected ? t('QQ WebSocket 长连接运行正常')
             : this.#errors.get(config.botId)?.message
               ?? (state === 'error' ? t('QQ 连接未就绪，插件会自动重试') : t('QQ 连接当前离线')),
           lastCheckedAt: runtimeStatus?.lastCheckedAt ?? null,
@@ -372,20 +387,75 @@ export class QqController {
         error: structuredClone(runtimeStatus?.error ?? this.#errors.get(config.botId) ?? null),
       };
     });
-    const connectedCount = bots.filter((bot) => bot.connected).length;
+    // 看护按「已连接数 < 已配置数」重试，所以 configured 只统计启用中的机器人。
+    const enabledBots = bots.filter((bot) => bot.enabled);
+    const connectedCount = enabledBots.filter((bot) => bot.connected).length;
     const active = this.#activeAttemptId ? this.#attempts.get(this.#activeAttemptId) : null;
     return {
       schemaVersion: 1,
       revision: this.#revision,
       state: active && ACTIVE_ATTEMPT_STATES.has(active.state) ? 'provisioning'
         : bots.length === 0 ? 'disconnected'
-          : connectedCount === bots.length ? 'connected'
-            : connectedCount > 0 ? 'degraded' : 'offline',
+          : enabledBots.length === 0 ? 'offline'
+            : connectedCount === enabledBots.length ? 'connected'
+              : connectedCount > 0 ? 'degraded' : 'offline',
       bots,
-      totals: { configured: bots.length, connected: connectedCount },
+      totals: {
+        configured: enabledBots.length,
+        connected: connectedCount,
+        // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+        ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
+      },
       ...(active && ACTIVE_ATTEMPT_STATES.has(active.state)
         ? { provisioning: publicAttempt(active) } : {}),
     };
+  }
+
+  /**
+   * 启用或停用一台机器人。
+   *
+   * 顺序固定为「先落盘、再停连接」：即使停连接失败，配置已是停用，下一轮
+   * initialize 会跳过它，最终一致；反过来会留下「连接已断但配置仍启用」的
+   * 中间态，用户看到开关自己跳回去。
+   * @param {string} botId 机器人 ID
+   * @param {boolean} enabled true=启用 false=停用
+   * @returns {Promise<object>} 新的状态快照
+   */
+  async setBotEnabled(botId, enabled) {
+    if (this.#closed) throw new Error('QQ controller is closed');
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean');
+    const config = this.#configStore.get(botId);
+    if (!config) throw new Error('Unknown QQ bot');
+    await this.#withBotTransition(botId, async () => {
+      if (this.#closed) throw new Error('QQ controller is closed');
+      const nextConfig = { ...config };
+      // 显式写 true/false：部分渠道的 store 会与已存记录合并，删键会被旧的
+      // enabled:false 复活；归一化只把 false 落盘，true 不会写进老配置形状。
+      nextConfig.enabled = enabled;
+      const savedConfig = await atConnectionStage(
+        'account.save',
+        () => this.#configStore.save(nextConfig),
+        'account-config',
+      );
+      if (!enabled) {
+        await this.#stopRuntime(botId);
+        this.#errors.delete(botId);
+      } else {
+        const appSecret = await this.#resolveSecret(savedConfig.secretRef);
+        if (!appSecret) {
+          this.#errors.set(botId, safeError('missing-secret', t('QQ 机器人凭据缺失，请移除后重新扫码。')));
+        } else {
+          try {
+            await this.#startRuntime(savedConfig, appSecret);
+            this.#errors.delete(botId);
+          } catch (error) {
+            this.#errors.set(botId, this.#failure(error, 'connection-failed', t('QQ 连接未就绪，插件会自动重试。')));
+          }
+        }
+      }
+      this.#touch();
+    });
+    return this.status();
   }
 
   async close() {

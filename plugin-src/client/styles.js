@@ -464,6 +464,29 @@ const CSS = String.raw`
 .dim-panel .dim-botCard .dim-healthDot[data-tone="success"] { background: var(--dsw-alias-state-success-primary, #20a162); box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-state-success-primary, #20a162) 14%, transparent); }
 .dim-panel .dim-botCard .dim-healthDot[data-tone="warning"] { background: var(--dsw-alias-state-warn-primary, #d97706); }
 .dim-panel .dim-botCard .dim-healthDot[data-tone="error"] { background: var(--dsw-alias-state-error-primary, #d54941); }
+/* Single-bot enable/disable switch (bot-enabled): lives next to the header status dot. */
+.dim-panel .dim-botCard .dim-healthDot[data-tone="disabled"] { background: #c2c7cf; box-shadow: none; }
+.dim-panel .dim-botEnabled { position: relative; flex: none; display: inline-flex; align-items: center; gap: 6px; }
+.dim-panel .dim-botEnabledLabel { color: var(--dsw-alias-label-secondary, #646a73); font: inherit; font-size: 12px; line-height: normal; white-space: nowrap; }
+.dim-botEnabled[data-enabled="false"] .dim-botEnabledLabel { color: var(--dsw-alias-label-tertiary, #8f959e); }
+.dim-panel .dim-enabledSwitch { position: relative; width: 34px; height: 20px; flex: none; padding: 0; border: 0; border-radius: 10px; background: #c9ced6; cursor: pointer; transition: background .15s ease; }
+.dim-panel .dim-enabledSwitch[aria-checked="true"] { background: var(--dsw-alias-state-success-primary, #20a162); }
+.dim-panel .dim-enabledSwitch:hover { filter: brightness(.96); }
+.dim-panel .dim-enabledSwitch:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary, #3370ff); outline-offset: 2px; }
+.dim-panel .dim-enabledSwitch:disabled { opacity: .45; cursor: not-allowed; }
+.dim-panel .dim-enabledSwitchThumb { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgb(31 35 41 / 24%); transition: transform .15s ease; }
+.dim-panel .dim-enabledSwitch[aria-checked="true"] .dim-enabledSwitchThumb { transform: translateX(14px); }
+/* A deliberate disable is not a fault: desaturate instead of using the warning color. */
+.dim-panel .dim-botCard[data-enabled="false"] .dim-botCardBody { filter: saturate(.55); }
+.dim-panel .dim-botEnabledConfirm { position: absolute; top: calc(100% + 8px); right: 0; z-index: 30; width: 248px; padding: 11px 12px; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 9px; background: var(--dsw-alias-bg-layer-3, #fff); box-shadow: 0 12px 30px rgb(31 35 41 / 18%); text-align: left; }
+.dim-panel .dim-botEnabledConfirm strong { display: block; color: var(--dsw-alias-label-primary, #1f2329); font-size: 12px; line-height: 18px; }
+.dim-panel .dim-botEnabledConfirm p { margin: 5px 0 0; color: var(--dsw-alias-label-secondary, #646a73); font-size: 11px; line-height: 16px; white-space: normal; }
+.dim-panel .dim-botEnabledConfirmActions { display: flex; justify-content: flex-end; gap: 7px; margin-top: 10px; }
+.dim-panel .dim-botEnabledCancel, .dim-panel .dim-botEnabledDanger { min-height: 28px; padding: 0 10px; border: 1px solid var(--dsw-alias-border-l2, #dfe1e5); border-radius: 7px; background: transparent; color: var(--dsw-alias-label-primary, #1f2329); font: inherit; font-size: 12px; cursor: pointer; }
+.dim-panel .dim-botEnabledCancel:hover { background: var(--dsw-alias-interactive-bg-hover, #eef0f3); }
+.dim-panel .dim-botEnabledDanger { border-color: var(--dsw-alias-state-error-primary, #d54941); color: #fff; background: var(--dsw-alias-state-error-primary, #d54941); }
+.dim-panel .dim-botEnabledDanger:hover { filter: brightness(.94); }
+
 .dim-botSettingsAction { position: relative; flex: none; display: inline-flex; }
 .dim-botSettingsButton { min-height: 32px; display: inline-flex; align-items: center; gap: 6px; padding: 0 6px; border: 0; border-radius: 8px; color: var(--dsw-alias-state-business-primary, #3370ff); background: transparent; font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer; transition: color .15s ease, background .15s ease; }
 .dim-botSettingsButton:hover { color: var(--dsw-alias-label-primary, #1f2329); background: var(--dsw-alias-interactive-bg-hover, #eef0f3); }

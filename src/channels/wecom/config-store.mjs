@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { t } from '../shared/i18n.mjs';
+import { enabledConfigFields } from '../shared/bot-enabled.mjs';
 
 const EMPTY_DOCUMENT = Object.freeze({ version: 1, bots: Object.freeze([]) });
 
@@ -51,6 +52,8 @@ function normalizeBot(value) {
     secretRef,
     createdAt: cleanString(value.createdAt) ?? new Date().toISOString(),
     connectedAt: cleanString(value.connectedAt),
+    // 单机器人启停：只有显式停用才落盘，缺省不写键。
+    ...enabledConfigFields(value),
   });
 }
 

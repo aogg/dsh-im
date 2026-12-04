@@ -5,6 +5,7 @@ import { dirname } from 'node:path';
 import { normalizeWeixinApiBaseUrl } from './weixin-api.mjs';
 import { t } from '../shared/i18n.mjs';
 import { configValidationError, withConfigResource } from '../shared/config-read-error.mjs';
+import { enabledConfigFields } from '../shared/bot-enabled.mjs';
 
 const EMPTY_DOCUMENT = Object.freeze({ version: 1, accounts: Object.freeze([]) });
 
@@ -65,6 +66,8 @@ function normalizeAccount(value, invalid = () => null) {
     baseUrl,
     createdAt: cleanString(value.createdAt) ?? new Date().toISOString(),
     connectedAt: cleanString(value.connectedAt),
+    // 单机器人启停：只有显式停用才落盘，缺省不写键。
+    ...enabledConfigFields(value),
   });
 }
 

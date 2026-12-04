@@ -1,5 +1,9 @@
 // English translations (shared-a area). Keys are exact Chinese literals passed to t().
 export default {
+  // 单机器人启停（bot-enabled）：停用态与绕过开关的拒绝文案。
+  '已停用': 'Disabled',
+  '机器人已停用，请先启用。': 'This bot is disabled. Enable it first.',
+  'Matrix 机器人已全部停用。': 'All Matrix bots are disabled.',
   '请发送你的问题。': 'Please send your question.',
   '会话目录未生效：无法创建目录（权限或磁盘空间不足）；本次仍在原工作区运行。':
     'Conversation directory isolation did not take effect: the directory could not be created. This session will use the original workspace.',

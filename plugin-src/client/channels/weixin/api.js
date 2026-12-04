@@ -24,6 +24,8 @@ export const WEIXIN_ENDPOINTS = Object.freeze({
   setBusyMessageMode: 'bot.message-mode.set',
   setAccessPolicy: 'bot.access-policy.set',
   setAlias: 'bot.alias.set',
+  // 单机器人启停：宿主在 startup.mjs 统一拦截这个端点。
+  setEnabled: 'bot.enabled.set',
 });
 
 const ACCOUNT_STATES = new Set(['connected', 'connecting', 'offline', 'error']);
@@ -146,12 +148,15 @@ export function normalizeProvisioning(value) {
 
 function normalizeBot(value) {
   if (!isRecord(value) || !string(value.botId) || !isRecord(value.bot)) return null;
+  // 缺字段等于启用；只有显式 false 才是停用。
+  const enabled = value.enabled !== false;
   const state = ACCOUNT_STATES.has(value.state) ? value.state : 'error';
   const connected = value.connected === true;
   return {
     botId: string(value.botId),
-    state: connected ? 'connected' : state,
-    connected,
+    enabled,
+    state: !enabled ? 'disabled' : connected ? 'connected' : state,
+    connected: enabled && connected,
     configured: value.configured === true,
     workspace: string(value.workspace).slice(0, 4_096),
     workspaceSwitchAllowed: value.workspaceSwitchAllowed !== false,
@@ -188,14 +193,18 @@ export function normalizeSnapshot(value) {
     throw invalidResponse();
   }
   const bots = value.bots.map(normalizeBot).filter(Boolean);
+  // 计数口径只算启用中的机器人：停用一台不能显示成「0 / N 在线」告警。
+  const enabledBots = bots.filter((bot) => bot.enabled);
   return {
     schemaVersion: Number(value.schemaVersion) || 1,
     revision: Number(value.revision) || 0,
     state: string(value.state, 'offline'),
     bots,
     totals: {
-      configured: bots.length,
-      connected: bots.filter((bot) => bot.connected).length,
+      configured: enabledBots.length,
+      connected: enabledBots.filter((bot) => bot.connected).length,
+      // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+      ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
     },
     provisioning: value.provisioning ? normalizeProvisioning(value.provisioning) : null,
     testMessage: normalizeTestMessage(value.testMessage),

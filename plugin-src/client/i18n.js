@@ -1458,6 +1458,16 @@ const EN = Object.freeze({
   '否': 'No',
   '无参数': 'No parameters',
   '可选值：{values}': 'Values: {values}',
+  // 单机器人启停开关（bot-enabled）：开关、停用确认与停用态文案。
+  '停用': 'Disable',
+  '已停用': 'Disabled',
+  '停用这台机器人？': 'Disable this bot?',
+  '停用后这台机器人将收不到新消息，正在进行的回答会中断；凭据、配置和会话都会保留。':
+    'Disabled bots receive no new messages and any answer in progress is interrupted. Credentials, configuration, and sessions are kept.',
+  '保留启用': 'Keep enabled',
+  '确认停用': 'Disable bot',
+  '已启用': 'Enabled',
+  '操作失败，请稍后重试。': 'The operation failed. Try again later.',
 });
 
 export const en = EN;

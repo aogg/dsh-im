@@ -4,6 +4,44 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.53] - 2026-12-04
+
+### Added / 新增
+
+- **单机器人启用/停用开关**：13 个能收发消息的渠道（飞书、微信个人号、钉钉、企业微信、企业微信应用、QQ、Slack、Telegram、Discord、WhatsApp、iMessage、邮箱、Matrix）的机器人卡片都带一个开关，默认启用；AI Office 没有机器人概念，不适用。停用只停本机连接，不删除凭据、配置、会话和平台侧机器人，同渠道其他机器人不受影响。
+  - 字段落在各渠道 `config.json` 的机器人记录上（`bots[].enabled`，微信个人号为 `accounts[].enabled`，见下面的「English」段）；只有显式停用才落盘 `enabled: false`，缺字段等于启用，旧配置升级后形状不变、无需迁移。
+  - 停用需二次确认（卡片内就地 `alertdialog`，文案说明「收不到新消息 + 进行中的回答会中断 + 凭据和会话保留」）；启用不需要确认。停用态状态点变灰、卡片降低饱和度、文案「已停用」，「检查连接 / 重试连接」「补全权限」置灰，「移除接入」保持可用。
+  - 切换顺序固定为「先落盘、再停连接」：停连接失败时配置已是停用，下一轮建连会跳过它，最终一致；保存失败则文件没变，界面按返回值回滚并显示原因。
+  - 新增管理端点 `bot.enabled.set`（`{ botId, enabled }`），由宿主 `plugin-src/host/channels/shared/startup.mjs` 统一拦截并返回渠道自己的 `connection.status`，界面用返回值立即渲染，不新增轮询。
+
+### Behaviour change / 行为变更
+
+- **建连与重连只针对启用的机器人**：各渠道控制器的 `initialize` 跳过停用机器人，并把「配置已停用但运行期仍有连接」的漂移主动停掉；`totals.configured` 改为只统计启用中的机器人，新增可选 `totals.disabled`；连接看护因此不会因为「停用一台」而永远认为少连一台、进入无限重试。
+- **启动探测口径拆分**：`configured` 改为「配置文件里有没有机器人记录」，`botCount` 只算可建连数量，新增 `disabledCount`。全部停用的渠道照常创建 production，控制器不建任何连接，界面即时可读，重新启用不依赖懒加载；启动日志不再把停用写成「机器人数量 0」。
+- **客户端计数同步**：共享卡片的 6 个渠道（Telegram、Discord、Slack、iMessage、邮箱、Matrix）与 7 个自建卡片渠道的「已连接 / 已配置」都只算启用的机器人，全部停用时显示「0 / 0 在线」，不出现告警色。「停用的机器人仍出现在投递目标选择里；实际发送时按 `bot-not-connected` 失败」，与方案文档一致。
+- **运行期残留与设置保存**：停用期间改机器人设置（含别名、工作区、模型等）不会把它重新连起来；`reconnectBot` 对停用机器人返回 `bot-disabled`。Telegram 与邮箱的配置存储会与已存记录合并，启用时显式写 `enabled: true`，避免旧的 `enabled: false` 被合并复活。
+
+### Tests / 测试
+
+- 新增 `test/channels/shared/bot-enabled.test.mjs`：配置归一化保留显式停用且缺省不补键（Telegram + 飞书）、控制器只给启用的机器人建连且 `totals` 不误报、停用机器人不能经 `reconnectBot` 绕过开关、全部停用的渠道仍判为已配置（`botCount=0 / disabledCount=N`）、客户端快照保留停用态且不计入在线/已配置。
+- 更新既有断言：钉钉客户端端点表新增 `setEnabled`；WhatsApp 连接检查失败文案改为按操作区分；卡片折叠按钮测试改为按 `aria-label` 精确定位（卡片头部新增了开关按钮）。
+- 全量回归：`npm run build` 通过；`npm test` 5779 条，5777 通过、0 失败、2 跳过。**未做 e2e**（不启渠道、不连真实 IM、不下载浏览器），验收按方案文档第 7 节人工核对。
+
+### Docs / 文档
+
+- `README.md` / `README.en.md`：删除「不使用启用/停用开关」，拆成「渠道本身没有总开关」与「每台机器人各有开关、停用不影响同渠道其他机器人」两句。
+- `docs/client-integration.md`：补充「停用的机器人仍算已保存的渠道，停用不会让侧边栏入口重新出现」。
+- `docs/方案/机器人启停开关方案.md`：状态改为「已实现（v5.8.53）」，新增 §10 实现记录、与原判断的差异（别名实际存在 `workspaces.json`，真实风险是 Telegram/邮箱 store 的合并语义）和验证记录。
+- `package.json` 版本 5.8.52 → 5.8.53；`lib/` 产物由本次构建重新生成。
+
+### English
+
+- **Per-bot enable/disable switch** for the 13 message channels that own bots (Feishu, Weixin, DingTalk, WeCom, WeCom App, QQ, Slack, Telegram, Discord, WhatsApp, iMessage, email, Matrix). Every bot card has a switch next to its status dot, enabled by default; AI Office has device authorization rather than bots, so it is not applicable.
+- Disabling keeps credentials, configuration, sessions, and the platform-side bot intact and affects only the local connection; other bots in the same channel keep working. Disabling asks for an in-card confirmation (alertdialog); enabling does not. The disabled visual is a grey status dot, a desaturated card, and the label "已停用"; reconnect and permission-repair actions are disabled while remove stays available.
+- The persisted field is `config.json` → `bots[].enabled` (`accounts[].enabled` for Weixin). Only an explicit `false` is written, so old configs need no migration and keep their shape. The new `bot.enabled.set` RPC is intercepted once by the host startup dispatch, returns the channel's own `connection.status`, and drives the UI from the returned snapshot without polling.
+- Connection counting now covers enabled bots only (`totals.configured`, optional `totals.disabled`), the startup probe separates "has bot records" from "can connect", and every client card count excludes disabled bots. Reconnect refuses a disabled bot, and saving settings on a disabled bot never reconnects it.
+- Tests: new `test/channels/shared/bot-enabled.test.mjs`; `npm run build` passes and `npm test` reports 5779 tests, 5777 passing, 0 failing, 2 skipped. No e2e was run.
+
 ## [5.8.52] - 2026-11-28
 
 ### Behaviour change / 行为变更（**显式反向变更，请先读这段**）

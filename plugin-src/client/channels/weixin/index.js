@@ -32,6 +32,7 @@ import {
 } from '../../model-setting.js';
 import { useWorkspaceSnapshotFence } from '../../workspace-snapshot-fence.js';
 import {
+  BotEnabledControl,
   BotSettingsButton,
   BotStatusMeta,
   ChannelListHeading,
@@ -61,7 +62,8 @@ function Heading({ totals, adding, busy, onAdd, addButtonRef }) {
         ref: addButtonRef,
         'aria-label': '扫码接入微信机器人',
       }, h(QrActionIcon), adding ? '正在接入' : '扫码接入机器人'),
-      totals.configured > 0
+      // 全部停用时 configured 是 0，但机器人记录还在：徽标仍要显示「0 / 0 在线」。
+      totals.configured > 0 || (totals.disabled ?? 0) > 0
         ? h('div', { className: 'dxw-badge dim-onlineBadge' },
             h('span', null, localizeTemplate('{connected} / {configured} 在线', { connected: totals.connected, configured: totals.configured })))
         : null,
@@ -223,11 +225,13 @@ export function AccountCard({
   onRequestRemove,
   onConfirmRemove,
   onCancelRemove,
+  onEnabledToggle,
 }) {
+  const enabled = account.enabled !== false;
   const state = busy === 'reconnect' ? 'connecting' : account.state;
-  const tone = account.connected ? 'success' : state === 'error' ? 'error' : 'warning';
-  const summary = account.error?.message ?? (account.connected ? null : account.health.summary);
-  return h('article', { className: 'dxw-card dim-botCard', tabIndex: -1, 'data-bot-id': account.botId },
+  const tone = !enabled ? 'disabled' : account.connected ? 'success' : state === 'error' ? 'error' : 'warning';
+  const summary = !enabled ? null : (account.error?.message ?? (account.connected ? null : account.health.summary));
+  return h('article', { className: 'dxw-card dim-botCard', tabIndex: -1, 'data-bot-id': account.botId, 'data-enabled': enabled ? 'true' : 'false' },
     h('div', { className: 'dxw-cardBody dim-botCardBody' },
       h(CollapsibleAccountSection, {
         settings: h(BotSettingsButton, {
@@ -249,11 +253,17 @@ export function AccountCard({
             onClick: (event) => { event.stopPropagation(); },
             onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); },
           },
+          h(BotEnabledControl, {
+            enabled,
+            busy: Boolean(busy),
+            removing,
+            onToggle: onEnabledToggle,
+          }),
           h(BotStatusMeta, {
             className: 'dxw-health',
             dotClassName: 'dxw-dot',
             tone,
-            stateLabel: account.connected ? '运行正常' : state === 'connecting' ? '正在连接' : '连接未就绪',
+            stateLabel: !enabled ? '已停用' : account.connected ? '运行正常' : state === 'connecting' ? '正在连接' : '连接未就绪',
             lastCheckedAt: account.health.lastCheckedAt,
             formatCheckedTime: checkedTime,
           }),
@@ -285,7 +295,7 @@ export function AccountCard({
       h('div', { className: 'dxw-accountFooter dim-cardFooter' },
         h('div', { className: 'dim-cardFooterLayout' },
           h('div', { className: 'dxw-actions dim-cardActions' },
-            h(Button, { className: 'dim-cardAction', onClick: onReconnect, disabled: Boolean(busy) },
+            h(Button, { className: 'dim-cardAction', onClick: onReconnect, disabled: Boolean(busy) || !enabled },
               busy === 'reconnect' ? '检查中…' : account.connected ? '检查连接' : '重试连接'),
             h(Button, { className: 'dim-cardAction', kind: 'danger', onClick: onRequestRemove, disabled: Boolean(busy) }, '移除接入')),
           account.error ? h(WeixinConnectionError, { error: account.error })
@@ -325,6 +335,7 @@ function AccountList(props) {
         feedback: props.feedbackByBot[account.botId],
         removing: props.removeTarget === account.botId,
         onReconnect: () => props.onReconnect(account),
+        onEnabledToggle: (next) => props.onEnabledToggle?.(account, next),
         onWorkspaceSave: (workspace) => props.onWorkspaceSave(account, workspace),
         onAliasSave: (alias) => props.onAliasSave(account, alias),
         onModelSave: (model) => props.onModelSave(account, model),
@@ -686,6 +697,21 @@ export function WeixinSettingsTab({ rpcCall }) {
     }
   }, [invoke, loadStatus, setBotBusy, workspaceFence]);
 
+  const setEnabled = React.useCallback(async (account, enabled) => {
+    try {
+      // saveBotSetting 会把失败原因写进卡片反馈位并抛出，这里只补成功提示。
+      await saveBotSetting(account, enabled ? 'enable' : 'disable', WEIXIN_ENDPOINTS.setEnabled, { enabled });
+      const feedback = enabled ? '已启用' : '已停用';
+      if (mountedRef.current) {
+        setFeedbackByBot((current) => ({ ...current, [account.botId]: feedback }));
+      }
+      announce(feedback);
+    } catch (error) {
+      // 失败原因已由 saveBotSetting 写进卡片；这里补一条读屏提示。
+      announce(presentError(error).message);
+    }
+  }, [announce, saveBotSetting]);
+
   const remove = React.useCallback(async (account) => {
     const snapshotVersion = workspaceFence.beginMutation();
     setBotBusy(account.botId, 'delete');
@@ -782,6 +808,7 @@ export function WeixinSettingsTab({ rpcCall }) {
                   feedbackByBot,
                   removeTarget,
                   onReconnect: (account) => void reconnect(account),
+                  onEnabledToggle: (account, next) => void setEnabled(account, next),
                   onWorkspaceSave: saveWorkspace,
                   onAliasSave: (account, alias) => saveBotSetting(
                     account, 'alias', WEIXIN_ENDPOINTS.setAlias, { alias },

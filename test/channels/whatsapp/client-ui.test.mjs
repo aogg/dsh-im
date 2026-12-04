@@ -83,7 +83,7 @@ test('WhatsApp connection check requests a test message from the existing reconn
   ), 'utf8');
   assert.match(source, /WHATSAPP_ENDPOINTS\.reconnectBot,[\s\S]*\{ botId: account\.botId, sendTest: true \}/);
   assert.doesNotMatch(source, /WHATSAPP_ENDPOINTS\.setAccessPolicy/);
-  assert.match(source, /\[account\.botId\]: '连接检查失败，请稍后重试。'/);
+  assert.match(source, /\[account\.botId\]: operation === 'reconnect' \? '连接检查失败，请稍后重试。'/);
   assert.doesNotMatch(source, /连接检查失败：\$\{presentError\(error\)\.message\}/);
 });
 

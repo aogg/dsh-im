@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { isMatrixRoomId, isMatrixUserId, validateMatrixHomeserver } from './matrix-api.mjs';
+import { enabledConfigFields } from '../shared/bot-enabled.mjs';
 
 const EMPTY_DOCUMENT = Object.freeze({ version: 1, bots: Object.freeze([]) });
 const BOT_ID_PATTERN = /^matrix_[a-f0-9]{24}$/;
@@ -219,7 +220,7 @@ export class MatrixConfigStore {
       || ambientBurstGapMs === null || ambientRecentWindowMs === null || ambientRecentCount === null
       || visibleContextWindowMs === null || visibleContextLimit === null || visibleContextChars === null
       || coalesceWindowMs === null || autoSteerLimit === null) return null;
-    for (const key of ['requireMention', 'processNotices', 'allowRoomMentions', 'reactions', 'roomContextEnabled',
+    for (const key of ['enabled', 'requireMention', 'processNotices', 'allowRoomMentions', 'reactions', 'roomContextEnabled',
       'rootContextOnceEnabled', 'replyContextEnabled', 'ambientContextEnabled',
       'visibleContextEnabled', 'autoSteerSameSender']) {
       if (value?.[key] !== undefined && typeof value[key] !== 'boolean') return null;
@@ -236,6 +237,8 @@ export class MatrixConfigStore {
       username: cleanString(value.username),
       createdAt: cleanString(value.createdAt) ?? new Date().toISOString(),
       connectedAt: cleanString(value.connectedAt),
+      // 单机器人启停：只有显式停用才落盘，缺省不写键。
+      ...enabledConfigFields(value),
       ...(e2eeMode !== 'optional' ? { e2eeMode } : {}),
       ...(autoJoinInvites !== 'authorized' ? { autoJoinInvites } : {}),
       ...(typeof value.requireMention === 'boolean' ? { requireMention: value.requireMention } : {}),

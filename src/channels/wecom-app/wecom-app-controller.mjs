@@ -1,4 +1,5 @@
 import { extractConnectionEvidence, atConnectionStage, createConnectionDiagnostics } from '../shared/connection-error.mjs';
+import { isBotDisabled } from '../shared/bot-enabled.mjs';
 import {
   deriveWecomAppIdentity,
   generateCallbackSecret,
@@ -88,6 +89,11 @@ export class WecomAppController {
     if (this.#closed) return this.status();
     for (const config of this.#configStore.list()) {
       await this.#withBotTransition(config.botId, async () => {
+        // 停用的机器人不建连；运行期残留连接主动停掉（状态漂移兜底）。
+        if (isBotDisabled(config)) {
+          if (this.#runtimes.has(config.botId)) await this.#stopRuntime(config.botId);
+          return;
+        }
         if (this.#runtimes.has(config.botId)) return;
         try {
           const secrets = await this.#resolveSecrets(config);
@@ -181,6 +187,12 @@ export class WecomAppController {
   async updateAppSettings(botId, { apiBaseUrl, callbackBaseUrl, streamEnabled } = {}) {
     const config = this.#configStore.get(botId);
     if (!config) throw new Error('Unknown Enterprise WeChat app bot');
+    // 停用中的机器人不允许被重连接口绕过开关拉起来。
+    if (isBotDisabled(config)) {
+      const error = new Error(t('机器人已停用，请先启用。'));
+      error.code = 'bot-disabled';
+      throw error;
+    }
     await this.#withBotTransition(botId, async () => {
       const previous = await this.#resolveSecrets(config);
       const patch = {};
@@ -205,8 +217,9 @@ export class WecomAppController {
       if (streamEnabled !== undefined && runtime && typeof runtime.setStreamEnabled === 'function') {
         runtime.setStreamEnabled(patch.streamEnabled);
       }
-      if (apiBaseUrl !== undefined) {
+      if (apiBaseUrl !== undefined && !isBotDisabled(updated)) {
         // The API client bakes in the base URL; restart to pick up the change.
+        // 停用的机器人不重启（配置已保存，启用时按新地址建连）。
         const secrets = await this.#resolveSecrets(updated);
         if (secrets) {
           try {
@@ -338,10 +351,11 @@ export class WecomAppController {
   status() {
     const bots = this.#configStore.list().map((config) => {
       const runtimeStatus = this.#runtimes.get(config.botId)?.status ?? null;
-      const connected = runtimeStatus?.ready === true
+      const enabled = !isBotDisabled(config);
+      const connected = enabled && runtimeStatus?.ready === true
         && runtimeStatus.wecomAppConnectionState === 'connected'
         && runtimeStatus.harnessReachable === true;
-      const state = connected ? 'connected'
+      const state = !enabled ? 'disabled' : connected ? 'connected'
         : runtimeStatus?.wecomAppConnectionState === 'connecting' ? 'connecting'
           : this.#errors.has(config.botId) || runtimeStatus?.wecomAppConnectionState === 'failed'
             ? 'error' : 'offline';
@@ -350,6 +364,7 @@ export class WecomAppController {
         : null;
       return {
         botId: config.botId,
+        enabled,
         state,
         connected,
         configured: true,
@@ -363,8 +378,8 @@ export class WecomAppController {
           callbackUrl,
         },
         health: {
-          status: connected ? 'healthy' : state === 'error' ? 'error' : 'offline',
-          summary: connected ? t('企业微信应用回调通道就绪')
+          status: !enabled ? 'offline' : connected ? 'healthy' : state === 'error' ? 'error' : 'offline',
+          summary: !enabled ? t('已停用') : connected ? t('企业微信应用回调通道就绪')
             : state === 'error' ? t('企业微信应用连接未就绪，插件会自动重试') : t('企业微信应用当前离线'),
           lastCheckedAt: runtimeStatus?.lastCheckedAt ?? null,
           lastConnectedAt: runtimeStatus?.lastConnectedAt ?? null,
@@ -377,16 +392,72 @@ export class WecomAppController {
         error: structuredClone(runtimeStatus?.error ?? this.#errors.get(config.botId) ?? null),
       };
     });
-    const connectedCount = bots.filter((bot) => bot.connected).length;
+    // 看护按「已连接数 < 已配置数」重试，所以 configured 只统计启用中的机器人。
+    const enabledBots = bots.filter((bot) => bot.enabled);
+    const connectedCount = enabledBots.filter((bot) => bot.connected).length;
     return {
       schemaVersion: 1,
       revision: this.#revision,
       state: bots.length === 0 ? 'disconnected'
-        : connectedCount === bots.length ? 'connected'
-          : connectedCount > 0 ? 'degraded' : 'offline',
+        : enabledBots.length === 0 ? 'offline'
+          : connectedCount === enabledBots.length ? 'connected'
+            : connectedCount > 0 ? 'degraded' : 'offline',
       bots,
-      totals: { configured: bots.length, connected: connectedCount },
+      totals: {
+        configured: enabledBots.length,
+        connected: connectedCount,
+        // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+        ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
+      },
     };
+  }
+
+  /**
+   * 启用或停用一台机器人。
+   *
+   * 顺序固定为「先落盘、再停连接」：即使停连接失败，配置已是停用，下一轮
+   * initialize 会跳过它，最终一致；反过来会留下「连接已断但配置仍启用」的
+   * 中间态，用户看到开关自己跳回去。
+   * 停用时企业微信应用的回调地址随运行时一起注销，启用时重新注册。
+   * @param {string} botId 机器人 ID
+   * @param {boolean} enabled true=启用 false=停用
+   * @returns {Promise<object>} 新的状态快照
+   */
+  async setBotEnabled(botId, enabled) {
+    if (this.#closed) throw new Error('Enterprise WeChat app controller is closed');
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean');
+    const config = this.#configStore.get(botId);
+    if (!config) throw new Error('Unknown Enterprise WeChat app bot');
+    await this.#withBotTransition(botId, async () => {
+      if (this.#closed) throw new Error('Enterprise WeChat app controller is closed');
+      const nextConfig = { ...config };
+      // 显式写 true/false：部分渠道的 store 会与已存记录合并，删键会被旧的
+      // enabled:false 复活；归一化只把 false 落盘，true 不会写进老配置形状。
+      nextConfig.enabled = enabled;
+      const savedConfig = await atConnectionStage(
+        'account.save',
+        () => this.#configStore.save(nextConfig),
+        'account-config',
+      );
+      if (!enabled) {
+        await this.#stopRuntime(botId);
+        this.#errors.delete(botId);
+      } else {
+        const secrets = await this.#resolveSecrets(savedConfig);
+        if (!secrets) {
+          this.#errors.set(botId, safeError('missing-credentials', t('企业微信应用凭据缺失，请重新绑定。')));
+        } else {
+          try {
+            await this.#startRuntime(savedConfig, secrets);
+            this.#errors.delete(botId);
+          } catch (error) {
+            this.#errors.set(botId, this.#failure(error, 'connection-failed', t('企业微信应用连接未就绪，插件会自动重试。')));
+          }
+        }
+      }
+      this.#touch();
+    });
+    return this.status();
   }
 
   async close() {

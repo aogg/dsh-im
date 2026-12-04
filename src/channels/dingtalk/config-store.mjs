@@ -3,9 +3,12 @@ import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
 import { t } from '../shared/i18n.mjs';
+import { enabledConfigFields } from '../shared/bot-enabled.mjs';
 
 const EMPTY_DOCUMENT = Object.freeze({ version: 1, bots: Object.freeze([]) });
-const STORED_BOT_KEYS = new Set(['clientId', 'secretRef', 'approvedSenders']);
+// 落盘白名单：`enabled` 必须在这里，否则带停用标记的配置下次加载会被判成
+// 「invalid bot data」而整份配置失效（不是静默丢字段，是直接拒绝加载）。
+const STORED_BOT_KEYS = new Set(['clientId', 'secretRef', 'approvedSenders', 'enabled']);
 
 function cleanString(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : null;
@@ -121,6 +124,8 @@ function normalizeBot(value, { stored = false } = {}) {
     clientId,
     secretRef,
     approvedSenders,
+    // 单机器人启停：只有显式停用才落盘，缺省不写键。
+    ...enabledConfigFields(value),
   });
 }
 
@@ -148,6 +153,8 @@ function storedDocument(document) {
     bots: document.bots.map((bot) => ({
       clientId: bot.clientId,
       secretRef: bot.secretRef,
+      // 只回显显式停用，启用态不补写这个键。
+      ...enabledConfigFields(bot),
       approvedSenders: bot.approvedSenders.map((sender) => ({
         senderKey: sender.senderKey,
         staffId: sender.staffId,

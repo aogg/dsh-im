@@ -20,6 +20,7 @@ import {
 } from '../../model-setting.js';
 import { useWorkspaceSnapshotFence } from '../../workspace-snapshot-fence.js';
 import {
+  BotEnabledControl,
   BotSettingsButton,
   BotStatusMeta,
   ChannelListHeading,
@@ -83,13 +84,14 @@ export function createTokenChannelSettings(definition) {
     accountSettingsEndpoint = null,
   } = definition;
 
-  function AccountCard({ account, busy, testNotice, removing, onReconnect, onWorkspaceSave, onAliasSave, onModelSave, onAgentPresetSave, onContextEnhancementSave, onAccountSettingsSave, onRequestRemove, onConfirmRemove, onCancelRemove, rpcCall, reload }) {
+  function AccountCard({ account, busy, testNotice, removing, onReconnect, onEnabledToggle, onWorkspaceSave, onAliasSave, onModelSave, onAgentPresetSave, onContextEnhancementSave, onAccountSettingsSave, onRequestRemove, onConfirmRemove, onCancelRemove, rpcCall, reload }) {
+    const enabled = account.enabled !== false;
     const state = busy === 'reconnect' ? 'connecting' : account.state;
-    const tone = account.connected ? 'success' : state === 'error' ? 'error' : 'warning';
-    const stateLabel = account.connected ? '运行正常' : state === 'connecting' ? '正在连接' : '连接未就绪';
-    const summary = account.error?.message ?? (account.connected ? null : account.health.summary);
+    const tone = !enabled ? 'disabled' : account.connected ? 'success' : state === 'error' ? 'error' : 'warning';
+    const stateLabel = !enabled ? '已停用' : account.connected ? '运行正常' : state === 'connecting' ? '正在连接' : '连接未就绪';
+    const summary = !enabled ? null : (account.error?.message ?? (account.connected ? null : account.health.summary));
     const identity = account.bot.username ? `@${account.bot.username}` : account.bot.idMasked;
-    return h('article', { className: 'ddt-card dim-botCard', 'data-bot-id': account.botId },
+    return h('article', { className: 'ddt-card dim-botCard', 'data-bot-id': account.botId, 'data-enabled': enabled ? 'true' : 'false' },
       h('div', { className: 'ddt-cardBody dim-botCardBody' },
         h(CollapsibleAccountSection, {
           settings: h(BotSettingsButton, {
@@ -113,6 +115,12 @@ export function createTokenChannelSettings(definition) {
               onClick: (event) => { event.stopPropagation(); },
               onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); },
             },
+              h(BotEnabledControl, {
+                enabled,
+                busy: Boolean(busy),
+                removing,
+                onToggle: onEnabledToggle,
+              }),
               h(BotStatusMeta, {
                 className: 'ddt-health',
                 dotClassName: 'ddt-dot',
@@ -161,7 +169,7 @@ export function createTokenChannelSettings(definition) {
               h(Button, {
                 className: 'dim-cardAction',
                 onClick: onReconnect,
-                disabled: Boolean(busy),
+                disabled: Boolean(busy) || !enabled,
               }, busy === 'reconnect' ? '检查中…' : account.connected ? '检查连接' : '重试连接'),
               h(Button, {
                 className: 'dim-cardAction',
@@ -326,12 +334,21 @@ export function createTokenChannelSettings(definition) {
             [account.botId]: connectionTestNotice(value),
           }));
         }
+        if (mounted.current && (operation === 'enable' || operation === 'disable')) {
+          // 成功：用返回值立刻渲染新状态，再给一条轻提示（不等轮询）。
+          setTestNoticeByBot((current) => ({
+            ...current,
+            [account.botId]: operation === 'enable' ? '已启用' : '已停用',
+          }));
+        }
       } catch (error) {
-        if (operation !== 'reconnect') throw error;
+        if (operation !== 'reconnect' && operation !== 'enable' && operation !== 'disable') throw error;
         if (mounted.current) {
           setTestNoticeByBot((current) => ({
             ...current,
-            [account.botId]: '连接检查失败，请稍后重试。',
+            [account.botId]: operation === 'reconnect'
+              ? '连接检查失败，请稍后重试。'
+              : '操作失败，请稍后重试。',
           }));
         }
       } finally {
@@ -365,6 +382,12 @@ export function createTokenChannelSettings(definition) {
                 'reconnect',
                 endpoints.reconnectBot,
                 { botId: account.botId, sendTest: true },
+              ),
+              onEnabledToggle: (nextEnabled) => void botAction(
+                account,
+                nextEnabled ? 'enable' : 'disable',
+                endpoints.setEnabled,
+                { botId: account.botId, enabled: nextEnabled },
               ),
               onWorkspaceSave: (workspace) => botAction(
                 account,
@@ -436,7 +459,7 @@ export function createTokenChannelSettings(definition) {
             'aria-pressed': credentialOpen,
             'aria-label': credentialAriaLabel,
           }, h(CredentialActionIcon), credentialOpen ? credentialCloseLabel : credentialOpenLabel)),
-        model.totals.configured > 0
+        model.bots.length > 0
           ? h('div', { className: 'ddt-badge dim-onlineBadge' },
               h('span', null, localizeTemplate('{connected} / {configured} 在线', {
                 connected: model.totals.connected,

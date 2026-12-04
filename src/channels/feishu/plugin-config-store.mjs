@@ -6,6 +6,7 @@ import { normalizeFeishuStepPushMode, normalizeFeishuStepCardPanels } from './st
 import { normalizeFeishuVoiceConfig } from './voice-config.mjs';
 import { normalizeSlashPanelConfig } from './slash-command-panel.mjs';
 import { normalizeWorkspaceSwitchScope } from '../shared/workspace-switch-scope.mjs';
+import { enabledConfigFields } from '../shared/bot-enabled.mjs';
 
 export const LEGACY_FEISHU_SECRET_REF = 'DSH_FEISHU_APP_SECRET';
 
@@ -63,6 +64,8 @@ function normalizeBot(value, { legacy = false } = {}) {
       : {}),
     groupMessagePermissionGranted: value.groupMessagePermissionGranted === true,
     deletionPending: value.deletionPending === true,
+    // 单机器人启停：只有显式停用才落盘，缺省不写键（旧配置形状不变）。
+    ...enabledConfigFields(value),
     connectedAt: cleanString(value.connectedAt),
     createdAt: cleanString(value.createdAt) ?? cleanString(value.connectedAt),
   });

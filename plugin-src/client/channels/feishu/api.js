@@ -41,6 +41,8 @@ export const FEISHU_ENDPOINTS = Object.freeze({
   setBusyMessageMode: 'bot.message-mode.set',
   setAccessPolicy: "bot.access-policy.set",
   setAlias: 'bot.alias.set',
+  // 单机器人启停：宿主在 startup.mjs 统一拦截这个端点。
+  setEnabled: 'bot.enabled.set',
   setGroupResponseMode: "bot.group-response-mode.set",
   setMentionTopicReply: "bot.mention-topic-reply.set",
   setStepPush: "bot.step-push.set",
@@ -221,10 +223,13 @@ export function normalizeBotConnection(value, fallbackBotId) {
   const botId = optionalString(value.botId) ?? optionalString(fallbackBotId);
   if (!botId) throw new Error("飞书服务返回的机器人缺少 botId");
   const connected = value.connected === true;
+  // 缺字段等于启用；只有显式 false 才是停用（停用态不复用离线/告警色）。
+  const enabled = value.enabled !== false;
   return {
     botId,
-    state: authoritativeState(value.state, connected),
-    connected,
+    enabled,
+    state: enabled ? authoritativeState(value.state, connected) : 'disabled',
+    connected: enabled && connected,
     configured: value.configured !== false,
     workspace: optionalString(value.workspace)?.slice(0, 4_096) ?? "",
     workspaceSwitchAllowed: value.workspaceSwitchAllowed !== false,
@@ -282,8 +287,11 @@ export function normalizeBotsSnapshot(value) {
     bots.push(bot);
   }
 
-  const configured = bots.filter((bot) => bot.configured).length;
-  const connected = bots.filter((bot) => bot.connected).length;
+  // 计数口径只算启用中的机器人：停用一台不能显示成「0 / N 在线」告警。
+  const enabledBots = bots.filter((bot) => bot.enabled !== false);
+  const configured = enabledBots.filter((bot) => bot.configured).length;
+  const connected = enabledBots.filter((bot) => bot.connected).length;
+  const disabled = bots.length - enabledBots.length;
   const revision = Number.isSafeInteger(value.revision) && value.revision >= 0
     ? value.revision
     : 0;
@@ -296,7 +304,8 @@ export function normalizeBotsSnapshot(value) {
     bots,
     // Derive counts from the authoritative list so stale summary fields never
     // make the UI claim that an unavailable bot is online.
-    totals: { configured, connected },
+    // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+    totals: { configured, connected, ...(disabled > 0 ? { disabled } : {}) },
     provisioning: value.provisioning
       ? normalizeProvisioning(value.provisioning)
       : undefined,

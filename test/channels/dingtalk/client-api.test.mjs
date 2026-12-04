@@ -30,6 +30,7 @@ test('client exposes the fixed DingTalk RPC channel and endpoint names', () => {
     setBusyMessageMode: 'bot.message-mode.set',
     setAccessPolicy: 'bot.access-policy.set',
     setAlias: 'bot.alias.set',
+    setEnabled: 'bot.enabled.set',
   });
 });
 

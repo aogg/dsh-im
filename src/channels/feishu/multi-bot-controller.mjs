@@ -1,5 +1,6 @@
 import { ExclusiveInboundConsumers, normalizeExternalText } from './external-consumer.mjs';
 import { atConnectionStage, createConnectionDiagnostics } from '../shared/connection-error.mjs';
+import { isBotDisabled } from '../shared/bot-enabled.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { connectionTestMessage } from '../shared/connection-test.mjs';
 import { publicMessageFailure } from '../shared/message-failure.mjs';
@@ -200,6 +201,17 @@ export class MultiBotDshFeishuController {
     const bots = this.#configStore.list();
     let attempted = false;
     await Promise.allSettled(bots.map((config) => this.#withBotTransition(config.id, async () => {
+      // 停用的机器人不建连；运行期残留的连接主动停掉（状态漂移兜底）。
+      if (isBotDisabled(config)) {
+        if (this.#runtimes.has(config.id)) {
+          await this.#stopRuntime(config.id).catch((error) => {
+            this.#diagnostics.report(error, {
+              operation: 'bot.initialize', stage: 'connection.stop', botId: config.id, warning: true,
+            });
+          });
+        }
+        return;
+      }
       const current = connectionStatus(this.#runtimes.get(config.id));
       if (isConnected(current)
         || current.feishuLongConnectionState === 'connecting'
@@ -521,6 +533,12 @@ export class MultiBotDshFeishuController {
     this.#assertOpen();
     return this.#withBotTransition(botId, async () => {
       const config = this.#requireBot(botId);
+      // 停用中的机器人不允许被重连接口绕过开关拉起来。
+      if (isBotDisabled(config)) {
+        const error = new Error('机器人已停用，请先启用。');
+        error.code = 'bot-disabled';
+        throw error;
+      }
       if (config.deletionPending) {
         this.#botErrors.set(botId, {
           code: 'deletion_pending',
@@ -782,6 +800,59 @@ export class MultiBotDshFeishuController {
     });
   }
 
+  /**
+   * 启用或停用一台飞书机器人。
+   *
+   * 顺序固定为「先落盘、再停连接」：即使停连接失败，配置已是停用，下一轮
+   * initialize 会跳过它，最终一致；反过来会留下「连接已断但配置仍启用」的
+   * 中间态，用户看到开关自己跳回去。
+   * 开关不进入连接指纹（enabled 不改变账号身份与凭据），因此不会中止正在进行的
+   * 「补全权限」流程；该流程结束后的重启按当前 enabled 判定。
+   * @param {string} botId 机器人 ID
+   * @param {boolean} enabled true=启用 false=停用
+   * @returns {Promise<object>} 新的状态快照
+   */
+  async setBotEnabled(botId, enabled) {
+    this.#assertOpen();
+    if (typeof enabled !== 'boolean') throw new TypeError('Invalid Feishu bot enabled flag');
+    return this.#serializeConfig(() => this.#withBotTransition(botId, async () => {
+      const config = this.#requireBot(botId);
+      const nextConfig = { ...config };
+      // 显式写 true/false：部分渠道的 store 会与已存记录合并，删键会被旧的
+      // enabled:false 复活；归一化只把 false 落盘，true 不会写进老配置形状。
+      nextConfig.enabled = enabled;
+      const saved = await this.#configStore.saveBot(nextConfig);
+      if (!enabled) {
+        await this.#stopRuntime(botId).catch((error) => {
+          this.#diagnostics.report(error, {
+            operation: 'bot.disable', stage: 'connection.stop', botId, warning: true,
+          });
+        });
+        this.#botErrors.delete(botId);
+      } else {
+        const resolved = await atConnectionStage('credential.read', () => this.#credentials.resolve(saved.secretRef), 'credential-store');
+        if (!resolved?.value) {
+          this.#botErrors.set(botId, {
+            code: 'missing_credentials',
+            message: '机器人凭据缺失，请删除后重新扫码接入。',
+          });
+        } else {
+          try {
+            await this.#startRuntime(saved, resolved.value);
+            this.#botErrors.delete(botId);
+          } catch (error) {
+            this.#botErrors.set(botId, this.#diagnostics.report(error, { reuse: true, botId, stage: 'connection.start', publicError: {
+              code: 'connection_failed',
+              message: '机器人暂时无法连接飞书，请重试。',
+            } }).publicError);
+          }
+        }
+      }
+      this.#touch();
+      return this.status(botId);
+    }));
+  }
+
   async disconnectBot(botId) {
     this.#assertOpen();
     // An operational pause only: credentials/config remain durable, so the
@@ -959,12 +1030,15 @@ export class MultiBotDshFeishuController {
 
   #status({ registration, selectedBotId } = {}) {
     const bots = this.#configStore.list().map((config) => {
-      const connection = connectionStatus(this.#runtimes.get(config.id));
-      const connected = isConnected(connection);
-      const error = connectionStatus(this.#runtimes.get(config.id)).error ?? this.#botErrors.get(config.id) ?? null;
+      const enabled = !isBotDisabled(config);
+      const connection = connectionStatus(enabled ? this.#runtimes.get(config.id) : null);
+      const connected = enabled && isConnected(connection);
+      const error = !enabled ? null
+        : connectionStatus(this.#runtimes.get(config.id)).error ?? this.#botErrors.get(config.id) ?? null;
       return {
         botId: config.id,
-        phase: botPhase({ connected, error, connection }),
+        enabled,
+        phase: !enabled ? 'disabled' : botPhase({ connected, error, connection }),
         connected,
         configured: true,
         groupResponseMode: normalizeFeishuGroupResponseMode(config.groupResponseMode),
@@ -987,9 +1061,13 @@ export class MultiBotDshFeishuController {
     const registering = ACTIVE_REGISTRATION_STATES.has(registrationSnapshot.state);
     const connecting = registrationSnapshot.state === 'saving';
     const registrationOwnsProjection = Boolean(registration) && (registering || connecting);
+    // 聚合展示优先选一台启用中的机器人：全部停用时没有「当前机器人」，
+    // phase 是 disabled，界面按卡片状态渲染即可。
     const selected = bots.find((bot) => bot.botId === selectedBotId)
-      ?? (registrationOwnsProjection ? null : (bots[0] ?? null));
+      ?? (registrationOwnsProjection ? null : (bots.find((bot) => bot.enabled) ?? bots[0] ?? null));
     const aggregateConnected = bots.some((bot) => bot.connected);
+    // 看护按「已连接数 < 已配置数」重试，所以 configured 只统计启用中的机器人。
+    const enabledBots = bots.filter((bot) => bot.enabled);
     let phase = selected?.phase ?? 'unconfigured';
     if (registering) phase = 'registering';
     else if (connecting) phase = 'connecting';
@@ -1006,8 +1084,10 @@ export class MultiBotDshFeishuController {
       registration: registrationSnapshot,
       bots,
       totals: {
-        configured: bots.length,
-        connected: bots.filter((bot) => bot.connected).length,
+        configured: enabledBots.length,
+        connected: enabledBots.filter((bot) => bot.connected).length,
+        // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+        ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
       },
       anyConnected: aggregateConnected,
     };

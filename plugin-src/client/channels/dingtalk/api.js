@@ -25,6 +25,8 @@ export const DINGTALK_ENDPOINTS = Object.freeze({
   setBusyMessageMode: 'bot.message-mode.set',
   setAccessPolicy: 'bot.access-policy.set',
   setAlias: 'bot.alias.set',
+  // 单机器人启停：宿主在 startup.mjs 统一拦截这个端点。
+  setEnabled: 'bot.enabled.set',
 });
 
 const ACCOUNT_STATES = new Set(['connected', 'connecting', 'offline', 'error']);
@@ -181,12 +183,15 @@ function normalizeBot(value) {
   if (!botId) return undefined;
   const bot = isRecord(value.bot) ? value.bot : {};
   const connected = value.connected === true;
+  // 缺字段等于启用；只有显式 false 才是停用。
+  const enabled = value.enabled !== false;
   const reportedState = ACCOUNT_STATES.has(value.state) ? value.state : 'offline';
-  const state = connected ? 'connected' : reportedState === 'connected' ? 'connecting' : reportedState;
+  const state = !enabled ? 'disabled' : connected ? 'connected' : reportedState === 'connected' ? 'connecting' : reportedState;
   const health = isRecord(value.health) ? value.health : {};
   const stats = isRecord(value.stats) ? value.stats : {};
   return {
     botId,
+    enabled,
     state,
     connected,
     configured: value.configured !== false,
@@ -233,14 +238,18 @@ export function normalizeSnapshot(value) {
     seen.add(bot.botId);
     return true;
   });
+  const enabledBots = bots.filter((bot) => bot.enabled);
   return {
     schemaVersion: Number.isSafeInteger(source.schemaVersion) ? source.schemaVersion : 1,
     revision: nonNegativeInteger(source.revision),
     state: SNAPSHOT_STATES.has(source.state) ? source.state : 'offline',
     bots,
+    // 计数口径只算启用中的机器人：停用一台不能显示成「0 / N 在线」告警。
     totals: {
-      configured: bots.length,
-      connected: bots.filter((bot) => bot.connected).length,
+      configured: enabledBots.length,
+      connected: enabledBots.filter((bot) => bot.connected).length,
+      // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+      ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
     },
     provisioning: source.provisioning ? normalizeProvisioning(source.provisioning) : null,
     testMessage: normalizeTestMessage(source.testMessage),

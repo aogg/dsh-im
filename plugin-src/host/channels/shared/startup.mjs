@@ -4,6 +4,7 @@ import { resolveRpcAuthority } from '../../rpc-authority.mjs';
 import { publicChannelInitializing, publicChannelStartupError } from './startup-error.mjs';
 import { createConnectionDiagnostics, diagnosticRpcResult } from '../../../../src/channels/shared/connection-error.mjs';
 import { probeChannelStartup } from './channel-startup-probe.mjs';
+import { BOT_ENABLED_ENDPOINT, validBotEnabledPayload } from '../../../../src/channels/shared/bot-enabled.mjs';
 
 /**
  * 惰性创建 production：先动态 import 渠道的 production 模块，再调用它的
@@ -136,6 +137,28 @@ export async function installProductionChannel(ctx, config, {
       // 按需启动：未配置渠道的第一个管理请求（设置页读状态、加机器人等）在同一次
       // 调用内完成初始化，因此 RPC 始终可用，只是不提前加载渠道 SDK。
       if (!started && !startAttempted) await ensureProduction();
+      // 单机器人启停走统一入口：13 个渠道共用一份实现，避免每个渠道的 RPC
+      // handler 各写一遍校验与状态投影。返回渠道自己的 connection.status 投影，
+      // 界面拿到返回值即可立即渲染，不需要轮询确认。
+      if (endpoint === BOT_ENABLED_ENDPOINT) {
+        if (!validBotEnabledPayload(payload)) {
+          return {
+            ok: false,
+            error: { code: 'bad-request', message: 'bot.enabled.set requires a botId and a boolean enabled.' },
+          };
+        }
+        if (typeof production?.controller?.setBotEnabled !== 'function') {
+          return {
+            ok: false,
+            error: { code: 'unsupported', message: `${channel} does not support per-bot enable/disable.` },
+          };
+        }
+        await production.controller.setBotEnabled(payload.botId, payload.enabled);
+        if (signal?.aborted) {
+          return { ok: false, error: { code: 'cancelled', message: 'The request was cancelled.' } };
+        }
+        return await handler('connection.status', {}, signal);
+      }
       return await handler(endpoint, payload, signal);
     }
     catch (error) {
@@ -166,17 +189,26 @@ export async function installProductionChannel(ctx, config, {
         ?? (shouldStart ? await shouldStart() : await probeChannelStartup(config, channel, { logger }));
     } catch (error) {
       logger.warn?.(
-        `${LOG_TAG} channel=${channel} configured=false botCount=0 configPath=- reason=probe-failed `
+        `${LOG_TAG} channel=${channel} configured=false botCount=0 disabledCount=0 configPath=- reason=probe-failed `
         + `(渠道 / 未配置 / 启动探测抛错，按未配置处理)`,
         error,
       );
-      probe = { configured: false, botCount: 0, reason: 'probe-failed' };
+      probe = { configured: false, botCount: 0, disabledCount: 0, reason: 'probe-failed' };
     }
     logger.info?.(
       `${LOG_TAG} channel=${channel} mode=on-demand configured=${probe?.configured === true} `
-      + `botCount=${probe?.botCount ?? 0} configPath=${probe?.configPath ?? '-'} reason=${probe?.reason ?? '-'} `
-      + '(渠道 / 启动模式 / 是否已配置机器人 / 机器人数 / 配置文件 / 判定原因)',
+      + `botCount=${probe?.botCount ?? 0} disabledCount=${probe?.disabledCount ?? 0} `
+      + `configPath=${probe?.configPath ?? '-'} reason=${probe?.reason ?? '-'} `
+      + '(渠道 / 启动模式 / 是否已配置机器人 / 可建连机器人数 / 已停用机器人数 / 配置文件 / 判定原因)',
     );
+    // 全部停用不是「没配置」：照旧创建 production，控制器不建任何连接，
+    // 界面即时可读，重新启用不依赖懒加载。
+    if (probe?.configured === true && (probe?.botCount ?? 0) === 0) {
+      logger.info?.(
+        `${LOG_TAG} channel=${channel} action=start-production-all-disabled `
+        + `disabledCount=${probe?.disabledCount ?? 0} (渠道 / 全部机器人已停用 / 仍创建 production)`,
+      );
+    }
     if (probe?.configured !== true) {
       logger.info?.(
         `${LOG_TAG} channel=${channel} action=skip-production `

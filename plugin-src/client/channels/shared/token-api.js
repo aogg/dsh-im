@@ -14,7 +14,7 @@ import {
 import { normalizeSendLimitPerMinute, SET_SEND_LIMIT_ENDPOINT } from '../../../../src/channels/shared/send-limit.mjs';
 import { channelName, localizeTemplate, localizeText } from '../../i18n.js';
 
-const ACCOUNT_STATES = new Set(['connected', 'connecting', 'offline', 'error']);
+const ACCOUNT_STATES = new Set(['connected', 'connecting', 'offline', 'error', 'disabled']);
 
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -50,6 +50,8 @@ export const TOKEN_BOT_ENDPOINTS = Object.freeze({
   setThinkingTraces: 'bot.thinking-traces.set',
   setThinkingCadence: SET_THINKING_CADENCE_ENDPOINT,
   setSendLimit: SET_SEND_LIMIT_ENDPOINT,
+  // 单机器人启停：宿主在 startup.mjs 统一拦截这个端点。
+  setEnabled: 'bot.enabled.set',
 });
 
 export function createTokenChannelApi(channel, connectionSummary, {
@@ -71,12 +73,15 @@ export function createTokenChannelApi(channel, connectionSummary, {
   const normalizeBot = (value) => {
     if (!isRecord(value) || !id(value.botId)) return undefined;
     const connected = value.connected === true;
+    // 缺字段等于启用；只有显式 false 才是停用（与宿主归一化同一判据）。
+    const enabled = value.enabled !== false;
     const state = ACCOUNT_STATES.has(value.state) ? value.state : 'offline';
     const extension = normalizeBotExtension(value);
     return {
       botId: id(value.botId),
+      enabled,
       connected,
-      state: connected ? 'connected' : state,
+      state: connected ? 'connected' : enabled ? state : 'disabled',
       workspace: text(value.workspace, '', 4_096),
       workspaceSwitchAllowed: value.workspaceSwitchAllowed !== false,
       model: normalizeModelSelection(value.model),
@@ -127,10 +132,17 @@ export function createTokenChannelApi(channel, connectionSummary, {
       throw new Error(localizeTemplate('{channel} 服务没有返回有效的机器人列表', { channel: channelName(channel) }));
     }
     const bots = source.bots.map(normalizeBot).filter(Boolean);
+    // 计数口径只算启用中的机器人：停用一台不能显示成「0 / N 在线」告警。
+    const enabledBots = bots.filter((bot) => bot.enabled !== false);
     return {
       revision: Number.isSafeInteger(source.revision) ? source.revision : 0,
       bots,
-      totals: { configured: bots.length, connected: bots.filter((bot) => bot.connected).length },
+      totals: {
+        configured: enabledBots.length,
+        connected: enabledBots.filter((bot) => bot.connected).length,
+        // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+        ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
+      },
       agentPresetCatalog: normalizeAgentPresetCatalog(source.agentPresetCatalog),
       modelCatalog: normalizeModelCatalog(source.modelCatalog),
       ...(isRecord(source.permissions) ? { permissions: source.permissions } : {}),

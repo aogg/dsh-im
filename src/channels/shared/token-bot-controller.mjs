@@ -1,4 +1,5 @@
 import { extractConnectionEvidence, atConnectionStage, createConnectionDiagnostics } from './connection-error.mjs';
+import { isBotDisabled } from './bot-enabled.mjs';
 import { connectionTestMessage } from './connection-test.mjs';
 import { t } from './i18n.mjs';
 import { publicMessageFailure } from './message-failure.mjs';
@@ -77,7 +78,14 @@ export class TokenBotController {
     if (this.#closed) return this.status();
     for (const config of this.#configStore.list()) {
       await this.#withBotTransition(config.botId, async () => {
-        if (this.#closed || this.#runtimes.get(config.botId)?.status?.ready) return;
+        if (this.#closed) return;
+        // 停用的机器人不建连；如果运行期还留着连接（配置已停用但上次停连接失败），
+        // 这里主动停掉它——判据不能只是「已连接就跳过」，反向漂移同样要收敛。
+        if (isBotDisabled(config)) {
+          if (this.#runtimes.has(config.botId)) await this.#stopRuntime(config.botId);
+          return;
+        }
+        if (this.#runtimes.get(config.botId)?.status?.ready) return;
         try {
           const token = await this.#resolveToken(config.tokenRef);
           if (!token) {
@@ -156,6 +164,12 @@ export class TokenBotController {
   async reconnectBot(botId) {
     const config = this.#configStore.get(botId);
     if (!config) throw new Error(`Unknown ${this.#descriptor.label} bot`);
+    // 停用中的机器人不允许被重连接口绕过开关拉起来。
+    if (isBotDisabled(config)) {
+      const error = new Error(t('机器人已停用，请先启用。'));
+      error.code = 'bot-disabled';
+      throw error;
+    }
     await this.#withBotTransition(botId, async () => {
       const token = await this.#resolveToken(config.tokenRef);
       if (!token) throw new Error(`${this.#descriptor.label} bot token is missing`);
@@ -177,6 +191,59 @@ export class TokenBotController {
     return this.status();
   }
 
+  /**
+   * 启用或停用一台机器人。
+   *
+   * 顺序固定为「先落盘、再停连接」：即使停连接失败，配置已经是停用，下一轮
+   * initialize 会跳过它，最终一致；反过来会留下「连接已断但配置仍启用」的
+   * 中间态，用户看到开关自己跳回去。
+   * @param {string} botId 机器人 ID
+   * @param {boolean} enabled true=启用 false=停用
+   * @returns {Promise<object>} 新的状态快照
+   */
+  async setBotEnabled(botId, enabled) {
+    if (this.#closed) throw new Error(`${this.#descriptor.label} controller is closed`);
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean');
+    const config = this.#configStore.get(botId);
+    if (!config) throw new Error(`Unknown ${this.#descriptor.label} bot`);
+    await this.#withBotTransition(botId, async () => {
+      if (this.#closed) throw new Error(`${this.#descriptor.label} controller is closed`);
+      const nextConfig = { ...config };
+      // 显式写 true/false：部分渠道的 store 会与已存记录合并，删键会被旧的
+      // enabled:false 复活；归一化只把 false 落盘，true 不会写进老配置形状。
+      nextConfig.enabled = enabled;
+      const savedConfig = await atConnectionStage(
+        'account.save',
+        () => this.#configStore.save(nextConfig),
+        'account-config',
+      );
+      if (!enabled) {
+        await this.#stopRuntime(botId);
+        this.#errors.delete(botId);
+      } else {
+        const token = await this.#resolveToken(savedConfig.tokenRef);
+        if (!token) {
+          this.#errors.set(botId, safeError(
+            'missing-token',
+            t('{label}机器人凭据缺失，请移除后重新接入。', { label: this.#descriptor.label }),
+          ));
+        } else {
+          try {
+            await this.#startRuntime(savedConfig, token);
+            this.#errors.delete(botId);
+          } catch (error) {
+            this.#errors.set(botId, this.#failure(error,
+              'connection-failed',
+              t('{label}连接未就绪，插件会自动重试。', { label: this.#descriptor.label }),
+            ));
+          }
+        }
+      }
+      this.#touch();
+    });
+    return this.status();
+  }
+
   async updateBotConfig(botId, update) {
     if (this.#closed) throw new Error(`${this.#descriptor.label} controller is closed`);
     if (typeof update !== 'function') throw new TypeError('Bot config update must be a function');
@@ -190,8 +257,14 @@ export class TokenBotController {
       const nextConfig = update(config);
       const savedConfig = await atConnectionStage('account.save', () => this.#configStore.save(nextConfig), 'account-config');
       try {
-        await this.#startRuntime(savedConfig, token);
-        this.#errors.delete(botId);
+        // 停用的机器人不因为改设置而重新建连：配置已保存，等用户启用。
+        if (isBotDisabled(savedConfig)) {
+          await this.#stopRuntime(botId);
+          this.#errors.delete(botId);
+        } else {
+          await this.#startRuntime(savedConfig, token);
+          this.#errors.delete(botId);
+        }
       } catch (error) {
         this.#errors.set(botId, this.#failure(error,
           'connection-failed',
@@ -336,16 +409,18 @@ export class TokenBotController {
 
   status() {
     const bots = this.#configStore.list().map((config) => {
-      const runtimeStatus = this.#runtimes.get(config.botId)?.status ?? null;
-      const connected = runtimeStatus?.ready === true
+      const enabled = !isBotDisabled(config);
+      const runtimeStatus = enabled ? this.#runtimes.get(config.botId)?.status ?? null : null;
+      const connected = enabled && runtimeStatus?.ready === true
         && runtimeStatus.connectionState === 'connected'
         && runtimeStatus.harnessReachable === true;
-      const state = connected ? 'connected'
+      const state = !enabled ? 'disabled' : connected ? 'connected'
         : runtimeStatus?.connectionState === 'connecting' ? 'connecting'
           : this.#errors.has(config.botId) || runtimeStatus?.connectionState === 'failed'
             ? 'error' : 'offline';
       return {
         botId: config.botId,
+        enabled,
         state,
         connected,
         configured: true,
@@ -355,8 +430,8 @@ export class TokenBotController {
           idMasked: this.#maskPlatformId(config.platformId),
         },
         health: {
-          status: connected ? 'healthy' : state === 'error' ? 'error' : 'offline',
-          summary: connected ? t('{label}{connectionLabel}运行正常', {
+          status: !enabled ? 'offline' : connected ? 'healthy' : state === 'error' ? 'error' : 'offline',
+          summary: !enabled ? t('已停用') : connected ? t('{label}{connectionLabel}运行正常', {
             label: this.#descriptor.label,
             connectionLabel: t(this.#descriptor.connectionLabel),
           })
@@ -375,15 +450,24 @@ export class TokenBotController {
         error: structuredClone(runtimeStatus?.error ?? this.#errors.get(config.botId) ?? null),
       };
     });
-    const connectedCount = bots.filter((bot) => bot.connected).length;
+    // 看护按「已连接数 < 已配置数」重试，所以 configured 只统计启用中的机器人：
+    // 否则停用一台就会让看护永远认为少连了一台，进入无限重试。
+    const enabledBots = bots.filter((bot) => bot.enabled);
+    const connectedCount = enabledBots.filter((bot) => bot.connected).length;
     return {
       schemaVersion: 1,
       revision: this.#revision,
       state: bots.length === 0 ? 'disconnected'
-        : connectedCount === bots.length ? 'connected'
-          : connectedCount > 0 ? 'degraded' : 'offline',
+        : enabledBots.length === 0 ? 'offline'
+          : connectedCount === enabledBots.length ? 'connected'
+            : connectedCount > 0 ? 'degraded' : 'offline',
       bots,
-      totals: { configured: bots.length, connected: connectedCount },
+      totals: {
+        configured: enabledBots.length,
+        connected: connectedCount,
+        // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+        ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
+      },
     };
   }
 

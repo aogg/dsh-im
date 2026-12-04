@@ -20,6 +20,7 @@ import {
 } from '../../model-setting.js';
 import { useWorkspaceSnapshotFence } from '../../workspace-snapshot-fence.js';
 import {
+  BotEnabledControl,
   BotSettingsButton,
   BotStatusMeta,
   ChannelListHeading,
@@ -85,7 +86,8 @@ function Heading({ totals, busy, onAdd, addButtonRef }) {
           ref: addButtonRef,
           'aria-label': '扫码接入 WhatsApp 机器人',
         }, h(QrActionIcon), busy ? '正在接入' : '扫码接入机器人')),
-      totals.configured > 0
+      // 全部停用时 configured 是 0，但机器人记录还在：徽标仍要显示「0 / 0 在线」。
+      totals.configured > 0 || (totals.disabled ?? 0) > 0
         ? h('div', { className: 'ddt-badge dim-onlineBadge' },
             h('span', null, localizeTemplate('{connected} / {configured} 在线', { connected: totals.connected, configured: totals.configured })))
         : null));
@@ -200,12 +202,14 @@ export function WhatsappAccountCard({
   onRequestRemove,
   onConfirmRemove,
   onCancelRemove,
+  onEnabledToggle,
 }) {
+  const enabled = account.enabled !== false;
   const state = busy === 'reconnect' ? 'connecting' : account.state;
-  const tone = account.connected ? 'success' : state === 'error' ? 'error' : 'warning';
-  const stateLabel = account.connected ? '运行正常' : state === 'connecting' ? '正在连接' : '连接未就绪';
-  const summary = account.error?.message ?? (account.connected ? null : account.health.summary);
-  return h('article', { className: 'ddt-card dim-botCard', 'data-bot-id': account.botId },
+  const tone = !enabled ? 'disabled' : account.connected ? 'success' : state === 'error' ? 'error' : 'warning';
+  const stateLabel = !enabled ? '已停用' : account.connected ? '运行正常' : state === 'connecting' ? '正在连接' : '连接未就绪';
+  const summary = !enabled ? null : (account.error?.message ?? (account.connected ? null : account.health.summary));
+  return h('article', { className: 'ddt-card dim-botCard', 'data-bot-id': account.botId, 'data-enabled': enabled ? 'true' : 'false' },
     h('div', { className: 'ddt-cardBody dim-botCardBody' },
       h(CollapsibleAccountSection, {
         settings: h(BotSettingsButton, {
@@ -231,6 +235,12 @@ export function WhatsappAccountCard({
             onClick: (event) => { event.stopPropagation(); },
             onKeyDown: (event) => { if (event.key === 'Enter' || event.key === ' ') event.stopPropagation(); },
           },
+          h(BotEnabledControl, {
+            enabled,
+            busy: Boolean(busy),
+            removing,
+            onToggle: onEnabledToggle,
+          }),
           h(BotStatusMeta, {
             className: 'ddt-health',
             dotClassName: 'ddt-dot',
@@ -267,7 +277,7 @@ export function WhatsappAccountCard({
         h('div', { className: 'dim-cardFooterLayout' },
           h('div', { className: 'ddt-actions dim-cardActions' },
             h(Button, {
-              className: 'dim-cardAction', onClick: onReconnect, disabled: Boolean(busy),
+              className: 'dim-cardAction', onClick: onReconnect, disabled: Boolean(busy) || !enabled,
             }, busy === 'reconnect' ? '检查中…' : account.connected ? '检查连接' : '重试连接'),
             h(Button, {
               className: 'dim-cardAction', kind: 'danger', onClick: onRequestRemove, disabled: Boolean(busy),
@@ -485,13 +495,20 @@ export function WhatsappSettingsTab({ rpcCall }) {
             [account.botId]: connectionTestNotice(value),
           }));
         }
+        if (operation === 'enable' || operation === 'disable') {
+          // 成功：用返回值立刻渲染新状态，再给一条轻提示（不等轮询）。
+          setTestNoticeByBot((current) => ({
+            ...current,
+            [account.botId]: operation === 'enable' ? '已启用' : '已停用',
+          }));
+        }
       }
     } catch (error) {
-      if (operation !== 'reconnect') throw error;
+      if (operation !== 'reconnect' && operation !== 'enable' && operation !== 'disable') throw error;
       if (mounted.current && workspaceFence.canCommitMutation(snapshotVersion)) {
         setTestNoticeByBot((current) => ({
           ...current,
-          [account.botId]: '连接检查失败，请稍后重试。',
+          [account.botId]: operation === 'reconnect' ? '连接检查失败，请稍后重试。' : '操作失败，请稍后重试。',
         }));
       }
     } finally {
@@ -523,6 +540,12 @@ export function WhatsappSettingsTab({ rpcCall }) {
               'reconnect',
               WHATSAPP_ENDPOINTS.reconnectBot,
               { botId: account.botId, sendTest: true },
+            ),
+            onEnabledToggle: (nextEnabled) => void botAction(
+              account,
+              nextEnabled ? 'enable' : 'disable',
+              WHATSAPP_ENDPOINTS.setEnabled,
+              { botId: account.botId, enabled: nextEnabled },
             ),
             onWorkspaceSave: (workspace) => botAction(
               account,

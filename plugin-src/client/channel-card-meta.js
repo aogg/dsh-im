@@ -2,7 +2,7 @@ import { ConnectionError } from './connection-error.js';
 import { ModelCatalogContext } from './model-setting.js';
 import * as React from 'react';
 
-import { h, imLocale } from './i18n.js';
+import { h, imLocale, localizeText } from './i18n.js';
 
 export const BotSettingsContext = React.createContext(Object.freeze({
   openBotSettings() {},
@@ -95,6 +95,83 @@ export function ChannelListHeading({ className = '', id, title, connectionLabel 
         },
         h('span', null, '消息通道'),
         h('strong', null, connectionLabel)))));
+}
+
+/**
+ * 单机器人启用/停用开关。
+ *
+ * 位置约定：放在机器人卡片头部、状态点同一区域（与 BotStatusMeta 并排），
+ * 不放底部操作行——底部两个按钮是单次动作，状态开关混进去会让「移除接入」
+ * 显得像同级操作。
+ *
+ * 停用需要二次确认：确认块是卡片内的就地区块（role=alertdialog），沿用
+ * 「移除接入」的交互形状，不用弹窗。启用是恢复性操作，不确认。
+ *
+ * @param {object} props
+ * @param {boolean} [props.enabled] 当前是否启用（缺省=启用）
+ * @param {boolean} [props.busy] 卡片是否有操作进行中（进行中整卡控件置灰）
+ * @param {boolean} [props.removing] 正在移除时不显示开关
+ * @param {(next: boolean) => void} [props.onToggle] 切换回调
+ */
+export function BotEnabledControl({ enabled = true, busy = false, removing = false, onToggle }) {
+  const [confirming, setConfirming] = React.useState(false);
+  React.useEffect(() => {
+    // 外部状态已回到停用/启用时，收起就地确认块，避免残留。
+    if (enabled) setConfirming(false);
+  }, [enabled]);
+  if (removing) return null;
+  const disabled = Boolean(busy);
+  const stop = (event) => { event.stopPropagation(); };
+  const requestToggle = (event) => {
+    event.stopPropagation();
+    if (disabled) return;
+    if (enabled) {
+      setConfirming(true);
+      return;
+    }
+    onToggle?.(true);
+  };
+  return h('div', {
+    className: 'dim-botEnabled',
+    'data-enabled': enabled ? 'true' : 'false',
+    onClick: stop,
+    onKeyDown: (event) => {
+      if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+    },
+  },
+  h('button', {
+    type: 'button',
+    role: 'switch',
+    className: 'dim-enabledSwitch',
+    'aria-checked': enabled ? 'true' : 'false',
+    'aria-label': enabled ? localizeText('停用') : localizeText('启用'),
+    'aria-disabled': disabled ? 'true' : undefined,
+    disabled,
+    onClick: requestToggle,
+  }, h('span', { className: 'dim-enabledSwitchThumb', 'aria-hidden': 'true' })),
+  h('span', { className: 'dim-botEnabledLabel' }, enabled ? localizeText('启用') : localizeText('已停用')),
+  confirming ? h('div', {
+    className: 'dim-botEnabledConfirm',
+    role: 'alertdialog',
+    'aria-label': localizeText('停用这台机器人？'),
+  },
+  h('strong', null, localizeText('停用这台机器人？')),
+  h('p', null, localizeText('停用后这台机器人将收不到新消息，正在进行的回答会中断；凭据、配置和会话都会保留。')),
+  h('div', { className: 'dim-botEnabledConfirmActions' },
+    h('button', {
+      type: 'button',
+      className: 'dim-botEnabledCancel',
+      onClick: (event) => { event.stopPropagation(); setConfirming(false); },
+    }, localizeText('保留启用')),
+    h('button', {
+      type: 'button',
+      className: 'dim-botEnabledDanger',
+      onClick: (event) => {
+        event.stopPropagation();
+        setConfirming(false);
+        onToggle?.(false);
+      },
+    }, localizeText('确认停用')))) : null);
 }
 
 export function BotStatusMeta({

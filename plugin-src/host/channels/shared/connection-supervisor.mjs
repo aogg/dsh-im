@@ -103,12 +103,15 @@ export class TokenConnectionSupervisor {
       if (this.#closed) return;
       this.#resolveReady?.(status);
       this.#resolveReady = null;
-      const { configured, connected } = status.totals;
+      // configured 只统计启用中的机器人（停用的不参与比较），否则停用一台
+      // 就会永远「少连一台」而无限重试。
+      const { configured, connected, disabled = 0 } = status.totals;
       if (connected < configured) {
         const delay = this.#retryDelays[Math.min(this.#retryIndex, this.#retryDelays.length - 1)];
         this.#retryIndex += 1;
         this.#logger.warn?.(
-          `[dsh-im:${this.#channel}] ${connected}/${configured} bots connected; retrying in ${delay}ms`,
+          `[dsh-im:${this.#channel}] ${connected}/${configured} bots connected; `
+          + `disabled=${disabled}; retrying in ${delay}ms`,
         );
         this.#schedule(delay);
         return;

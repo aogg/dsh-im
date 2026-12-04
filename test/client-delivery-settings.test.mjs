@@ -207,7 +207,8 @@ test('robot card settings toggle expands in place and more settings preserves th
     try {
       const header = renderer.root.findByProps({ className: 'dim-collapsibleHead' });
       const tools = header.findByProps({ className: 'dim-botCardTools' });
-      const toggle = tools.findByType('button');
+      // 卡片头部现在还有单机器人启停开关；按 aria-label 精确定位设置折叠按钮。
+      const toggle = tools.findByProps({ 'aria-label': '展开该账号的设置' });
       const healthBefore = textOf(tools.findByProps({ className: 'dim-botHealthGroup' }));
       assert.equal(textOf(toggle), '', `${channel}: the entry has no visible settings label`);
       assert.equal(header.findAllByProps({ 'aria-label': '更多机器人设置' }).length, 0);

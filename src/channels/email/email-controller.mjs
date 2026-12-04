@@ -1,4 +1,5 @@
 import { extractConnectionEvidence, atConnectionStage, createConnectionDiagnostics } from '../shared/connection-error.mjs';
+import { isBotDisabled } from '../shared/bot-enabled.mjs';
 import { t } from '../shared/i18n.mjs';
 import {
   createAccessPolicy,
@@ -140,6 +141,11 @@ export class EmailController {
     if (this.#closed) return this.status();
     for (const config of this.#configStore.list()) {
       await this.#withBotTransition(config.botId, async () => {
+        // 停用的机器人不建连；运行期残留连接主动停掉（状态漂移兜底）。
+        if (isBotDisabled(config)) {
+          if (this.#runtimes.has(config.botId)) await this.#stopRuntime(config.botId);
+          return;
+        }
         // initialize() runs on every supervisor health check. Without this
         // guard each check tore down the running runtime and started a new
         // one, so its poll loop never completed a single pass and no mail was
@@ -315,6 +321,12 @@ export class EmailController {
     if (this.#closed) throw new Error(`${EMAIL_DESCRIPTOR.label} controller is closed`);
     return this.#withBotTransition(botId, async () => {
       const config = this.#requireConfig(botId);
+      // 停用中的机器人不允许被重连接口绕过开关拉起来。
+      if (isBotDisabled(config)) {
+        const error = new Error(t('机器人已停用，请先启用。'));
+        error.code = 'bot-disabled';
+        throw error;
+      }
       await this.#stopRuntime(botId);
       const secrets = await this.#resolveSecrets(config);
       if (!secrets) throw new Error(t('邮箱凭据已丢失，请重新绑定'));
@@ -371,13 +383,15 @@ export class EmailController {
       // The connection supervisor and the settings client both read these
       // fields, so a mailbox reports connectivity the same way every other
       // token channel does.
-      const connected = runtimeStatus?.ready === true
+      const enabled = !isBotDisabled(config);
+      const connected = enabled && runtimeStatus?.ready === true
         && runtimeStatus.connectionState === 'connected';
-      const state = connected ? 'connected'
+      const state = !enabled ? 'disabled' : connected ? 'connected'
         : error ? 'error'
           : runtimeStatus?.connectionState === 'connecting' ? 'connecting' : 'disconnected';
       return {
         botId: config.botId,
+        enabled,
         // The shared client reads the identity from `bot`, so the name must live
         // there — a top-level name is ignored and the UI falls back to
         // "<channel>机器人". The address doubles as the display name, which
@@ -406,8 +420,8 @@ export class EmailController {
         configured: true,
         state,
         health: {
-          status: connected ? 'healthy' : state === 'error' ? 'error' : 'offline',
-          summary: connected
+          status: !enabled ? 'offline' : connected ? 'healthy' : state === 'error' ? 'error' : 'offline',
+          summary: !enabled ? t('已停用') : connected
             ? t('邮箱通道运行正常')
             : error?.message ?? t('邮箱通道尚未连接'),
         },
@@ -415,11 +429,18 @@ export class EmailController {
         runtime: runtimeStatus,
       };
     });
-    const connectedCount = bots.filter((bot) => bot.connected).length;
+    // 看护按「已连接数 < 已配置数」重试，所以 configured 只统计启用中的机器人。
+    const enabledBots = bots.filter((bot) => bot.enabled);
+    const connectedCount = enabledBots.filter((bot) => bot.connected).length;
     return {
       revision: this.#revision,
       bots,
-      totals: { configured: bots.length, connected: connectedCount },
+      totals: {
+        configured: enabledBots.length,
+        connected: connectedCount,
+        // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+        ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
+      },
     };
   }
 
@@ -510,6 +531,51 @@ export class EmailController {
    */
   bindCredentials(payload) {
     return this.bindMailbox(payload);
+  }
+
+  /**
+   * 启用或停用一台机器人。
+   *
+   * 顺序固定为「先落盘、再停连接」：即使停连接失败，配置已是停用，下一轮
+   * initialize 会跳过它，最终一致；反过来会留下「连接已断但配置仍启用」的
+   * 中间态，用户看到开关自己跳回去。
+   * @param {string} botId 机器人 ID
+   * @param {boolean} enabled true=启用 false=停用
+   * @returns {Promise<object>} 新的状态快照
+   */
+  async setBotEnabled(botId, enabled) {
+    if (this.#closed) throw new Error(`${EMAIL_DESCRIPTOR.label} controller is closed`);
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean');
+    const config = this.#configStore.get(botId);
+    if (!config) throw new Error(`Unknown ${EMAIL_DESCRIPTOR.label} bot`);
+    await this.#withBotTransition(botId, async () => {
+      if (this.#closed) throw new Error(`${EMAIL_DESCRIPTOR.label} controller is closed`);
+      const nextConfig = { ...config };
+      // 显式写 true/false：部分渠道的 store 会与已存记录合并，删键会被旧的
+      // enabled:false 复活；归一化只把 false 落盘，true 不会写进老配置形状。
+      nextConfig.enabled = enabled;
+      const savedConfig = await atConnectionStage(
+        'account.save',
+        () => this.#configStore.save(nextConfig),
+        'account-config',
+      );
+      if (!enabled) {
+        await this.#stopRuntime(botId);
+        this.#errors.delete(botId);
+      } else {
+        try {
+          const secrets = await this.#resolveSecrets(savedConfig);
+          if (!secrets) throw new Error('email credentials are missing');
+          await this.#startRuntime(savedConfig, secrets);
+          this.#errors.delete(botId);
+        } catch (error) {
+          this.#errors.set(botId, this.#safeError('connection-failed', error));
+          this.#logger.warn?.(`[dsh-im:email] bot ${botId} failed to enable:`, extractConnectionEvidence(error).details);
+        }
+      }
+      this.#touch();
+    });
+    return this.status();
   }
 
   async close() {

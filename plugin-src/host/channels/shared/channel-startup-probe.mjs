@@ -45,9 +45,13 @@ export function resolveChannelConfigPath(config, channel) {
 }
 
 /**
- * 判断一条机器人记录是否可用：显式删除中/停用的记录不算「已配置机器人」。
+ * 判断一条机器人记录是否可建连：显式删除中/停用的记录都不建连。
+ *
+ * 注意口径：这里只回答「能不能建连」，不再回答「配置里有没有机器人」。
+ * 两者必须分开——全部停用时如果仍按「没有可用机器人」判成未配置，宿主会跳过
+ * 创建 production，界面要靠懒加载、启动日志还会误写成「机器人数量 0」。
  * @param {unknown} bot 配置里的单条机器人记录
- * @returns {boolean} true=可用
+ * @returns {boolean} true=可建连
  */
 function isUsableBot(bot) {
   if (!bot || typeof bot !== 'object' || Array.isArray(bot)) return false;
@@ -57,14 +61,25 @@ function isUsableBot(bot) {
   return true;
 }
 
+/** 一条机器人记录是否计入「配置里存在机器人」（停用仍算已配置）。 */
+function isConfiguredBotRecord(bot) {
+  if (!bot || typeof bot !== 'object' || Array.isArray(bot)) return false;
+  // 删除中的记录正在被移除，不算已配置（否则全删除中的渠道会被反复拉起）。
+  return bot.deletionPending !== true;
+}
+
 /**
  * 探测一个渠道是否配置了机器人。
- * 返回 { configured, botCount, configPath, reason }；任何读取/解析失败都视为未配置
- * （并记录日志，禁止静默吞掉）。
+ *
+ * 返回 { configured, botCount, disabledCount, configPath, reason }：
+ * - configured：配置文件里是否存在机器人记录（停用仍算已配置）；
+ * - botCount：其中可建连（启用中）的数量；
+ * - disabledCount：显式停用的数量。
+ * 任何读取/解析失败都视为未配置（并记录日志，禁止静默吞掉）。
  * @param {object} config 渠道配置
  * @param {string} channel 渠道名
  * @param {{ logger?: object }} [options] 日志器（缺省时只返回结果）
- * @returns {Promise<{configured: boolean, botCount: number, configPath: string, reason: string}>}
+ * @returns {Promise<{configured: boolean, botCount: number, disabledCount: number, configPath: string, reason: string}>}
  */
 export async function probeChannelStartup(config, channel, { logger } = {}) {
   const configPath = resolveChannelConfigPath(config, channel);
@@ -116,6 +131,7 @@ export async function probeChannelStartup(config, channel, { logger } = {}) {
     const result = {
       configured: deviceConfigured,
       botCount: deviceConfigured ? 1 : 0,
+      disabledCount: 0,
       configPath,
       reason: deviceConfigured ? 'office-device-configured' : 'office-device-missing',
     };
@@ -123,7 +139,10 @@ export async function probeChannelStartup(config, channel, { logger } = {}) {
   }
   const field = BOT_LIST_FIELDS[channel] ?? 'bots';
   const list = Array.isArray(document[field]) ? document[field] : [];
+  // 「配置里有没有机器人」与「能不能建连」是两个口径：停用仍算已配置。
+  const recordCount = list.filter(isConfiguredBotRecord).length;
   const botCount = list.filter(isUsableBot).length;
+  const disabledCount = recordCount - botCount;
   // 飞书的 v1 单机器人配置（根级 appId + secretRef）由渠道 store 在 load() 时迁移成
   // version 2，文件在迁移前没有 bots 数组。这里必须同样认它，否则老配置的用户重启
   // 后机器人不会被拉起（要等设置页打开才懒初始化）。
@@ -133,15 +152,19 @@ export async function probeChannelStartup(config, channel, { logger } = {}) {
     return {
       configured: true,
       botCount: 1,
+      disabledCount: 0,
       configPath,
       reason: 'legacy-single-bot',
     };
   }
   const result = {
-    configured: botCount > 0,
+    configured: recordCount > 0,
     botCount,
+    disabledCount,
     configPath,
-    reason: botCount > 0 ? 'bots-configured' : `no-usable-${field}`,
+    reason: recordCount > 0
+      ? (botCount > 0 ? 'bots-configured' : `${field}-all-disabled`)
+      : `no-usable-${field}`,
   };
   // ////////////////  判断机器人  end ////////////////////////////////////////////////
   return result;

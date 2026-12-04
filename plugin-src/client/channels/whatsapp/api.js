@@ -18,6 +18,8 @@ export const WHATSAPP_ENDPOINTS = Object.freeze({
   deleteBot: 'bot.delete',
   setAccessPolicy: 'bot.access-policy.set',
   setAlias: 'bot.alias.set',
+  // 单机器人启停：宿主在 startup.mjs 统一拦截这个端点。
+  setEnabled: 'bot.enabled.set',
   setWorkspace: 'bot.workspace.set',
   setModel: SET_MODEL_ENDPOINT,
   setAgentPreset: SET_AGENT_PRESET_ENDPOINT,
@@ -93,11 +95,14 @@ export function normalizeProvisioning(value, now = Date.now()) {
 function normalizeBot(value) {
   if (!isRecord(value) || !id(value.botId)) return undefined;
   const connected = value.connected === true;
+  // 缺字段等于启用；只有显式 false 才是停用。
+  const enabled = value.enabled !== false;
   const state = BOT_STATES.has(value.state) ? value.state : 'offline';
   return {
     botId: id(value.botId),
+    enabled,
     connected,
-    state: connected ? 'connected' : state,
+    state: !enabled ? 'disabled' : connected ? 'connected' : state,
     workspace: text(value.workspace, '', 4_096),
     workspaceSwitchAllowed: value.workspaceSwitchAllowed !== false,
     model: normalizeModelSelection(value.model),
@@ -132,10 +137,17 @@ export function normalizeSnapshot(value) {
     throw new Error('WhatsApp 服务没有返回有效的机器人列表');
   }
   const bots = source.bots.map(normalizeBot).filter(Boolean);
+  const enabledBots = bots.filter((bot) => bot.enabled);
   return {
     revision: Number.isSafeInteger(source.revision) ? source.revision : 0,
     bots,
-    totals: { configured: bots.length, connected: bots.filter((bot) => bot.connected).length },
+    // 计数口径只算启用中的机器人：停用一台不能显示成「0 / N 在线」告警。
+    totals: {
+      configured: enabledBots.length,
+      connected: enabledBots.filter((bot) => bot.connected).length,
+      // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+      ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
+    },
     provisioning: source.provisioning ? normalizeProvisioning(source.provisioning) : null,
     agentPresetCatalog: normalizeAgentPresetCatalog(source.agentPresetCatalog),
     modelCatalog: normalizeModelCatalog(source.modelCatalog),

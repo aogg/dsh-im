@@ -1,4 +1,5 @@
 import { extractConnectionEvidence, atConnectionStage, createConnectionDiagnostics } from '../shared/connection-error.mjs';
+import { isBotDisabled } from '../shared/bot-enabled.mjs';
 import { randomUUID } from 'node:crypto';
 
 import {
@@ -210,6 +211,11 @@ export class DingtalkController {
     if (this.#closed) return this.status();
     for (const config of this.#configStore.list()) {
       const current = this.#runtimes.get(config.botId);
+      // 停用：不建连；运行期残留连接主动停掉（状态漂移兜底）。
+      if (isBotDisabled(config)) {
+        if (current) await this.#stopRuntime(config.botId);
+        continue;
+      }
       try {
         if (isRuntimeConnected(current, runtimeStatus(current))) continue;
       } catch {
@@ -218,6 +224,10 @@ export class DingtalkController {
       await this.#withBotTransition(config.botId, async () => {
         const latest = this.#configStore.get(config.botId);
         if (!latest || this.#closed) return;
+        if (isBotDisabled(latest)) {
+          if (this.#runtimes.has(latest.botId)) await this.#stopRuntime(latest.botId);
+          return;
+        }
         let clientSecret;
         try {
           clientSecret = await this.#resolveSecret(latest.secretRef);
@@ -392,6 +402,12 @@ export class DingtalkController {
   async reconnectBot(botId) {
     const config = this.#configStore.get(botId);
     if (!config) throw new Error('Unknown DingTalk bot');
+    // 停用中的机器人不允许被重连接口绕过开关拉起来。
+    if (isBotDisabled(config)) {
+      const error = new Error(t('机器人已停用，请先启用。'));
+      error.code = 'bot-disabled';
+      throw error;
+    }
     await this.#withBotTransition(botId, async () => {
       const clientSecret = await this.#resolveSecret(config.secretRef);
       if (!clientSecret) throw new Error('The DingTalk client secret is missing');
@@ -547,15 +563,17 @@ export class DingtalkController {
       } catch {
         currentStatus = { state: 'error' };
       }
-      const connected = isRuntimeConnected(runtime, currentStatus);
+      const enabled = !isBotDisabled(config);
+      const connected = enabled && isRuntimeConnected(runtime, currentStatus);
       const accountError = currentStatus.error ?? this.#errors.get(config.botId);
-      const state = connected ? 'connected' : accountError ? 'error' : 'offline';
+      const state = !enabled ? 'disabled' : connected ? 'connected' : accountError ? 'error' : 'offline';
       const approvedIds = new Set(config.approvedSenders.map((sender) => sender.staffId));
       const pending = internalPendingSenders(currentStatus)
         .filter((sender) => !approvedIds.has(sender.staffId))
         .map(publicPendingSender);
       return {
         botId: config.botId,
+        enabled,
         state,
         connected,
         configured: true,
@@ -564,8 +582,8 @@ export class DingtalkController {
           clientIdMasked: maskDingtalkClientId(config.clientId),
         },
         health: {
-          status: connected ? 'healthy' : accountError ? 'error' : 'offline',
-          summary: connected
+          status: !enabled ? 'offline' : connected ? 'healthy' : accountError ? 'error' : 'offline',
+          summary: !enabled ? t('已停用') : connected
             ? t('钉钉 Stream 消息连接运行正常')
             : accountError?.message ?? t('钉钉消息连接当前离线'),
           lastCheckedAt: currentStatus.lastCheckedAt ?? null,
@@ -582,7 +600,9 @@ export class DingtalkController {
         error: accountError ? structuredClone(accountError) : null,
       };
     });
-    const connectedCount = bots.filter((bot) => bot.connected).length;
+    // 看护按「已连接数 < 已配置数」重试，所以 configured 只统计启用中的机器人。
+    const enabledBots = bots.filter((bot) => bot.enabled);
+    const connectedCount = enabledBots.filter((bot) => bot.connected).length;
     const active = this.#activeAttemptId ? this.#attempts.get(this.#activeAttemptId) : null;
     return {
       schemaVersion: 1,
@@ -591,13 +611,20 @@ export class DingtalkController {
         ? 'provisioning'
         : bots.length === 0
           ? 'disconnected'
-          : connectedCount === bots.length
-            ? 'connected'
-            : connectedCount > 0
-              ? 'degraded'
-              : 'offline',
+          : enabledBots.length === 0
+            ? 'offline'
+            : connectedCount === enabledBots.length
+              ? 'connected'
+              : connectedCount > 0
+                ? 'degraded'
+                : 'offline',
       bots,
-      totals: { configured: bots.length, connected: connectedCount },
+      totals: {
+        configured: enabledBots.length,
+        connected: connectedCount,
+        // 只有真的存在停用机器人才下发这个字段，保持全启用时旧的 totals 形状。
+        ...(bots.length > enabledBots.length ? { disabled: bots.length - enabledBots.length } : {}),
+      },
       ...(active && ACTIVE_ATTEMPT_STATES.has(active.state)
         ? { provisioning: publicAttempt(active) }
         : {}),
@@ -605,6 +632,53 @@ export class DingtalkController {
   }
 
   /** Cancels provisioning and stops every bot runtime. */
+  /**
+   * 启用或停用一台机器人。
+   *
+   * 顺序固定为「先落盘、再停连接」：即使停连接失败，配置已是停用，下一轮
+   * initialize 会跳过它，最终一致；反过来会留下「连接已断但配置仍启用」的
+   * 中间态，用户看到开关自己跳回去。
+   * @param {string} botId 机器人 ID
+   * @param {boolean} enabled true=启用 false=停用
+   * @returns {Promise<object>} 新的状态快照
+   */
+  async setBotEnabled(botId, enabled) {
+    if (this.#closed) throw new Error('DingTalk controller is closed');
+    if (typeof enabled !== 'boolean') throw new TypeError('enabled must be a boolean');
+    const config = this.#configStore.get(botId);
+    if (!config) throw new Error('Unknown DingTalk bot');
+    await this.#withBotTransition(botId, async () => {
+      if (this.#closed) throw new Error('DingTalk controller is closed');
+      const nextConfig = { ...config };
+      // 显式写 true/false：部分渠道的 store 会与已存记录合并，删键会被旧的
+      // enabled:false 复活；归一化只把 false 落盘，true 不会写进老配置形状。
+      nextConfig.enabled = enabled;
+      const savedConfig = await atConnectionStage(
+        'account.save',
+        () => this.#configStore.save(nextConfig),
+        'account-config',
+      );
+      if (!enabled) {
+        await this.#stopRuntime(botId);
+        this.#errors.delete(botId);
+      } else {
+        const clientSecret = await this.#resolveSecret(savedConfig.secretRef);
+        if (!clientSecret) {
+          this.#errors.set(botId, safeError('missing-secret', t('钉钉机器人凭据缺失，请移除后重新扫码。')));
+        } else {
+          try {
+            await this.#startRuntime(savedConfig, clientSecret);
+            this.#errors.delete(botId);
+          } catch (error) {
+            this.#errors.set(botId, this.#failure(error, 'connection-failed', t('钉钉连接未就绪，请稍后重试。')));
+          }
+        }
+      }
+      this.#touch();
+    });
+    return this.status();
+  }
+
   async close() {
     if (this.#closed) return;
     this.#closed = true;

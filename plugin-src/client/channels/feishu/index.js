@@ -31,6 +31,7 @@ import {
 } from "../../model-setting.js";
 import { useWorkspaceSnapshotFence } from "../../workspace-snapshot-fence.js";
 import {
+  BotEnabledControl,
   BotSettingsButton,
   BotStatusMeta,
   ChannelListHeading,
@@ -157,8 +158,9 @@ function BrandMark() {
   return h("div", { className: "bxf-brandMark" }, h(RobotIcon, { size: 34 }));
 }
 
-function Heading({ totals, onAdd, onCredential, credentialOpen, adding, busy, addButtonRef }) {
-  const hasBots = totals.configured > 0;
+function Heading({ totals, totalBots, onAdd, onCredential, credentialOpen, adding, busy, addButtonRef }) {
+  // 全部停用时 configured 是 0，但机器人记录还在：徽标仍要显示「0 / 0 在线」。
+  const hasBots = totals.configured > 0 || (totals.disabled ?? 0) > 0 || totalBots > 0;
   return h("div", { className: "bxf-heading" },
     h("div", { className: "bxf-headingTools" },
       h("div", { className: "dim-bindActions" },
@@ -421,6 +423,8 @@ const HEALTH_LABELS = {
   connecting: "正在连接",
   offline: "连接中断",
   error: "需要处理",
+  // 用户主动停用不是故障：独立文案与灰色状态点，不复用告警色。
+  disabled: "已停用",
 };
 
 function formatCheckedTime(timestamp) {
@@ -565,6 +569,7 @@ export function BotCard({
   connection,
   busy,
   repairDisabled,
+  onEnabledToggle,
   provisionContent,
   provisionRef,
   actionError,
@@ -586,23 +591,29 @@ export function BotCard({
   removeButtonRef,
 }) {
   const { bot, health, state, connected } = connection;
+  const enabled = connection.enabled !== false;
   const repairTooltipId = React.useId();
-  const stateForDisplay = busy === "reconnect"
-    ? "connecting"
-    : state;
+  const stateForDisplay = !enabled
+    ? "disabled"
+    : busy === "reconnect"
+      ? "connecting"
+      : state;
   const tone = stateForDisplay === "connected"
     ? "success"
     : stateForDisplay === "connecting"
       ? "warning"
-      : "error";
-  const summary = actionError?.message
+      : stateForDisplay === "disabled"
+        ? "disabled"
+        : "error";
+  const summary = !enabled ? null : (actionError?.message
     ?? connection.error?.message
-    ?? (connected ? null : health.summary);
+    ?? (connected ? null : health.summary));
   const titleId = `bxf-bot-${connection.botId.replace(/[^a-zA-Z0-9_-]/g, "-")}`;
   return h("article", {
     className: "bxf-card bxf-botCard dim-botCard",
     "aria-labelledby": titleId,
     "data-bot-id": connection.botId,
+    "data-enabled": enabled ? "true" : "false",
     tabIndex: -1,
     ref: cardRef,
   },
@@ -637,6 +648,12 @@ export function BotCard({
             onClick: (event) => { event.stopPropagation(); },
             onKeyDown: (event) => { if (event.key === "Enter" || event.key === " ") event.stopPropagation(); },
           },
+            h(BotEnabledControl, {
+              enabled,
+              busy: Boolean(busy),
+              removing,
+              onToggle: onEnabledToggle,
+            }),
             h(BotStatusMeta, {
               className: "bxf-healthPill",
               dotClassName: "bxf-dot",
@@ -695,14 +712,14 @@ export function BotCard({
           h("div", { className: "bxf-actions bxf-botActions dim-cardActions" },
             h(Button, {
               className: "dim-cardAction", onClick: onReconnect,
-              disabled: Boolean(busy), "aria-busy": busy === "reconnect" ? "true" : undefined,
+              disabled: Boolean(busy) || !enabled, "aria-busy": busy === "reconnect" ? "true" : undefined,
               "aria-label": localizeTemplate(connected ? '检查连接{name}' : '重试连接{name}', { name: bot.name }),
             }, busy === "reconnect" ? (connected ? "检查中…" : "正在连接…") : connected ? "检查连接" : "重试连接"),
             h("span", { className: "bxf-repairAction" },
               h(Button, {
                 className: "bxf-repairButton dim-cardAction",
                 onClick: onRepairCallback,
-                disabled: Boolean(busy) || repairDisabled,
+                disabled: Boolean(busy) || repairDisabled || !enabled,
                 "aria-busy": busy === "callback-repair" ? "true" : undefined,
                 "aria-label": localizeTemplate('为{bot}补全权限与回调', { bot: bot.name }),
                 "aria-describedby": repairTooltipId,
@@ -770,6 +787,7 @@ function BotList(props) {
           removing: props.removeTargetId === bot.botId,
           onReconnect: () => props.onReconnect(bot),
           onRepairCallback: () => props.onRepairCallback(bot),
+          onEnabledToggle: (next) => props.onEnabledToggle?.(bot, next),
           onWorkspaceSave: (workspace) => props.onWorkspaceSave(bot, workspace),
           onAliasSave: (alias) => props.onAliasSave(bot, alias),
           onModelSave: (model) => props.onModelSave(bot, model),
@@ -1376,6 +1394,34 @@ export function FeishuSettingsTab({ rpcCall }) {
     }
   }, [invoke, loadStatus, mergeSnapshot, setBotBusy, setBotError, workspaceFence]);
 
+  const setBotEnabled = React.useCallback(async (connection, enabled) => {
+    const { botId } = connection;
+    const snapshotVersion = workspaceFence.beginMutation();
+    setBotBusy(botId, enabled ? 'enable' : 'disable');
+    setBotError(botId, null);
+    try {
+      // 返回的是渠道自己的状态投影，直接合并即可，界面不等轮询。
+      const snapshot = normalizeBotsSnapshot(await invoke(
+        FEISHU_ENDPOINTS.setEnabled,
+        { botId, enabled },
+      ));
+      if (mountedRef.current && workspaceFence.canCommitMutation(snapshotVersion)) {
+        mergeSnapshot(snapshot);
+      }
+      announce(enabled ? '已启用' : '已停用');
+    } catch (error) {
+      // 失败：文件没变，保持原状态并展示原因，不做额外回写。
+      if (mountedRef.current) {
+        setBotError(botId, { message: '操作失败，请稍后重试。', code: error?.code });
+      }
+      announce('操作失败，请稍后重试。');
+    } finally {
+      const shouldRefresh = workspaceFence.endMutation();
+      if (shouldRefresh && mountedRef.current) void loadStatus({ silent: true });
+      if (mountedRef.current) setBotBusy(botId, null);
+    }
+  }, [announce, invoke, loadStatus, mergeSnapshot, setBotBusy, setBotError, workspaceFence]);
+
   const saveBotSetting = React.useCallback(async (connection, operation, endpoint, payload) => {
     const { botId } = connection;
     const snapshotVersion = workspaceFence.beginMutation();
@@ -1525,6 +1571,7 @@ export function FeishuSettingsTab({ rpcCall }) {
     operationError ? h(ConnectionError, { error: operationError }) : null,
     h(Heading, {
       totals: model.totals,
+      totalBots: model.bots.length,
       onAdd: () => void startProvisioning(),
       onCredential: () => { setCredentialOpen((value) => !value); setCredentialError(null); },
       credentialOpen,
@@ -1567,6 +1614,7 @@ export function FeishuSettingsTab({ rpcCall }) {
                   provisionRef: targetedProvisionRef,
                   onReconnect: (bot) => void reconnectOneBot(bot),
                   onRepairCallback: repairCallback,
+                  onEnabledToggle: (bot, next) => void setBotEnabled(bot, next),
                   onWorkspaceSave: saveWorkspace,
                   onAliasSave: (connection, alias) => saveBotSetting(
                     connection, 'alias', FEISHU_ENDPOINTS.setAlias, { alias },
