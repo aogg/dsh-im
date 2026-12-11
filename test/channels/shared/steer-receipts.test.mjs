@@ -151,6 +151,86 @@ test('a reconnect replays matching history instead of leaving the reaction stuck
   tracker.close();
 });
 
+test('an event that arrived before registration is settled by the post-registration rescan', async () => {
+  // 竞态：消费事件的 user/message 在 register() 之前就已写入历史并被 mux 丢掉。
+  const reads = [];
+  const tracker = new SteerReceiptTracker({
+    label: 'unit',
+    readHistory: async (sessionId) => {
+      reads.push(sessionId);
+      return [
+        { event: { type: 'user/message', seq: 4, data: { turn: 7, source: { rpcId: 'rpc-early' } } } },
+      ];
+    },
+  });
+  const settled = [];
+  tracker.register({ sessionId: 'session-one', rpcId: 'rpc-early', settle: () => settled.push('settled') });
+  // 登记后立即补扫（生产代码就是这么接的）。
+  assert.equal(await tracker.requestRescan('session-one'), 1);
+  assert.deepEqual(settled, ['settled'], 'the missed consumption is settled from history');
+  assert.equal(tracker.size, 0);
+  // 同一个事件随后才从 mux 到达：已经销账，不会重复结算。
+  assert.equal(tracker.onSessionEvent('session-one', {
+    type: 'user/message', data: { source: { rpcId: 'rpc-early' } },
+  }), false);
+  assert.deepEqual(settled, ['settled']);
+  // 已经没有任何待结算项：不会再读历史。
+  const before = reads.length;
+  await tracker.requestRescan('session-one');
+  assert.equal(reads.length, before);
+  tracker.close();
+});
+
+test('consecutive steers in one Session merge into at most two history reads', async () => {
+  let release;
+  const gate = new Promise((done) => { release = done; });
+  const reads = [];
+  const tracker = new SteerReceiptTracker({
+    label: 'unit',
+    readHistory: async () => {
+      reads.push(reads.length + 1);
+      const call = reads.length;
+      await gate;
+      // 第一次读取的快照里只有第一条（后两条是读取在途时才登记的），所以必须
+      // 补跑一遍才能把它们结算掉。
+      const events = [
+        { event: { type: 'user/message', data: { source: { rpcId: 'rpc-1' } } } },
+        { event: { type: 'user/message', data: { source: { rpcId: 'rpc-2' } } } },
+        { event: { type: 'user/message', data: { source: { rpcId: 'rpc-3' } } } },
+      ];
+      return call === 1 ? events.slice(0, 1) : events;
+    },
+  });
+  const settled = [];
+  tracker.register({ sessionId: 'session-one', rpcId: 'rpc-1', settle: () => settled.push(1) });
+  const first = tracker.requestRescan('session-one');
+  // 首次读取在途时连续登记两条：只排一次「读完补一遍」，不会各起一次读取。
+  tracker.register({ sessionId: 'session-one', rpcId: 'rpc-2', settle: () => settled.push(2) });
+  const second = tracker.requestRescan('session-one');
+  tracker.register({ sessionId: 'session-one', rpcId: 'rpc-3', settle: () => settled.push(3) });
+  const third = tracker.requestRescan('session-one');
+  release();
+  await Promise.all([first, second, third]);
+  assert.equal(reads.length, 2, 'one read in flight plus one merged follow-up pass');
+  assert.deepEqual(settled.sort(), [1, 2, 3]);
+  assert.equal(tracker.size, 0);
+  tracker.close();
+});
+
+test('a failed history read only warns and leaves the receipt pending', async () => {
+  const logger = quietLogger();
+  const tracker = new SteerReceiptTracker({
+    label: 'unit',
+    logger,
+    readHistory: async () => { throw new Error('history unavailable'); },
+  });
+  tracker.register({ sessionId: 'session-one', rpcId: 'rpc-1', messageId: 'm1' });
+  assert.equal(await tracker.requestRescan('session-one'), 0);
+  assert.equal(tracker.size, 1, 'the receipt keeps waiting for a mux event');
+  assert.equal(logger.warnings.some((line) => line.includes('could not read the Session history')), true);
+  tracker.close();
+});
+
 test('registration refuses what it cannot settle and close drops everything', () => {
   const tracker = new SteerReceiptTracker({ label: 'unit' });
   assert.equal(tracker.register({ sessionId: 'session-one', rpcId: '' }), false);
@@ -402,6 +482,28 @@ test('an explicit /steer answers once and settles on consumption, not on submit'
   });
   await eventually(() => f.added.includes('✅'));
   assert.equal(f.sent.length, 1, 'settling never sends a second text');
+  await f.bridge.waitForIdle();
+});
+
+test('a consumption event that raced ahead of registration still settles ✅ right away', async () => {
+  const f = bridgeFixture();
+  // 事件已经写进历史（mux 那一份在登记前就被丢掉了），登记时历史里已经消费过。
+  f.setHistory([{ event: { type: 'user/message', seq: 2, data: { turn: 7, source: { rpcId: 'rpc-1' } } } }]);
+  // watcher 存在，但这一个事件不会再从 mux 到达（它早于登记就被丢掉了）。
+  await f.bridge.accept(message('m1', '补充一点'));
+  await eventually(() => f.added.includes('✅'));
+  assert.deepEqual(f.removed, [{ target: { id: 'reaction-m1' }, emoji: '👀' }],
+    'the 👀 is replaced by the done state from the post-registration rescan');
+  // 迟到的同一事件不会重复结算。
+  f.watchers[0].onSessionEvent({
+    sessionId: 'session-one',
+    event: { type: 'user/message', seq: 2, data: { turn: 7, source: { rpcId: 'rpc-1' } } },
+  });
+  await new Promise((done) => setTimeout(done, 20));
+  assert.equal(f.added.filter((emoji) => emoji === '✅').length, 1);
+  assert.equal(f.removed.length, 1);
+  assert.equal(f.sent.filter(({ text }) => text.includes('本轮任务已停止')).length, 0,
+    'a consumed steer never explains a stopped turn');
   await f.bridge.waitForIdle();
 });
 

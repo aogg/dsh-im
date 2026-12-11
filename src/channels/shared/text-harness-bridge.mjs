@@ -898,6 +898,15 @@ export class TextHarnessBridge {
       return false;
     }
     this.#ensureSteerWatch();
+    // 接受成功的 RPC 响应和「被消费」的 user/message 事件没有顺序保证：事件可能
+    // 早于本登记到达而被丢掉。立刻补扫一次有界历史（按会话合并，失败只 warn），
+    // 否则表情会一直停在 👀 直到 30 分钟超时。
+    void Promise.resolve(this.#steerReceipts.requestRescan(sessionId)).catch((error) => {
+      this.#logger.warn?.(
+        `[dsh-im:${this.#descriptor.key}] steer receipt rescan failed:`,
+        error?.message ?? error,
+      );
+    });
     return true;
   }
 

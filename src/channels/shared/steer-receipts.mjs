@@ -27,6 +27,10 @@ const FAILED_REASONS = new Set(['error', 'failed', 'failure']);
 // 一个 session+turn 只发一条文字；表本身只做去重，不做长期记账。
 const MAX_NOTIFIED_TURNS = 500;
 
+// 同会话补扫最多连续跑几遍（每遍只为覆盖「读取期间新登记」的条目），防止病态
+// 情况下无限自激。
+const MAX_RESCAN_PASSES = 3;
+
 /** 回合结束原因 → 'stopped' | 'failed' | null（completed 等不通知）。 */
 export function steerTurnEndKind(reason) {
   const kind = typeof reason === 'string' ? reason : reason?.kind;
@@ -66,6 +70,9 @@ export class SteerReceiptTracker {
   #readHistory;
   #onEmpty;
   #closed = false;
+  // 按会话合并补扫：sessionId → 在途的读取 Promise，以及「读完再补一遍」标记。
+  #rescanning = new Map();
+  #rescanQueued = new Set();
 
   constructor({
     logger = console,
@@ -198,32 +205,82 @@ export class SteerReceiptTracker {
   }
 
   /**
-   * 重连/启动补扫：把 `session.history` 里已经发生过的消费事件补喂回来，断线
-   * 期间漏掉的结算不会把表情永久挂在 👀。只回放 `user/message`——历史里的
-   * turn/end 早已发生过，重放会补发过时的「回合已停止」说明。
+   * 登记后的立即补扫。提交接受的 RPC 响应与被消费的 `user/message` 事件走两条
+   * 不同的通道，**它们之间没有顺序保证**：事件完全可能在 `register()` 之前就到
+   * 达并被丢掉，此时只靠 mux 会一直等到 30 分钟超时——用户看到的是「表情永远
+   * 不动」。所以登记成功后立刻读一次有界的会话历史，把这条提交的 rpcId 补结算
+   * 回来。
+   *
+   * 去重/合并：同一个会话同一时刻最多一次历史读取；读取在途时又登记了新插话，
+   * 只排一次「跑完再补一遍」（覆盖读取快照之后才登记、或因合并被跳过的条目），
+   * 不会因为连续插话而排队 N 次读取。会话一旦没有待结算项就不再读取。
+   *
+   * 失败降级：历史读取失败只记 warn，不影响已经成功的提交，也不重试；这条登记
+   * 继续等 mux 事件（或超时清理）。
    */
+  requestRescan(sessionId = null) {
+    if (this.#closed || !this.#readHistory) return Promise.resolve(0);
+    const sessionIds = typeof sessionId === 'string' && sessionId
+      ? [sessionId]
+      : [...this.#bySession.keys()];
+    const tasks = [];
+    for (const id of sessionIds) {
+      if (!this.#bySession.has(id)) continue;
+      tasks.push(this.#rescanSession(id));
+    }
+    if (tasks.length === 0) return Promise.resolve(0);
+    return Promise.all(tasks).then((counts) => counts.reduce((sum, count) => sum + count, 0));
+  }
+
+  /** 重连补扫：与登记后的补扫同一实现，覆盖全部有待结算项的会话。 */
   async resume() {
-    if (this.#closed || !this.#readHistory) return 0;
-    const sessionIds = [...this.#bySession.keys()];
+    return this.requestRescan(null);
+  }
+
+  #rescanSession(sessionId) {
+    const inFlight = this.#rescanning.get(sessionId);
+    if (inFlight) {
+      // 同会话连续插话：合并成「本次读完后补跑一遍」，而不是各起一次读取。
+      this.#rescanQueued.add(sessionId);
+      return inFlight;
+    }
+    let task;
+    task = (async () => {
+      let settled = 0;
+      for (let pass = 0; pass < MAX_RESCAN_PASSES; pass += 1) {
+        if (this.#closed || !this.#bySession.has(sessionId)) break;
+        settled += await this.#scanSessionOnce(sessionId);
+        // 只有「读取期间又来了登记」才补第二遍；没有就不再多读。
+        if (!this.#rescanQueued.delete(sessionId)) break;
+      }
+      this.#rescanQueued.delete(sessionId);
+      return settled;
+    })().finally(() => {
+      if (this.#rescanning.get(sessionId) === task) this.#rescanning.delete(sessionId);
+    });
+    this.#rescanning.set(sessionId, task);
+    return task;
+  }
+
+  /**
+   * 一次有界历史扫描：只回放 `user/message`（历史里的 turn/end 早已发生过，
+   * 重放会补发过时的「回合已停止」说明）。
+   */
+  async #scanSessionOnce(sessionId) {
+    let events;
+    try {
+      events = await this.#readHistory(sessionId);
+    } catch (error) {
+      this.#warn('could not read the Session history for steer receipts:', error);
+      return 0;
+    }
+    if (this.#closed || !Array.isArray(events)) return 0;
     let settled = 0;
-    for (const sessionId of sessionIds) {
+    for (const row of events) {
       if (this.#closed) break;
-      if (!this.#bySession.has(sessionId)) continue;
-      let events;
-      try {
-        events = await this.#readHistory(sessionId);
-      } catch (error) {
-        this.#warn('could not read the Session history for steer receipts:', error);
-        continue;
-      }
-      if (this.#closed) break;
-      if (!Array.isArray(events)) continue;
-      for (const row of events) {
-        if (this.#closed) break;
-        const event = row?.event ?? row;
-        if (event?.type !== 'user/message') continue;
-        if (this.onSessionEvent(sessionId, event)) settled += 1;
-      }
+      const event = row?.event ?? row;
+      if (event?.type !== 'user/message') continue;
+      if (this.onSessionEvent(sessionId, event)) settled += 1;
     }
     return settled;
   }
@@ -276,6 +333,8 @@ export class SteerReceiptTracker {
   /** 停掉所有计时器并丢弃全部登记（进程/桥关停时调用）。 */
   close() {
     this.#closed = true;
+    this.#rescanQueued.clear();
+    this.#rescanning.clear();
     for (const timer of this.#timers.values()) clearTimeout(timer);
     this.#timers.clear();
     this.#entries.clear();

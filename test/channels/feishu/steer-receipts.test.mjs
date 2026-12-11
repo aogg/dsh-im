@@ -16,7 +16,7 @@ async function eventually(predicate, timeoutMs = 1_000) {
   assert.fail('condition was not met before timeout');
 }
 
-function fixture({ mode = 'steer' } = {}) {
+function fixture({ mode = 'steer', history = [] } = {}) {
   const sent = [];
   const addedReactions = [];
   const removedReactions = [];
@@ -24,6 +24,8 @@ function fixture({ mode = 'steer' } = {}) {
   const steers = [];
   let nextRpc = 0;
   const sessions = new Map([['p2p:ou_owner', 'session-active']]);
+  const historyReads = [];
+  const historyEvents = [...history];
   const state = {
     hasSeen: () => false,
     markSeen: async () => {},
@@ -38,7 +40,13 @@ function fixture({ mode = 'steer' } = {}) {
       watchers.push({ onSessionEvent, onReconnect, signal });
       return Promise.resolve();
     },
-    rpc: async () => ({ events: [] }),
+    rpc: async (method) => {
+      if (method === 'session.history') {
+        historyReads.push(method);
+        return { events: historyEvents };
+      }
+      return {};
+    },
     workspaceSession: (id) => ({
       sessionId: id,
       sessionExists: async () => true,
@@ -90,7 +98,10 @@ function fixture({ mode = 'steer' } = {}) {
     allowedSenderOpenIds: new Set(['ou_owner']),
     logger: { warn() {}, error() {}, info() {} },
   });
-  return { bridge, sent, addedReactions, removedReactions, watchers, steers };
+  return {
+    bridge, sent, addedReactions, removedReactions, watchers, steers, historyReads,
+    setHistory: (events) => { historyEvents.length = 0; historyEvents.push(...events); },
+  };
 }
 
 function event(messageId, text, overrides = {}) {
@@ -171,4 +182,30 @@ test('飞书：显式 /steer 只回一条提交文本，消费后才 DONE', asyn
   });
   await eventually(() => f.addedReactions.some(({ emoji }) => emoji === 'DONE'));
   assert.equal(f.sent.length, 1);
+});
+
+test('飞书：消费事件早于登记到达时，登记后的补扫仍然切 DONE', async (t) => {
+  // 接受成功的 RPC 响应与 user/message 事件没有顺序保证：事件已写进历史、
+  // mux 那份在登记前被丢掉。登记后的立即补扫必须把它结算回来。
+  const f = fixture({
+    history: [{ event: { type: 'user/message', seq: 2, data: { turn: 7, source: { kind: 'user', rpcId: 'rpc-1' } } } }],
+  });
+  t.after(() => f.bridge.close?.());
+  await tick();
+  await f.bridge.accept(event('om_user_race', '补充一点'));
+  await eventually(() => f.addedReactions.some(({ emoji }) => emoji === 'DONE'));
+  assert.deepEqual(f.removedReactions, ['om_user_race'],
+    'OnIt is replaced by DONE from the post-registration history rescan');
+  assert.ok(f.historyReads.length >= 1, 'the registration triggers one bounded history read');
+  assert.equal(f.sent.filter(({ text }) => text.includes('本轮任务已停止')).length, 0,
+    'a consumed steer never explains a stopped turn');
+
+  // 迟到的同一事件不重复结算。
+  f.watchers[0].onSessionEvent({
+    sessionId: 'session-active',
+    event: { type: 'user/message', seq: 2, data: { turn: 7, source: { kind: 'user', rpcId: 'rpc-1' } } },
+  });
+  await new Promise((done) => setTimeout(done, 20));
+  assert.equal(f.addedReactions.filter(({ emoji }) => emoji === 'DONE').length, 1);
+  assert.equal(f.removedReactions.length, 1);
 });

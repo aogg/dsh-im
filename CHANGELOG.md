@@ -20,6 +20,15 @@ This file records the notable changes in each dsh-im release. Its format follows
   `steer-receipt-expired` 日志，避免永久挂着一个「排队中」的表情。
 - 新增 `src/channels/shared/steer-receipts.mjs`（登记表 + 事件判定 + 定时清理 + 重连补扫），中/英/俄三套文案。
 
+### Fixed / 修复
+
+- **插话回执的结算竞态**：接受成功的 RPC 响应与「被消费」的 `user/message` mux 事件走两条通道、
+  顺序无保证；事件早于登记到达时会被丢掉，表情要等 30 分钟超时才清理（表现为「表情永远不动」）。
+  现在登记成功后立刻补扫一次有界会话历史（`session.history`，最多 100 条，只回放 `user/message`）：
+  同一会话同一时刻只有一次读取，读取在途时的新登记只合并成一次「读完再补一遍」（每会话最多 3 遍），
+  连续插话不会各读一次；读取失败只记 warn、不影响已成功的提交；与 mux 结算幂等（迟到事件不会
+  二次结算，也不会误发「回合已停止」说明）。重连 `resume()` 与登记后补扫共用同一实现。
+
 ### Changed / 变更
 
 - `HarnessClient.steerActiveTurn()` 返回值保持 boolean，新增可选 `options.onAccepted(info)`，在接受成功的
@@ -34,10 +43,11 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ### Tests / 测试
 
-- 新增 `test/channels/shared/steer-receipts.test.mjs`（17 条）与 `test/channels/feishu/steer-receipts.test.mjs`
-  （3 条）：接收文案、提交瞬间不完成、rpcId 匹配转完成、abort/error 说明与表情保持、后续消费转完成、
+- 新增 `test/channels/shared/steer-receipts.test.mjs`（21 条）与 `test/channels/feishu/steer-receipts.test.mjs`
+  （4 条）：接收文案、提交瞬间不完成、rpcId 匹配转完成、abort/error 说明与表情保持、后续消费转完成、
   同回合去重、30 分钟清理、重连补扫、队列回落路径不变、无事件流/无 rpcId 时退回旧行为、显式 `/steer`
-  一致、中英俄文案。
+  一致、中英俄文案；**结算竞态**（消费事件早于登记 → 登记后补扫立即切完成、迟到事件不重复结算、
+  不误发停止说明）、同会话连续插话只合并成最多两次历史读取、历史读取失败只 warn。
 - 更新 `test/channels/shared/busy-message-bridges.test.mjs` 中自动插话接收文案断言（13 渠道共用路径）。
 - 全量 `npm run check`（build + test + verify-package）通过，见本次交付说明。
 
@@ -61,6 +71,11 @@ This file records the notable changes in each dsh-im release. Its format follows
   `steer-receipt-expired` is logged.
 - Feishu reuses its existing global event-mux watcher; the channels built on `TextHarnessBridge` subscribe only
   while a receipt is pending and reconnect-resync from `session.history`.
+- **Settlement race fixed**: the accept response and the `user/message` consumption event travel different
+  paths with no ordering guarantee. Registration now immediately rescans a bounded `session.history` (100
+  messages, `user/message` only); reads are merged per session (one in flight plus at most one follow-up pass),
+  a failed read only warns, and settlement stays idempotent (a late duplicate event never settles twice and
+  never sends a stopped-turn notice). Reconnect `resume()` shares the same implementation.
 - The automatic-steer receipt copy changed to the wording above; explicit `/steer` keeps its existing reply.
   DingTalk, QQ, WeCom, WeCom App and Weixin keep their previous "accepted means done" reaction behavior.
 
