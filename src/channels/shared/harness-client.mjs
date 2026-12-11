@@ -1954,10 +1954,28 @@ export class HarnessClient {
     if (typeof text !== 'string' || !text.trim()) {
       throw new TypeError('Steering text is required');
     }
-    const ownership = await this.#refreshControlOwnership(sessionId, control, options);
+    // 渠道要凭这次提交的 rpcId 才能在「回合真的读走这条输入」时结算回执，但
+    // 返回值必须保持 boolean：既有调用点和测试都按真假判断提交结果。所以把
+    // 提交身份通过 onAccepted 交回给调用方，返回值语义不变。
+    const { onAccepted, ...rpcOptions } = options;
+    const inputRpcId = `${this.#rpcIdPrefix}-steer-${randomUUID()}`;
+    const reportAccepted = (ownership) => {
+      if (typeof onAccepted !== 'function') return;
+      try {
+        onAccepted({
+          accepted: true,
+          sessionId,
+          turn: Number.isSafeInteger(ownership?.turn) ? ownership.turn : null,
+          promptRpcId: typeof ownership?.promptRpcId === 'string' ? ownership.promptRpcId : null,
+          rpcId: inputRpcId,
+        });
+      } catch {
+        // 回执登记失败不能影响一次已经成功的插话提交。
+      }
+    };
+    const ownership = await this.#refreshControlOwnership(sessionId, control, rpcOptions);
     if (!ownership || ownership.stopRequested) return false;
     if (this.#activeControlOwnership(sessionId, control) !== ownership) return false;
-    const inputRpcId = `${this.#rpcIdPrefix}-steer-${randomUUID()}`;
     const releaseInputOrigin = registerImInputOrigin(this.#interactionRegistry, inputRpcId);
     try {
       if (this.#controlExecutor) {
@@ -1977,6 +1995,7 @@ export class HarnessClient {
             throw new TypeError('controlExecutor must return a boolean or undefined');
           }
           if (!accepted) releaseInputOrigin();
+          else reportAccepted(ownership);
           return accepted;
         }
       }
@@ -1985,7 +2004,8 @@ export class HarnessClient {
         mode: 'steer',
         content: [{ type: 'text', text }],
         ...clientTimeZoneFields(),
-      }, 30_000, { ...options, rpcId: inputRpcId });
+      }, 30_000, { ...rpcOptions, rpcId: inputRpcId });
+      reportAccepted(ownership);
       return true;
     } catch (error) {
       releaseInputOrigin();

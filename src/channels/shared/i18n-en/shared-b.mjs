@@ -316,4 +316,10 @@ export default {
     'A queued message was interrupted when the service restarted. It was not replayed automatically to avoid running it twice; if it was not processed, please send it again.',
   '已提交补充指令，Agent 会在下一步读取。':
     'Additional instruction submitted; the Agent will read it at the next step.',
+  '已收到插话，已加入当前任务，将在下一步执行。':
+    'Instruction received; it has joined the current task and will run at the next step.',
+  '本轮任务已停止，插话已保留，将在新一轮继续执行。':
+    'This task was stopped. Your instruction is kept and will run in the next turn.',
+  '本轮任务失败，插话已保留，将在新一轮继续执行。':
+    'This task failed. Your instruction is kept and will run in the next turn.',
 };

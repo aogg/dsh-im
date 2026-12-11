@@ -97,6 +97,7 @@ import {
 } from './message-failure.mjs';
 import { logDeliveryFailure } from './delivery-failure-log.mjs';
 import { beginStatusReaction } from './status-reaction.mjs';
+import { SteerReceiptTracker } from './steer-receipts.mjs';
 import { parseNewCommand, startNewConversation, newConversationPendingInteractionMessage, newConversationWhileBusyNotice } from './new-command.mjs';
 
 /** Cap and TTL for the in-memory workspace-picker snapshots behind button presses. */
@@ -271,6 +272,11 @@ export class TextHarnessBridge {
   #autoSteerSameSender = false;
   #autoSteerLimit = 0;
   #coalesceWindowMs = 0;
+  // 待结算插话（busy 模式的自动插话与 /steer）：登记后表情停在 processing，
+  // 只有观察到这条提交被回合取走才切完成态。见 steer-receipts.mjs。
+  #steerReceipts;
+  // 有登记才持有的 mux 订阅（空闲退订），信号随桥关停一起中止。
+  #steerWatch = null;
 
   constructor({
     descriptor,
@@ -353,6 +359,16 @@ export class TextHarnessBridge {
     // the steps at the right points of one turn, so every hook is optional and a
     // channel without one pays no context work at all.
     this.#contextHooks = contextHooks && typeof contextHooks === 'object' ? contextHooks : null;
+    this.#steerReceipts = new SteerReceiptTracker({
+      label: descriptor.key,
+      logger,
+      readHistory: (sessionId) => this.#readSteerHistory(sessionId),
+      onEmpty: () => this.#releaseSteerWatch(),
+    });
+    signal?.addEventListener('abort', () => {
+      this.#steerReceipts.close();
+      this.#releaseSteerWatch();
+    }, { once: true });
     this.#deferred = createDeferredDeliveryCoordinator({ harness, state, signal, logger,
       deliver: (entry, outcome) => this.#deliverDeferredOutcome(entry, outcome),
     });
@@ -483,7 +499,12 @@ export class TextHarnessBridge {
 
     const processing = this.#acceptAcceptedMessage(normalized, messageId, senderId, busyMessageMode);
     void processing.then(
-      () => statusReaction.success(),
+      // 一条被接受的插话返回值是 `{ steered: true }`：这一步只表示「已提交」，
+      // 真实执行要等运行中的回合读走它，所以表情保持排队态，由结算表切完成。
+      (result) => {
+        if (result?.steered === true) return;
+        statusReaction.success();
+      },
       () => statusReaction.error(),
     );
     return processing;
@@ -718,6 +739,13 @@ export class TextHarnessBridge {
         isQueued: () => this.#queues.has(key),
         enqueue: (enqueueOptions) => this.#enqueueMessage(normalized, messageId, senderId, key, enqueueOptions),
         send: (reply) => this.#bot.sendText(normalized.replyTarget, reply),
+        onSteered: (info) => this.#trackSteerReceipt({
+          ...info,
+          key,
+          messageId,
+          target: normalized.replyTarget,
+          reaction: normalized.statusReaction,
+        }),
         queueContext: () => this.#queueContext(key),
         presentQueueNotice: ({ entry, fields }) => this.#presentQueueNotice({
           entry, fields, target: normalized.replyTarget,
@@ -816,9 +844,134 @@ export class TextHarnessBridge {
     }));
   }
 
+  /** Whether this channel can observe Harness events at all. */
+  #canTrackSteerReceipts() {
+    return typeof this.#harness?.watchHarnessEvents === 'function'
+      && !this.#signal?.aborted;
+  }
+
+  /**
+   * Register one accepted steer and keep its 👀 until the running turn really
+   * consumes it. Falls back to settling immediately when the channel has no
+   * event stream or the Harness did not report the submission's rpcId — the
+   * receipt must never stay pending without a way to notice consumption.
+   */
+  #trackSteerReceipt({
+    sessionId, turn, rpcId, messageId, target, reaction,
+  } = {}) {
+    const settleNow = () => {
+      try {
+        reaction?.success?.();
+      } catch {
+        // A status reaction is best effort and never fails the submission.
+      }
+    };
+    if (!this.#canTrackSteerReceipts() || typeof rpcId !== 'string' || !rpcId) {
+      settleNow();
+      return false;
+    }
+    let tracked = false;
+    try {
+      tracked = this.#steerReceipts.register({
+        sessionId,
+        turn,
+        rpcId,
+        messageId,
+        settle: settleNow,
+        expire: () => {
+          try {
+            reaction?.clear?.();
+          } catch {
+            // Clearing an expired reaction is best effort.
+          }
+        },
+        notify: target ? (text) => this.#bot.sendText(target, text) : null,
+      });
+    } catch (error) {
+      this.#logger.warn?.(
+        `[dsh-im:${this.#descriptor.key}] could not track a steer receipt:`,
+        error?.message ?? error,
+      );
+    }
+    if (!tracked) {
+      settleNow();
+      return false;
+    }
+    this.#ensureSteerWatch();
+    return true;
+  }
+
+  /**
+   * One mux subscription for as long as this bridge has pending steer receipts.
+   * A bridge with nothing pending holds none, so an idle channel pays nothing
+   * for a feature it is not using right now.
+   */
+  #ensureSteerWatch() {
+    if (this.#steerWatch || !this.#canTrackSteerReceipts()) return;
+    const controller = new AbortController();
+    this.#steerWatch = controller;
+    const signal = this.#signal
+      ? AbortSignal.any([this.#signal, controller.signal])
+      : controller.signal;
+    try {
+      Promise.resolve(this.#harness.watchHarnessEvents({
+        signal,
+        onSessionEvent: ({ sessionId, event } = {}) => {
+          try {
+            this.#steerReceipts.onSessionEvent(sessionId, event);
+          } catch (error) {
+            this.#logger.warn?.(
+              `[dsh-im:${this.#descriptor.key}] steer receipt event failed:`,
+              error?.message ?? error,
+            );
+          }
+        },
+        // 断线期间丢的 user/message 不会重放：用会话历史补扫 rpcId。
+        onReconnect: () => {
+          void Promise.resolve(this.#steerReceipts.resume()).catch((error) => {
+            this.#logger.warn?.(
+              `[dsh-im:${this.#descriptor.key}] steer receipt resync failed:`,
+              error?.message ?? error,
+            );
+          });
+        },
+      })).catch((error) => {
+        if (!signal.aborted) {
+          this.#logger.warn?.(
+            `[dsh-im:${this.#descriptor.key}] steer receipt watcher stopped:`,
+            error?.message ?? error,
+          );
+        }
+      });
+    } catch (error) {
+      this.#steerWatch = null;
+      this.#logger.warn?.(
+        `[dsh-im:${this.#descriptor.key}] steer receipt watcher failed to start:`,
+        error?.message ?? error,
+      );
+    }
+  }
+
+  #releaseSteerWatch() {
+    if (!this.#steerWatch) return;
+    const controller = this.#steerWatch;
+    this.#steerWatch = null;
+    controller.abort();
+  }
+
+  /** Bounded history read for post-reconnect receipt recovery. */
+  async #readSteerHistory(sessionId) {
+    if (typeof this.#harness?.rpc !== 'function') return [];
+    const history = await this.#harness.rpc(
+      'session.history',
+      { sessionId, maxMessages: 100 },
+      30_000,
+    );
+    return Array.isArray(history?.events) ? history.events : [];
+  }
+
   /** A steered message became part of the in-flight turn: settle its receipt. */
-  async #settleSteeredTurn(author, messageId, key) {
-    author.steered += 1;
+  async #settleSteeredTurn(author, messageId, key) {    author.steered += 1;
     if (!this.#state.hasSeen(messageId)) await this.#state.markSeen(messageId);
     this.#status.messagesReceived += 1;
     this.#status.lastMessageAt = new Date().toISOString();
@@ -1198,6 +1351,19 @@ export class TextHarnessBridge {
               };
             },
           ),
+          // 显式 `/steer` 已经回一条文本；这里只把提交身份接过来，让表情等
+          // 运行中的回合真正读走它再切完成。无法观察事件的渠道保持旧行为。
+          ...(this.#canTrackSteerReceipts()
+            ? {
+              onSteerAccepted: (info) => this.#trackSteerReceipt({
+                ...info,
+                key,
+                messageId,
+                target,
+                reaction: message.statusReaction,
+              }),
+            }
+            : {}),
         },
       );
       if (result?.stopped) {
@@ -1210,6 +1376,8 @@ export class TextHarnessBridge {
         if (reply) await this.#bot.sendText(target, reply);
       }
       this.#status.lastError = null;
+      // 被接受的 `/steer`：提交身份已登记，接受方（accept）不要再把表情判完成。
+      return result?.steered === true ? { steered: true } : undefined;
     } catch (error) {
       if (error?.code === 'turn-stopped' || this.#signal?.aborted) {
         message.statusReaction?.clear();

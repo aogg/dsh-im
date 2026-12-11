@@ -36,21 +36,44 @@ export function isControlCommand(text) {
   return typeof text === 'string' && CONTROL_COMMAND.test(text.trim());
 }
 
-// Shared by explicit /steer and ordinary messages configured to steer. A false
+// Shared by explicit /steer and ordinary messages configured to steer. A null
 // result guarantees no submission; exceptions must never trigger a second ask.
+// A truthy result carries the accepted submission's identity so the channel can
+// settle the user's receipt only when the turn really consumes the input:
+// `{ accepted: true, sessionId, turn, rpcId }` (`rpcId` is null on a Harness
+// that does not report it, and the channel then keeps the old "accepted means
+// done" behavior).
 export async function steerMessage(text, harness, state, key, {
-  signal, control, enhancement, pendingInteraction = false,
+  signal, control, enhancement, pendingInteraction = false, onAccepted,
 } = {}) {
-  if (pendingInteraction) return false;
+  if (pendingInteraction) return null;
   const session = boundSession(harness, state, key);
-  if (!session) return false;
+  if (!session) return null;
   if (typeof session.steerActiveTurn !== 'function') {
     throw new TypeError('Harness session does not support steering active turns');
   }
   const steering = enhancement
     ? enhanceContextContent(text, enhancement.snapshot, enhancement.source)
     : text;
-  return session.steerActiveTurn(steering, control, requestOptions(signal));
+  const options = requestOptions(signal);
+  let accepted = null;
+  if (typeof onAccepted === 'function') {
+    options.onAccepted = (info) => {
+      if (info && typeof info === 'object') accepted = info;
+      onAccepted(info);
+    };
+  }
+  const steered = await session.steerActiveTurn(steering, control, options);
+  if (!steered) return null;
+  const boundId = accepted?.sessionId ?? (typeof state?.sessionFor === 'function'
+    ? state.sessionFor(key)
+    : null);
+  return {
+    accepted: true,
+    sessionId: typeof boundId === 'string' && boundId ? boundId : null,
+    turn: Number.isSafeInteger(accepted?.turn) ? accepted.turn : null,
+    rpcId: typeof accepted?.rpcId === 'string' && accepted.rpcId ? accepted.rpcId : null,
+  };
 }
 
 /**
@@ -90,6 +113,10 @@ export async function runControlCommand(text, harness, state, key, {
   control,
   deferredDelivery,
   enhancement,
+  // A channel that can observe Harness events passes this in to settle its
+  // receipt only when the running turn really consumes the input. Without it
+  // the command behaves exactly as before (one reply, reaction settled at once).
+  onSteerAccepted,
 } = {}) {
   if (!isControlCommand(text)) return null;
   const command = text.trim();
@@ -166,9 +193,20 @@ export async function runControlCommand(text, harness, state, key, {
   // A mid-turn correction carries the same provenance as the message that
   // opened the turn, so a group member who steers is identified too.
   const steered = await steerMessage(instruction, harness, state, key, {
-    signal, control, enhancement,
+    signal,
+    control,
+    enhancement,
+    ...(typeof onSteerAccepted === 'function' ? { onAccepted: onSteerAccepted } : {}),
   });
-  return steered
-    ? commandResult(t('已提交补充指令，Agent 会在下一步读取。'))
-    : commandResult(t('任务已结束，没有正在运行的任务，无法补充指令。请直接发送消息开始新任务。'));
+  if (!steered) {
+    return commandResult(t('任务已结束，没有正在运行的任务，无法补充指令。请直接发送消息开始新任务。'));
+  }
+  // `/steer` already answers with one reply; the reaction stays in the queue
+  // state until the running turn consumes the input, so the caller must not
+  // settle it on this return. `steered` is only flagged when the channel can
+  // actually observe that consumption.
+  return commandResult(
+    t('已提交补充指令，Agent 会在下一步读取。'),
+    steered.rpcId ? { steered: true } : {},
+  );
 }

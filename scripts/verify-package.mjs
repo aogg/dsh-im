@@ -180,7 +180,10 @@ if (client.includes('settings.plugins.tab') || clientSources.includes('settings.
 // row shape: notification events and delivery-target recipients). Model
 // options settings adds two checkbox-input templates — one provider switch that
 // also carries role="switch" for the provider-level toggle, one per-model row —
-// so it contributes two checkboxes and the only extra switch.
+// so it contributes two checkboxes and the only extra switch. The channel card's
+// per-bot enable/disable toggle adds one more role="switch" template (a
+// switch-shaped button, not a checkbox): it is the fifth switch and leaves the
+// checkbox count unchanged.
 const contextEditorSource = await readFile(resolve(root, 'plugin-src/client/context-enhancement.js'), 'utf8');
 const deliverySettingsSource = await readFile(resolve(root, 'plugin-src/client/delivery-settings.js'), 'utf8');
 const emailSettingsSource = await readFile(resolve(root, 'plugin-src/client/channels/email/index.js'), 'utf8');
@@ -189,6 +192,8 @@ const botGeneralSettingsSource = await readFile(resolve(root, 'plugin-src/client
 const conversationDirectorySettingsSource = await readFile(resolve(root, 'plugin-src/client/channels/feishu/conversation-directory-settings.js'), 'utf8');
 const notificationSettingsSource = await readFile(resolve(root, 'plugin-src/client/notification-settings.js'), 'utf8');
 const modelOptionsSettingsSource = await readFile(resolve(root, 'plugin-src/client/model-options-settings.js'), 'utf8');
+// 渠道机器人卡片上的启用/停用开关（role="switch" 的按钮，不是 checkbox）。
+const channelCardMetaSource = await readFile(resolve(root, 'plugin-src/client/channel-card-meta.js'), 'utf8');
 const otherClientSources = clientSources
   .replace(contextEditorSource, '')
   .replace(deliverySettingsSource, '')
@@ -197,7 +202,8 @@ const otherClientSources = clientSources
   .replace(botGeneralSettingsSource, '')
   .replace(conversationDirectorySettingsSource, '')
   .replace(notificationSettingsSource, '')
-  .replace(modelOptionsSettingsSource, '');
+  .replace(modelOptionsSettingsSource, '')
+  .replace(channelCardMetaSource, '');
 if (/role:\s*["']switch|type:\s*["']checkbox/.test(otherClientSources)
   || (deliverySettingsSource.match(/type:\s*["']checkbox["']/g) ?? []).length !== 1
   || /role:\s*["']switch["']/u.test(deliverySettingsSource)
@@ -211,7 +217,9 @@ if (/role:\s*["']switch|type:\s*["']checkbox/.test(otherClientSources)
   || /role:\s*["']switch["']/u.test(notificationSettingsSource)
   || (modelOptionsSettingsSource.match(/type:\s*["']checkbox["']/g) ?? []).length !== 2
   || (modelOptionsSettingsSource.match(/role:\s*["']switch["']/g) ?? []).length !== 1
-  || (client.match(/role:\s*["']switch["']/g) ?? []).length !== 4
+  || (channelCardMetaSource.match(/role:\s*["']switch["']/g) ?? []).length !== 1
+  || /type:\s*["']checkbox["']/u.test(channelCardMetaSource)
+  || (client.match(/role:\s*["']switch["']/g) ?? []).length !== 5
   || (client.match(/type:\s*["']checkbox["']/g) ?? []).length !== 11) {
   throw new Error('checkable inputs must be limited to context enhancement, Session sync, email settings, Telegram thinking traces, Feishu panel settings, conversation-directory settings, and notification settings');
 }

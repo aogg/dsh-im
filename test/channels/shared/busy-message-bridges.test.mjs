@@ -78,7 +78,7 @@ function fixture(channel, { mode = 'queue', canCommand = true } = {}) {
   };
   const sendText = async (...args) => {
     const serialized = JSON.stringify(args);
-    if (failReceipt && serialized.includes('已提交补充指令')) throw new Error('receipt failed');
+    if (failReceipt && serialized.includes('已收到插话')) throw new Error('receipt failed');
     replies.push(serialized);
     return { messageId: 'reply', message_id: 'reply', id: 'reply' };
   };
@@ -143,7 +143,7 @@ for (const channel of channels) {
     assert.equal(f.steers.length, 1);
     assert.match(f.steers[0].text, /correct the task/);
     assert.match(f.steers[0].text, new RegExp(`"senderId":"${group ? 'second-actor' : 'actor'}"`));
-    assert.ok(f.replies.some((text) => text.includes('已提交补充指令')));
+    assert.ok(f.replies.some((text) => text.includes('已收到插话')));
     await f.bridge.accept(f.message('version', '/version', { group }));
     assert.equal(f.steers.length, 1);
     await f.bridge.accept(f.message('clear', '/clear', { group }));

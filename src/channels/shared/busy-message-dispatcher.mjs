@@ -82,15 +82,31 @@ export class BusyMessageDispatcher {
       status.messagesReceived = (status.messagesReceived ?? 0) + 1;
       status.lastMessageAt = new Date().toISOString();
       signal?.throwIfAborted();
+      let accepted = null;
       const submitted = await steerMessage(text, harness, state, key, {
-        signal, control, enhancement, pendingInteraction: pendingInteraction(),
+        signal,
+        control,
+        enhancement,
+        pendingInteraction: pendingInteraction(),
+        onAccepted: (info) => { if (info && typeof info === 'object') accepted = info; },
       });
       if (!submitted) return queue(true);
       // Submission is final even if its receipt fails.
-      await send(t('已提交补充指令，Agent 会在下一步读取。'));
-      await onSteered?.();
+      await send(t('已收到插话，已加入当前任务，将在下一步执行。'));
+      // The receipt is only fully settled once the running turn consumes this
+      // submission, so hand its identity (rpcId) to the channel. A channel that
+      // cannot observe events (or a Harness that never reports rpcId) keeps the
+      // old behavior and settles immediately.
+      await onSteered?.({
+        key,
+        messageId,
+        text,
+        sessionId: submitted.sessionId ?? accepted?.sessionId ?? null,
+        turn: submitted.turn ?? null,
+        rpcId: submitted.rpcId ?? null,
+      });
       status.lastError = null;
-      return {};
+      return { steered: true };
     };
 
     const previous = this.#tails.get(key);
@@ -106,10 +122,11 @@ export class BusyMessageDispatcher {
     const task = routed.catch(async (error) => {
       await report(error);
       return {};
-    }).then(({ completion }) => completion).finally(() => {
-      acceptedMessageIds.delete(messageId);
-      this.#tasks.delete(task);
-    });
+    }).then((result) => (result?.steered === true ? { steered: true } : result?.completion))
+      .finally(() => {
+        acceptedMessageIds.delete(messageId);
+        this.#tasks.delete(task);
+      });
     this.#tasks.add(task);
     return task;
   }

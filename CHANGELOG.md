@@ -4,6 +4,66 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.54] - 2026-12-11
+
+### Added / 新增
+
+- **插话状态回执**：插话（busy 模式自动插话与显式 `/steer`）不再「提交即完成」。提交被服务端接受后
+  立刻回复原消息「已收到插话，已加入当前任务，将在下一步执行。」，表情保持排队态（飞书 OnIt / 其余渠道 👀）；
+  只有观察到 `user/message` 事件里 `data.source.rpcId` 等于本次提交的 inputRpcId（说明运行中的回合真的
+  读走了这条补充指令）才切成完成态（飞书 DONE、👀 渠道换 ✅/✔），完成不再发第二条文字。
+- **终止/失败说明**：回合以 aborted / cancelled / stopped 或 error / failed 结束、而插话尚未被消费时，
+  回一条说明（停止：「本轮任务已停止，插话已保留，将在新一轮继续执行。」；失败：「本轮任务失败，插话已
+  保留，将在新一轮继续执行。」），表情**继续排队**，等新一轮真正取走它再切完成。同一 session + turn
+  只发一条，多条插话共用一条说明。
+- **超时清理**：30 分钟既没有消费事件也没有后续回合时清掉表情（不发消息）并记
+  `steer-receipt-expired` 日志，避免永久挂着一个「排队中」的表情。
+- 新增 `src/channels/shared/steer-receipts.mjs`（登记表 + 事件判定 + 定时清理 + 重连补扫），中/英/俄三套文案。
+
+### Changed / 变更
+
+- `HarnessClient.steerActiveTurn()` 返回值保持 boolean，新增可选 `options.onAccepted(info)`，在接受成功的
+  那一刻回传 `{ accepted, sessionId, turn, promptRpcId, rpcId }`；`steerMessage()` 改为返回提交身份对象或
+  `null`（调用点仍只判断真假）。`BusyMessageDispatcher.dispatch()` 在插话被接受时解析为 `{ steered: true }`，
+  渠道据此跳过「提交即完成」的表情结算。
+- 飞书复用已有全局 mux 订阅喂入登记表（不再新增订阅）；复用 `TextHarnessBridge` 的 7 个渠道仅在有待结算
+  插话时按需订阅 mux、结清即退订，重连用 `session.history` 补扫 rpcId。
+- 自动插话的接收文案由「已提交补充指令，Agent 会在下一步读取。」改为「已收到插话，已加入当前任务，将在
+  下一步执行。」；显式 `/steer` 保持原有回复文本不变（不重复发第二条通知）。
+- 钉钉、QQ、企业微信、企业微信应用、微信个人号等独立桥接渠道本次不改：仍为「提交即完成」的表情语义。
+
+### Tests / 测试
+
+- 新增 `test/channels/shared/steer-receipts.test.mjs`（17 条）与 `test/channels/feishu/steer-receipts.test.mjs`
+  （3 条）：接收文案、提交瞬间不完成、rpcId 匹配转完成、abort/error 说明与表情保持、后续消费转完成、
+  同回合去重、30 分钟清理、重连补扫、队列回落路径不变、无事件流/无 rpcId 时退回旧行为、显式 `/steer`
+  一致、中英俄文案。
+- 更新 `test/channels/shared/busy-message-bridges.test.mjs` 中自动插话接收文案断言（13 渠道共用路径）。
+- 全量 `npm run check`（build + test + verify-package）通过，见本次交付说明。
+
+### Docs / 文档
+
+- 新增 `docs/方案/插话状态回执方案.md`：状态机、事件来源、失败分类、去重与超时、各渠道能力差异、与建议
+  实现的差异（`onAccepted` 代替改返回值）。
+- `package.json` 版本 5.8.53 → 5.8.54；`lib/` 产物由本次构建重新生成。
+
+### English
+
+- **Steer status receipts**: an accepted steer (busy-mode auto steer and explicit `/steer`) replies once to the
+  original message ("Instruction received; it has joined the current task and will run at the next step.") and
+  keeps its queued reaction (Feishu OnIt, 👀 elsewhere). The reaction only turns into the done state once the
+  running turn consumes the submission (`user/message` whose `data.source.rpcId` matches the submitted input
+  rpcId). Settling sends no second text.
+- When a turn ends as aborted/cancelled/stopped or error/failed before the steer is consumed, one explanation is
+  sent per session+turn ("This task was stopped/failed. Your instruction is kept and will run in the next turn.")
+  and the queued reaction is kept until the next turn really consumes it.
+- A receipt without any consumption event expires after 30 minutes: the reaction is cleared (no text) and
+  `steer-receipt-expired` is logged.
+- Feishu reuses its existing global event-mux watcher; the channels built on `TextHarnessBridge` subscribe only
+  while a receipt is pending and reconnect-resync from `session.history`.
+- The automatic-steer receipt copy changed to the wording above; explicit `/steer` keeps its existing reply.
+  DingTalk, QQ, WeCom, WeCom App and Weixin keep their previous "accepted means done" reaction behavior.
+
 ## [5.8.53] - 2026-12-04
 
 ### Added / 新增

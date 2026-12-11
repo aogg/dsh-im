@@ -1,0 +1,174 @@
+// 飞书插话回执：提交接受后表情保持 OnIt，事件流里出现 source.rpcId 匹配的
+// user/message 才切 DONE；回合停止/失败时回一条说明并继续排队。
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { FeishuHarnessBridge } from '../../../src/channels/feishu/bridge.mjs';
+
+const tick = () => new Promise((done) => setImmediate(done));
+async function eventually(predicate, timeoutMs = 1_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((done) => setTimeout(done, 5));
+  }
+  assert.fail('condition was not met before timeout');
+}
+
+function fixture({ mode = 'steer' } = {}) {
+  const sent = [];
+  const addedReactions = [];
+  const removedReactions = [];
+  const watchers = [];
+  const steers = [];
+  let nextRpc = 0;
+  const sessions = new Map([['p2p:ou_owner', 'session-active']]);
+  const state = {
+    hasSeen: () => false,
+    markSeen: async () => {},
+    sessionFor: (key) => sessions.get(key) ?? null,
+    setSession: async (key, value) => sessions.set(key, value),
+    clearSession: async (key) => sessions.delete(key),
+  };
+  const harness = {
+    currentBusyMessageMode: () => mode,
+    ensureRunning: async () => true,
+    watchHarnessEvents: ({ signal, onSessionEvent, onReconnect } = {}) => {
+      watchers.push({ onSessionEvent, onReconnect, signal });
+      return Promise.resolve();
+    },
+    rpc: async () => ({ events: [] }),
+    workspaceSession: (id) => ({
+      sessionId: id,
+      sessionExists: async () => true,
+      steerActiveTurn: async (text, control, options) => {
+        const rpcId = `rpc-${++nextRpc}`;
+        steers.push({ text, control, rpcId });
+        options?.onAccepted?.({ accepted: true, sessionId: id, turn: 7, rpcId });
+        return true;
+      },
+    }),
+  };
+  const client = {
+    im: { v1: { message: {
+      create: async (request) => {
+        sent.push({
+          chatId: request.data.receive_id,
+          text: JSON.parse(request.data.content).text,
+          replyTo: null,
+        });
+        return { code: 0, data: { message_id: `om_reply_${sent.length}` } };
+      },
+      reply: async (request) => {
+        sent.push({
+          chatId: request.path.message_id,
+          text: JSON.parse(request.data.content).text,
+          replyTo: request.path.message_id,
+        });
+        return { code: 0, data: { message_id: `om_reply_${sent.length}` } };
+      },
+    } } },
+  };
+  const channel = {
+    addReaction: async (messageId, emoji) => {
+      addedReactions.push({ messageId, emoji });
+      return { messageId, emoji };
+    },
+    removeReaction: async (target) => { removedReactions.push(target); },
+  };
+  const bridge = new FeishuHarnessBridge({
+    client,
+    channel,
+    harness,
+    state,
+    status: {
+      messagesReceived: 0, messagesReplied: 0, messagesRejected: 0,
+      lastMessageAt: null, lastReplyAt: null, lastRejectedAt: null, lastError: null,
+      reactionsAdded: 0, reactionsRemoved: 0, reactionErrors: 0,
+    },
+    allowedSenderOpenIds: new Set(['ou_owner']),
+    logger: { warn() {}, error() {}, info() {} },
+  });
+  return { bridge, sent, addedReactions, removedReactions, watchers, steers };
+}
+
+function event(messageId, text, overrides = {}) {
+  const { senderOpenId = 'ou_owner', ...messageOverrides } = overrides;
+  return {
+    sender: { sender_type: 'user', sender_id: { open_id: senderOpenId } },
+    message: {
+      message_id: messageId,
+      message_type: 'text',
+      chat_type: 'p2p',
+      chat_id: 'oc_chat',
+      content: JSON.stringify({ text }),
+      ...messageOverrides,
+    },
+  };
+}
+
+test('飞书：自动插话提交后保持 OnIt，消费后切 DONE', async (t) => {
+  const f = fixture();
+  t.after(() => f.bridge.close?.());
+  await tick();
+  await f.bridge.accept(event('om_user_1', '补充一点'));
+  await f.bridge.waitForIdle();
+
+  assert.deepEqual(f.sent.map(({ text }) => text), ['已收到插话，已加入当前任务，将在下一步执行。']);
+  assert.equal(f.sent[0].replyTo, 'om_user_1', 'the receipt replies to the original message');
+  assert.deepEqual(f.addedReactions, [{ messageId: 'om_user_1', emoji: 'OnIt' }],
+    'the submission acknowledges with the queued reaction only');
+  assert.equal(f.watchers.length, 1);
+
+  f.watchers[0].onSessionEvent({
+    sessionId: 'session-active',
+    event: { type: 'user/message', seq: 3, data: { turn: 7, source: { kind: 'user', rpcId: 'rpc-1' } } },
+  });
+  await eventually(() => f.addedReactions.some(({ emoji }) => emoji === 'DONE'));
+  assert.deepEqual(f.removedReactions, ['om_user_1'], 'the queued reaction is removed for the done one');
+  assert.equal(f.sent.length, 1, 'a consumed steer never sends a second text');
+});
+
+test('飞书：回合停止时回一条说明、表情继续排队，下一轮消费才 DONE', async (t) => {
+  const f = fixture();
+  t.after(() => f.bridge.close?.());
+  await tick();
+  await f.bridge.accept(event('om_user_1', '补充一点'));
+  await f.bridge.waitForIdle();
+
+  f.watchers[0].onSessionEvent({
+    sessionId: 'session-active',
+    event: { type: 'turn/end', seq: 4, data: { turn: 7, reason: { kind: 'aborted' } } },
+  });
+  await eventually(() => f.sent.some(({ text }) => text.includes('本轮任务已停止')));
+  assert.equal(f.sent.filter(({ text }) => text.includes('本轮任务已停止')).length, 1);
+  assert.deepEqual(f.addedReactions.map(({ emoji }) => emoji), ['OnIt'],
+    'a stopped turn keeps the queued reaction');
+
+  f.watchers[0].onSessionEvent({
+    sessionId: 'session-active',
+    event: { type: 'user/message', seq: 9, data: { turn: 8, source: { kind: 'user', rpcId: 'rpc-1' } } },
+  });
+  await eventually(() => f.addedReactions.some(({ emoji }) => emoji === 'DONE'));
+});
+
+test('飞书：显式 /steer 只回一条提交文本，消费后才 DONE', async (t) => {
+  const f = fixture();
+  t.after(() => f.bridge.close?.());
+  await tick();
+  await f.bridge.accept(event('om_user_2', '/steer 加一句'));
+  await f.bridge.waitForIdle();
+
+  assert.deepEqual(f.sent.map(({ text }) => text), ['已提交补充指令，Agent 会在下一步读取。']);
+  assert.deepEqual(f.addedReactions.map(({ emoji }) => emoji), ['OnIt'],
+    'the command reply does not settle the reaction on submit');
+  assert.equal(f.steers.length, 1);
+
+  f.watchers[0].onSessionEvent({
+    sessionId: 'session-active',
+    event: { type: 'user/message', seq: 5, data: { turn: 7, source: { kind: 'user', rpcId: 'rpc-1' } } },
+  });
+  await eventually(() => f.addedReactions.some(({ emoji }) => emoji === 'DONE'));
+  assert.equal(f.sent.length, 1);
+});

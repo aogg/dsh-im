@@ -120,6 +120,7 @@ import {
 } from '../shared/message-failure.mjs';
 import { extractConnectionEvidence } from '../shared/connection-error.mjs';
 import { beginStatusReaction } from '../shared/status-reaction.mjs';
+import { SteerReceiptTracker } from '../shared/steer-receipts.mjs';
 import {
   COMMAND_PERMISSION_DENIED_MESSAGE,
   evaluateInboundAccess,
@@ -928,6 +929,8 @@ export class FeishuHarnessBridge {
   #resolveNotificationProvider = null;
   /** The global event-mux watcher (one per bridge). */
   #eventWatcher = null;
+  /** 待结算插话：提交已接受、等运行中的回合真正读走再切完成表情。 */
+  #steerReceipts;
   #deferred;
   /** Serializes completion work per session without blocking unrelated sessions. */
   #eventTails = new Map();
@@ -1109,6 +1112,14 @@ export class FeishuHarnessBridge {
       harness, state, signal, logger, watch: false,
       deliver: (entry, outcome) => this.#deliverDeferredOutcome(entry, outcome),
     });
+    // 插话回执结算表：飞书本来就订阅了全局 mux（#eventWatcher），事件直接喂给
+    // 它，不需要第二份订阅；没有 mux 时退回「提交即完成」的旧行为。
+    this.#steerReceipts = new SteerReceiptTracker({
+      label: 'feishu',
+      logger,
+      readHistory: (sessionId) => this.#readSteerHistory(sessionId),
+    });
+    this.#signal?.addEventListener('abort', () => this.#steerReceipts.close(), { once: true });
     // 运行中区块的去抖窗口与全部登记项必须在 bridge 关停时一起清掉，否则关停后
     // 还会再取数、再打飞书接口。
     if (this.#runningSessionsFor) {
@@ -1649,10 +1660,14 @@ export class FeishuHarnessBridge {
         key,
         commandMessage,
         commandRunner,
+        { reaction: processingReaction },
       );
       let current;
       current = processing
-        .then(() => this.#finishReaction(messageId, processingReaction, 'DONE'))
+        // 被接受的 `/steer`：提交身份已登记，表情等运行中的回合读走它再切完成。
+        .then((result) => (result?.steered === true
+          ? undefined
+          : this.#finishReaction(messageId, processingReaction, 'DONE')))
         .catch((error) => this.#handleMessageFailure(
           event,
           messageId,
@@ -1821,7 +1836,13 @@ export class FeishuHarnessBridge {
       presentQueueNotice: ({ entry, fields }) => this.#presentQueueNotice({
         entry, fields, chatId: event.message.chat_id, replyTo: messageId,
       }),
-      onSteered: () => this.#finishReaction(messageId, processingReaction, 'DONE'),
+      onSteered: (info) => this.#trackSteerReceipt({
+        ...info,
+        key,
+        messageId,
+        chatId: event.message.chat_id,
+        reaction: processingReaction,
+      }),
       onError: (error) => this.#handleMessageFailure(event, messageId, processingReaction, error, key),
     });
   }
@@ -3000,7 +3021,9 @@ export class FeishuHarnessBridge {
     return this.#pendingInteractions.has(key) || this.#approvals.hasPending(key);
   }
 
-  async #processFastCommand(event, messageId, key, message, runner) {
+  async #processFastCommand(event, messageId, key, message, runner, {
+    reaction = null,
+  } = {}) {
     this.#signal?.throwIfAborted();
     if (this.#state.hasSeen(messageId)) return;
     await this.#state.markSeen(messageId);
@@ -3031,6 +3054,19 @@ export class FeishuHarnessBridge {
             threadId: event.message.thread_id,
           }),
         ),
+        // 显式 `/steer` 已回一条文本；这里只接管提交身份，让表情等回合真正
+        // 读走这条输入再切完成。没有 mux 时保持旧行为（命令返回不置 steered）。
+        ...(this.#canTrackSteerReceipts()
+          ? {
+            onSteerAccepted: (info) => this.#trackSteerReceipt({
+              ...info,
+              key,
+              messageId,
+              chatId: event.message.chat_id,
+              reaction,
+            }),
+          }
+          : {}),
       },
     );
     if (result?.stopped) {
@@ -3043,6 +3079,7 @@ export class FeishuHarnessBridge {
       if (reply) await this.#send(event.message.chat_id, reply, { replyTo: event.message.message_id });
     }
     this.#status.lastError = null;
+    return result?.steered === true ? { steered: true } : undefined;
   }
 
   async #handle(event, key, { alreadyRecorded = false } = {}) {
@@ -6545,6 +6582,10 @@ export class FeishuHarnessBridge {
         onReconnect: () => {
           void this.#compensateMissedEvents();
           void this.#deferred.resume();
+          // 断线期间丢掉的 user/message 不会重放：用会话历史补扫插话的 rpcId。
+          void Promise.resolve(this.#steerReceipts.resume()).catch((error) => {
+            this.#logger.warn?.('[dsh-feishu] steer receipt resync failed:', error?.message ?? String(error));
+          });
           for (const mirror of this.#sessionSyncTurns.values()) {
             if (!mirror.finishedAt) void this.#checkMirror(mirror);
           }
@@ -7072,6 +7113,14 @@ export class FeishuHarnessBridge {
       || !event
       || typeof event !== 'object'
       || !validEventSeq(event.seq)) return;
+
+    // 插话回执结算：必须在下面 session-sync 的早退之前——`user/message` 与
+    // `turn/end` 都是结算依据，而那段早退只把 turn/end 放行。
+    try {
+      this.#steerReceipts.onSessionEvent(sessionId, event);
+    } catch (error) {
+      this.#logger.warn?.('[dsh-feishu] steer receipt event failed:', error?.message ?? String(error));
+    }
 
     // 运行中会话区块：只有回合边界改变「运行中」数量——turn/start（开跑，含新建
     // 会话的第一个回合）与 turn/end（跑完）各投递一次刷新调度，tool/call、
@@ -9492,6 +9541,63 @@ export class FeishuHarnessBridge {
       return t('_正在使用 {name}…_', { name: update.name || t('工具') });
     }
     return t('_{text}_', { text: update.text || t('正在处理…') });
+  }
+
+  /** 飞书只有在拿到全局事件流时才能观察「插话被取走」，否则保持旧行为。 */
+  #canTrackSteerReceipts() {
+    return typeof this.#harness?.watchHarnessEvents === 'function' && !this.#signal?.aborted;
+  }
+
+  /**
+   * 一条已接受的插话（busy 模式自动插话或显式 `/steer`）：表情保持 OnIt，
+   * 直到 mux 里出现 source.rpcId 匹配的 user/message，或回合以停止/失败结束
+   * 给出一次说明（表情继续排队，等下一轮真正消费）。
+   */
+  #trackSteerReceipt({ sessionId, turn, rpcId, messageId, chatId, reaction } = {}) {
+    const settleNow = () => {
+      if (!reaction) return;
+      this.#finishReaction(messageId, reaction, 'DONE');
+    };
+    if (!this.#canTrackSteerReceipts() || typeof rpcId !== 'string' || !rpcId) {
+      settleNow();
+      return false;
+    }
+    let tracked = false;
+    try {
+      tracked = this.#steerReceipts.register({
+        sessionId,
+        turn,
+        rpcId,
+        messageId,
+        settle: settleNow,
+        expire: () => {
+          try {
+            reaction?.clear?.();
+          } catch {
+            // 清理过期表情是尽力而为，不影响任何消息处理。
+          }
+        },
+        notify: chatId
+          ? (text) => this.#send(chatId, text, { replyTo: messageId })
+          : null,
+      });
+    } catch (error) {
+      this.#logger.warn?.('[dsh-feishu] could not track a steer receipt:', error?.message ?? String(error));
+    }
+    if (!tracked) {
+      settleNow();
+      return false;
+    }
+    // 理论上 watcher 已随桥启动；这里只兜底「首个消息早于 construction 的微任务」。
+    this.#ensureEventWatcher();
+    return true;
+  }
+
+  /** 重连补扫用的有界历史读取。 */
+  async #readSteerHistory(sessionId) {
+    if (typeof this.#harness?.rpc !== 'function') return [];
+    const history = await this.#harness.rpc('session.history', { sessionId, maxMessages: 100 }, 30_000);
+    return Array.isArray(history?.events) ? history.events : [];
   }
 
   #beginReaction(messageId) {
