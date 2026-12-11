@@ -19,6 +19,7 @@ import {
   workspaceSwitchNotice,
 } from './workspace-command.mjs';
 import { resolveNextMessageModel } from './next-message-model.mjs';
+import { normalizeBusyMessageMode } from './message-mode.mjs';
 import { runStatusCommand } from './status-command.mjs';
 import { buildImPlanningStatus } from './im-status.mjs';
 import { runCompactCommand } from './compact-command.mjs';
@@ -485,6 +486,13 @@ export class TextHarnessBridge {
     this.#acceptedMessageIds.set(messageId, contextSnapshot === undefined
       ? captureContextEnhancement(this.#contextEnhancement, message?.kind)
       : contextSnapshot);
+    // A message that may still become a mid-turn steer must not claim "queued"
+    // before the submission is accepted. Only steer mode defers: every other
+    // message keeps its reaction on arrival. Any lane this message takes that is
+    // not a steer starts the deferred handle (see #startReaction call sites).
+    const deferReaction = normalizeBusyMessageMode(
+      busyMessageMode ?? this.#harness?.currentBusyMessageMode?.(),
+    ) === 'steer';
     const statusReaction = beginStatusReaction({
       adapter: this.#bot,
       target: normalized.kind === 'direct' || normalized.addressed === true
@@ -494,6 +502,7 @@ export class TextHarnessBridge {
       status: this.#status,
       logger: this.#logger,
       label: this.#descriptor.key,
+      deferStart: deferReaction,
     });
     normalized.statusReaction = statusReaction;
 
@@ -501,8 +510,11 @@ export class TextHarnessBridge {
     void processing.then(
       // 一条被接受的插话返回值是 `{ steered: true }`：这一步只表示「已提交」，
       // 真实执行要等运行中的回合读走它，所以表情保持排队态，由结算表切完成。
+      // 排队消息的「插入当前任务」也一样：消息被插入后队列链会跳过它，这里
+      // 不能把它的表情当成本条消息已完成。
       (result) => {
         if (result?.steered === true) return;
+        if (this.#steerReceipts.isTracked(messageId)) return;
         statusReaction.success();
       },
       () => statusReaction.error(),
@@ -634,6 +646,7 @@ export class TextHarnessBridge {
       && Boolean(text);
     if (addressedTrigger && !pending
       && this.#approvals.hasPending(key) && harnessApprovalDecision(text) === null) {
+      normalized.statusReaction?.start?.();
       let task;
       task = this.#retireWaitingInteractions(key, pending)
         .then(() => this.#bot.sendText(normalized.replyTarget, t('已不再等待原有的待回答或待审批，已将其取消，先回应你的新请求。')))
@@ -665,6 +678,7 @@ export class TextHarnessBridge {
       send: (text) => this.#bot.sendText(normalized.replyTarget, text),
     });
     if (approval) {
+      normalized.statusReaction?.start?.();
       let task;
       task = approval.process(async () => {
           if (this.#state.hasSeen(messageId)) return false;
@@ -739,6 +753,7 @@ export class TextHarnessBridge {
         isQueued: () => this.#queues.has(key),
         enqueue: (enqueueOptions) => this.#enqueueMessage(normalized, messageId, senderId, key, enqueueOptions),
         send: (reply) => this.#bot.sendText(normalized.replyTarget, reply),
+        reaction: normalized.statusReaction,
         onSteered: (info) => this.#trackSteerReceipt({
           ...info,
           key,
@@ -748,7 +763,7 @@ export class TextHarnessBridge {
         }),
         queueContext: () => this.#queueContext(key),
         presentQueueNotice: ({ entry, fields }) => this.#presentQueueNotice({
-          entry, fields, target: normalized.replyTarget,
+          entry, fields, target: normalized.replyTarget, reaction: normalized.statusReaction,
         }),
       }),
     });
@@ -781,6 +796,9 @@ export class TextHarnessBridge {
       && author.senderId === senderId && author.steered < this.#autoSteerLimit) {
       const text = this.#steerTextFor(message, messageId, senderId);
       const sessionId = this.#state.sessionFor?.(key) ?? null;
+      // This lane steers without the busy dispatcher: attach the queued mark
+      // here so a deferred handle is never left without one.
+      message.statusReaction?.start?.();
       if (text && sessionId !== null && typeof this.#harness.steerActiveTurn === 'function') {
         return this.#harness
           .steerActiveTurn(sessionId, text, { owner: this, key }, this.#signal ? { signal: this.#signal } : undefined)
@@ -794,6 +812,9 @@ export class TextHarnessBridge {
       const open = this.#coalescing.get(key);
       if (open !== undefined) {
         if (open.senderId === senderId && plainText && open.members.length < MAX_COALESCE_MEMBERS) {
+          // A folded burst member never reaches the dispatcher on its own, so
+          // its deferred queued mark is attached here.
+          message.statusReaction?.start?.();
           open.members.push({ message, messageId });
           return Promise.resolve();
         }
@@ -802,6 +823,9 @@ export class TextHarnessBridge {
         return toQueue();
       }
       if (this.#coalesceWindowMs > 0 && plainText) {
+        // This message joins the window that just opened; the flush enqueues it
+        // (or the merged body) later, so the queued mark belongs to now.
+        message.statusReaction?.start?.();
         const opened = { senderId, members: [{ message, messageId }] };
         const timer = setTimeout(() => { void this.#flushCoalesced(key); }, this.#coalesceWindowMs);
         timer.unref?.();
@@ -1037,6 +1061,7 @@ export class TextHarnessBridge {
   }
 
   #finishLocalMessage(message, messageId, reply, { recordReceived = true } = {}) {
+    message.statusReaction?.start?.();
     let task;
     task = (async () => {
       if (this.#state.hasSeen(messageId)) return;
@@ -1075,6 +1100,7 @@ export class TextHarnessBridge {
    * keeps its answering route.
    */
   #finishNewCommandMessage(message, messageId, key, title) {
+    message.statusReaction?.start?.();
     let task;
     task = (async () => {
       if (this.#state.hasSeen(messageId)) return;
@@ -1129,6 +1155,7 @@ export class TextHarnessBridge {
     alreadyRecorded = false,
     queueEntry = null,
   } = {}) {
+    message.statusReaction?.start?.();
     // Persist before the message joins the in-memory chain: the chain may wait
     // behind a long turn, and a restart in that window must not lose the input.
     const pending = this.#recordPendingMessage(message, messageId, senderId, key);
@@ -1143,7 +1170,12 @@ export class TextHarnessBridge {
         if (queueEntry) {
           const decision = await queueEntry.prepareRun();
           if (decision === 'skip') {
-            message.statusReaction?.clear?.();
+            // A message the receipt tracker already owns (its "插入当前任务"
+            // press was accepted) settles through that receipt, on consumption —
+            // the queue chain must not clear or finish the same reaction.
+            if (!this.#steerReceipts.isTracked(messageId)) {
+              message.statusReaction?.clear?.();
+            }
             return null;
           }
         }
@@ -1325,6 +1357,7 @@ export class TextHarnessBridge {
   }
 
   async #processFastCommand(message, messageId, key, runner, senderId) {
+    message.statusReaction?.start?.();
     if (this.#state.hasSeen(messageId)) return;
     await this.#state.markSeen(messageId);
     this.#status.messagesReceived += 1;
@@ -2097,6 +2130,7 @@ export class TextHarnessBridge {
     expected,
     { resolveAnswer } = {},
   ) {
+    message.statusReaction?.start?.();
     if (this.#signal?.aborted) {
       message.statusReaction?.clear();
       return;
@@ -2280,7 +2314,7 @@ export class TextHarnessBridge {
    * false — never throws — when this channel cannot render a keyboard, so the
    * dispatcher's plain-text notice takes over unchanged.
    */
-  async #presentQueueNotice({ entry, fields, target }) {
+  async #presentQueueNotice({ entry, fields, target, reaction = null }) {
     if (!target || typeof this.#bot?.sendInteractionCard !== 'function'
       || typeof this.#bot.editInteractionCard !== 'function') return false;
     const issued = this.#queueCards.issue({
@@ -2317,7 +2351,7 @@ export class TextHarnessBridge {
       this.#queueCards.settle(nonce, ACTION_CARD_STATUS.REVOKED);
       return false;
     }
-    const route = { nonce, key: entry.key, entry, target, messageId };
+    const route = { nonce, key: entry.key, entry, target, reaction, messageId };
     this.#queueCardRoutes.set(nonce, route);
     entry.onChange((_entry, status) => { void this.#queueEntryChanged(route, status); });
     this.#pruneQueueCards();
@@ -2425,6 +2459,21 @@ export class TextHarnessBridge {
         signal: this.#signal,
         control: { owner: this, key: route.key },
         ...(route.entry.meta?.enhancement ? { enhancement: route.entry.meta.enhancement } : {}),
+        // 排队卡「插入当前任务」也是一次真实的插话提交：登记回执表，让这条消息
+        // 的表情在「被回合消费」时结算，而不是等队列链在前一个回合结束时顺带
+        // 结算（那正是用户看到的「回合完成才有表情」）。卡片的「已插话发送」
+        // 状态就是这条路径的用户可见反馈。
+        ...(this.#canTrackSteerReceipts()
+          ? {
+            onAccepted: (info) => this.#trackSteerReceipt({
+              ...info,
+              key: route.key,
+              messageId: route.entry.messageId,
+              target: route.target,
+              reaction: route.reaction,
+            }),
+          }
+          : {}),
       }),
       stop: () => stopActiveTurnFor(
         this.#harness, this.#state, route.key, { owner: this, key: route.key }, this.#signal,

@@ -120,6 +120,7 @@ import {
 } from '../shared/message-failure.mjs';
 import { extractConnectionEvidence } from '../shared/connection-error.mjs';
 import { beginStatusReaction } from '../shared/status-reaction.mjs';
+import { normalizeBusyMessageMode } from '../shared/message-mode.mjs';
 import { SteerReceiptTracker } from '../shared/steer-receipts.mjs';
 import {
   COMMAND_PERMISSION_DENIED_MESSAGE,
@@ -239,7 +240,9 @@ const MAX_OBSERVED_COMPLETIONS = 500;
 const FAILURE_CARD_ROUTE_TTL_MS = 12 * 60 * 60_000;
 const MAX_FAILURE_CARD_ROUTES = 200;
 /** A reaction handle for a replayed message: the original already finished. */
-const NOOP_REACTION = Object.freeze({ clear() {}, error() {}, success() {} });
+const NOOP_REACTION = Object.freeze({
+  start() {}, clear() {}, error() {}, success() {}, started: () => false,
+});
 /** Collapse callback-flood notices instead of amplifying overload into more API calls. */
 const CARD_OVERLOAD_NOTICE_COOLDOWN_MS = 5_000;
 /** Cards should degrade promptly when one optional Host data source is slow. */
@@ -1569,7 +1572,6 @@ export class FeishuHarnessBridge {
       this.#contextEnhancement,
       conversationType,
     ));
-    const processingReaction = this.#beginReaction(messageId);
     const batchText = event.message.message_type === 'text'
       ? nonEmptyString(extractText(event)) ?? ''
       : '';
@@ -1577,6 +1579,12 @@ export class FeishuHarnessBridge {
       && isBatchInputCommand(batchText);
     const pending = this.#pendingInteractions.get(key);
     const batchStatus = this.#batchInputs.status(key);
+    // 只有「可能被当作插话提交」的消息才把 OnIt 推迟到入队确认之后：其它消息
+    // （排队模式、命令、审批、批量输入、附件等）仍在到达时立刻挂 OnIt，见下面
+    // 各个会接走消息的分支里的 start() 兜底。
+    const processingReaction = this.#beginReaction(messageId, {
+      deferStart: normalizeBusyMessageMode(this.#harness?.currentBusyMessageMode?.()) === 'steer',
+    });
     if (batchCommand && event.message.chat_type !== 'p2p') {
       return this.#finishBatchResult(
         event,
@@ -1631,6 +1639,7 @@ export class FeishuHarnessBridge {
     // Card commands (/m, /help, /status, etc.) bypass the queue so they
     // respond immediately even when a harness task is still streaming.
     if (CARD_COMMAND.test(commandText)) {
+      processingReaction?.start?.();
       const processing = Promise.resolve()
         .then(() => this.#handle(event, key, { alreadyRecorded: false }))
         .then(() => this.#finishReaction(messageId, processingReaction, 'DONE'))
@@ -1683,6 +1692,7 @@ export class FeishuHarnessBridge {
       return current;
     }
     if (!hasImages && this.#isResolvedQuestionReply(event, key)) {
+      processingReaction?.start?.();
       const current = Promise.resolve()
         .then(() => this.#discardResolvedInteractionReply(event, messageId))
         .then(() => this.#finishReaction(messageId, processingReaction, 'DONE'))
@@ -1710,6 +1720,7 @@ export class FeishuHarnessBridge {
       send: (text) => this.#send(event.message.chat_id, text, { replyTo: event.message.message_id }),
     });
     if (approvalReply) {
+      processingReaction?.start?.();
       const processing = approvalReply.process(async () => {
         if (this.#state.hasSeen(messageId)) return false;
         await this.#state.markSeen(messageId);
@@ -1746,6 +1757,7 @@ export class FeishuHarnessBridge {
       return this.#enqueueMessage(event, messageId, key, processingReaction);
     }
     if (answerPending && hasImages) {
+      processingReaction?.start?.();
       // 群目标的交互提问只收按钮/文字作答：成员发来的图片按普通消息排队，
       // 不得像单聊发起者那样中断提问去 /stop（会停掉别人会话的问题）。
       if (answerPending.groupAnswer) {
@@ -1767,6 +1779,7 @@ export class FeishuHarnessBridge {
       return this.#enqueueMessage(event, messageId, key, processingReaction);
     }
     if (answerPending) {
+      processingReaction?.start?.();
       if (canClaimInteractionReply(event, answerPending)) answerPending.claimedReplyMessageId = messageId;
       const previous = answerPending.queue ?? Promise.resolve();
       const processing = previous
@@ -1835,7 +1848,9 @@ export class FeishuHarnessBridge {
       }),
       presentQueueNotice: ({ entry, fields }) => this.#presentQueueNotice({
         entry, fields, chatId: event.message.chat_id, replyTo: messageId,
+        reaction: processingReaction,
       }),
+      reaction: processingReaction,
       onSteered: (info) => this.#trackSteerReceipt({
         ...info,
         key,
@@ -1848,6 +1863,7 @@ export class FeishuHarnessBridge {
   }
 
   #finishBatchResult(event, messageId, processingReaction, result) {
+    processingReaction?.start?.();
     let current;
     current = Promise.resolve()
       .then(async () => {
@@ -1921,6 +1937,7 @@ export class FeishuHarnessBridge {
     finalize = true,
     queueEntry = null,
   } = {}) {
+    processingReaction?.start?.();
     const previous = this.#queues.get(key) ?? Promise.resolve();
     const work = previous
       .catch(() => undefined)
@@ -1937,7 +1954,12 @@ export class FeishuHarnessBridge {
     const settled = finalize
       ? work
         .then(async (receipt) => {
-          await this.#finishReaction(messageId, processingReaction, 'DONE');
+          // 一条消息只能有一个表情结算者：排队消息的「插入当前任务」被接受后，
+          // 它的表情由回执表在被消费时结算；队列链在这里（通常是前一个回合结束
+          // 时）必须让位，否则就是用户看到的「回合完成才有表情」。
+          if (!this.#steerReceipts.isTracked(messageId)) {
+            await this.#finishReaction(messageId, processingReaction, 'DONE');
+          }
           return receipt;
         })
         .catch((error) => this.#handleMessageFailure(
@@ -2552,7 +2574,7 @@ export class FeishuHarnessBridge {
    * Returns false — never throws — when the card cannot be sent, so the
    * dispatcher's plain-text notice takes over unchanged.
    */
-  async #presentQueueNotice({ entry, fields, chatId, replyTo }) {
+  async #presentQueueNotice({ entry, fields, chatId, replyTo, reaction = null }) {
     if (!chatId) return false;
     const issued = this.#queueCards.issue({
       conversationKey: `queue:${entry.key}:${entry.messageId}`,
@@ -2586,7 +2608,7 @@ export class FeishuHarnessBridge {
       this.#queueCards.settle(nonce, ACTION_CARD_STATUS.REVOKED);
       return false;
     }
-    const route = { nonce, key: entry.key, chatId, messageId: cardMessageId, entry };
+    const route = { nonce, key: entry.key, chatId, messageId: cardMessageId, entry, reaction };
     this.#queueCardRoutes.set(nonce, route);
     entry.onChange((_changed, status) => { void this.#queueEntryChanged(route, status); });
     this.#pruneQueueCards();
@@ -2699,6 +2721,21 @@ export class FeishuHarnessBridge {
         control: { owner: this, key: route.key },
         ...(route.entry.meta?.enhancement
           ? { enhancement: route.entry.meta.enhancement }
+          : {}),
+        // 排队卡「插入当前任务」也是一次真实的插话提交：登记回执表，让这条消息
+        // 的表情在「被回合消费」时结算，而不是等队列链在前一个回合结束时顺带
+        // DONE（那正是用户看到的「回合完成才有表情」）。卡片随 entry 变成
+        // 「已插话发送」就是这条路径的用户可见反馈。
+        ...(this.#canTrackSteerReceipts()
+          ? {
+            onAccepted: (info) => this.#trackSteerReceipt({
+              ...info,
+              key: route.key,
+              messageId: route.entry.messageId,
+              chatId: route.chatId,
+              reaction: route.reaction,
+            }),
+          }
           : {}),
       }),
       stop: () => stopActiveTurnFor(
@@ -3024,6 +3061,7 @@ export class FeishuHarnessBridge {
   async #processFastCommand(event, messageId, key, message, runner, {
     reaction = null,
   } = {}) {
+    reaction?.start?.();
     this.#signal?.throwIfAborted();
     if (this.#state.hasSeen(messageId)) return;
     await this.#state.markSeen(messageId);
@@ -8863,6 +8901,7 @@ export class FeishuHarnessBridge {
   }
 
   async #processInteractionReply(event, messageId, key, expected, processingReaction) {
+    processingReaction?.start?.();
     this.#signal?.throwIfAborted();
     const current = this.#pendingInteractions.get(key);
     const claimed = expected.claimedReplyMessageId === messageId;
@@ -9606,7 +9645,7 @@ export class FeishuHarnessBridge {
     return Array.isArray(history?.events) ? history.events : [];
   }
 
-  #beginReaction(messageId) {
+  #beginReaction(messageId, { deferStart = false } = {}) {
     return beginStatusReaction({
       adapter: this.#channel,
       target: messageId,
@@ -9614,6 +9653,7 @@ export class FeishuHarnessBridge {
       status: this.#status,
       logger: this.#logger,
       label: 'feishu',
+      deferStart,
     });
   }
 

@@ -155,6 +155,7 @@ function feishuFixture({
   failPatch = false,
   steerResult = true,
   stopResult = true,
+  trackSteer = false,
 } = {}) {
   const creates = [];
   const replies = [];
@@ -162,6 +163,9 @@ function feishuFixture({
   const steers = [];
   const stops = [];
   const asked = [];
+  const addedReactions = [];
+  const removedReactions = [];
+  const watchers = [];
   const firstStarted = deferred();
   const releaseFirst = deferred();
   const fixture = stateFixture(sessions);
@@ -175,8 +179,14 @@ function feishuFixture({
       }
       return `完成：${text}`;
     },
-    steerActiveTurn: async (text, control) => {
+    steerActiveTurn: async (text, control, options) => {
       steers.push({ text, control });
+      if (steerResult && typeof options?.onAccepted === 'function') {
+        options.onAccepted({
+          accepted: true, sessionId: 'session-running', turn: 7,
+          rpcId: `rpc-queue-${steers.length}`,
+        });
+      }
       return steerResult;
     },
     stopActiveTurn: async (control) => {
@@ -189,9 +199,24 @@ function feishuFixture({
     currentWorkspace: () => '/work/dsh-im',
     workspaceSession: () => session,
   };
+  if (trackSteer) {
+    harness.watchHarnessEvents = ({ signal, onSessionEvent, onReconnect } = {}) => {
+      watchers.push({ onSessionEvent, onReconnect, signal });
+      return Promise.resolve();
+    };
+    harness.rpc = async () => ({ events: [] });
+  }
   const bridge = new FeishuHarnessBridge({
     client: clientFixture({ creates, replies, patches, failInteractive, failPatch }),
-    channel: {},
+    channel: trackSteer
+      ? {
+        addReaction: async (messageId, emoji) => {
+          addedReactions.push({ messageId, emoji });
+          return { messageId, emoji };
+        },
+        removeReaction: async (target) => { removedReactions.push(target); },
+      }
+      : {},
     harness,
     state: fixture.state,
     status: bridgeStatus(),
@@ -203,6 +228,9 @@ function feishuFixture({
     bridge, fixture, harness, patches, steers, stops, asked, firstStarted, releaseFirst,
     creates,
     replies,
+    addedReactions,
+    removedReactions,
+    watchers,
     queuedCards() {
       return creates.concat(replies)
         .filter((entry) => entry.msgType === 'interactive' && /消息已排队|排队消息/u.test(textFromCard(entry.content)));
@@ -386,4 +414,68 @@ test('a card that cannot be sent falls back to the text receipt', async (t) => {
 
   f.releaseFirst.resolve();
   await Promise.all([first, second]);
+});
+
+test('a qm1 steer press hands the queued message OnIt to the receipt instead of the queue lane', async (t) => {
+  const f = feishuFixture({ trackSteer: true });
+  t.after(async () => { f.releaseFirst.resolve(); await f.bridge.waitForIdle(); });
+  const first = f.bridge.accept(event('m1', 'long task'));
+  await f.firstStarted.promise;
+  const second = f.bridge.accept(event('m2', '把首页也改成深色'));
+  await eventually(() => f.queuedCards().length === 1);
+
+  const queuedAdded = () => f.addedReactions.filter(({ messageId }) => messageId === 'm2');
+  assert.deepEqual(queuedAdded().map(({ emoji }) => emoji), ['OnIt'],
+    'a queued message keeps the arrival mark (queue mode is not deferred)');
+
+  const cardMessageId = f.replies.find((entry) => entry.msgType === 'interactive')?.chatId;
+  const card = f.queuedCards()[0].content;
+  const steerAction = buttonsFromCard(card).map(callbackAction).find((action) => action.endsWith('|steer'));
+  await f.bridge.onCardAction(cardActionEvent(cardMessageId, steerAction));
+  assert.equal(f.steers.length, 1);
+  assert.equal(queuedAdded().length, 1, 'accepting the steer adds no second reaction');
+
+  // The queue lane reaches the (now steered) message when the first turn ends:
+  // it must skip without touching the receipt-owned reaction.
+  f.releaseFirst.resolve();
+  await Promise.all([first, second]);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(f.removedReactions.filter((target) => target === 'm2').length, 0,
+    'the skipped queue lane never settles the mark');
+  assert.equal(queuedAdded().length, 1);
+
+  // Consumption is the one settler: OnIt → DONE.
+  f.watchers[0].onSessionEvent({
+    sessionId: 'session-running',
+    event: { type: 'user/message', seq: 3, data: { turn: 7, source: { kind: 'user', rpcId: 'rpc-queue-1' } } },
+  });
+  await eventually(() => f.addedReactions.some(({ messageId, emoji }) => messageId === 'm2' && emoji === 'DONE'));
+  assert.deepEqual(f.removedReactions.filter((target) => target === 'm2'), ['m2']);
+});
+
+test('a qm1 steer press that consumes first leaves the late queue lane a no-op', async (t) => {
+  const f = feishuFixture({ trackSteer: true });
+  t.after(async () => { f.releaseFirst.resolve(); await f.bridge.waitForIdle(); });
+  const first = f.bridge.accept(event('m1', 'long task'));
+  await f.firstStarted.promise;
+  const second = f.bridge.accept(event('m2', '把首页也改成深色'));
+  await eventually(() => f.queuedCards().length === 1);
+
+  const cardMessageId = f.replies.find((entry) => entry.msgType === 'interactive')?.chatId;
+  const card = f.queuedCards()[0].content;
+  const steerAction = buttonsFromCard(card).map(callbackAction).find((action) => action.endsWith('|steer'));
+  await f.bridge.onCardAction(cardActionEvent(cardMessageId, steerAction));
+
+  f.watchers[0].onSessionEvent({
+    sessionId: 'session-running',
+    event: { type: 'user/message', seq: 3, data: { turn: 7, source: { kind: 'user', rpcId: 'rpc-queue-1' } } },
+  });
+  await eventually(() => f.addedReactions.some(({ messageId, emoji }) => messageId === 'm2' && emoji === 'DONE'));
+
+  f.releaseFirst.resolve();
+  await Promise.all([first, second]);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(f.addedReactions.filter(({ messageId, emoji }) => messageId === 'm2' && emoji === 'DONE').length, 1,
+    'one mark, one settler: the queue lane adds nothing after the receipt settled');
+  assert.equal(f.removedReactions.filter((target) => target === 'm2').length, 1);
 });

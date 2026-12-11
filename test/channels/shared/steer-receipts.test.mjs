@@ -19,6 +19,12 @@ import {
 import { createTextBridgeStatus, TextHarnessBridge } from '../../../src/channels/shared/text-harness-bridge.mjs';
 
 const tick = () => new Promise((done) => setImmediate(done));
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
 async function eventually(predicate, timeoutMs = 1_000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -257,9 +263,33 @@ test('turn end reasons separate stop, failure, and a normal finish', () => {
 
 // ── busy 分流：接收文案与提交身份 ─────────────────────────────────────────
 
-function dispatcherFixture({ accepted = true, reportRpcId = true } = {}) {
+function dispatcherFixture({
+  accepted = true, reportRpcId = true, gate = null, fail = null,
+} = {}) {
   const dispatcher = new BusyMessageDispatcher();
-  const calls = { steers: [], replies: [], queued: [], steered: [] };
+  const calls = { steers: [], replies: [], queued: [], steered: [], reactions: [] };
+  const order = [];
+  // 与 beginStatusReaction 同语义：start 幂等，终态只有一次。
+  let reactionStarted = false;
+  let reactionSettled = false;
+  const reaction = {
+    start() {
+      if (reactionStarted || reactionSettled) return;
+      reactionStarted = true;
+      calls.reactions.push('start');
+      order.push('reaction:start');
+    },
+    error() {
+      if (reactionSettled) return;
+      reactionSettled = true;
+      calls.reactions.push('error');
+    },
+    clear() {
+      if (reactionSettled) return;
+      reactionSettled = true;
+      calls.reactions.push('clear');
+    },
+  };
   const seen = new Set();
   const state = {
     sessionFor: () => 'session-one',
@@ -272,6 +302,9 @@ function dispatcherFixture({ accepted = true, reportRpcId = true } = {}) {
       sessionId: 'session-one',
       steerActiveTurn: async (text, control, options) => {
         calls.steers.push({ text, control });
+        order.push('steer');
+        if (gate) await gate.promise;
+        if (fail) throw fail;
         if (reportRpcId) {
           options?.onAccepted?.({
             accepted: true, sessionId: 'session-one', turn: 4, rpcId: 'rpc-steer-1',
@@ -293,18 +326,33 @@ function dispatcherFixture({ accepted = true, reportRpcId = true } = {}) {
     pendingInteraction: () => false,
     isQueued: () => true,
     enqueue: (options) => { calls.queued.push(options); return Promise.resolve('queued'); },
-    send: async (text) => { calls.replies.push(text); },
+    send: async (text) => {
+      calls.replies.push(text);
+      order.push(`send:${text}`);
+    },
     logger: { warn() {}, error() {} },
     onSteered: (info) => { calls.steered.push(info); },
+    reaction,
   });
-  return { calls, task, dispatcher };
+  return { calls, task, dispatcher, order };
 }
 
-test('an accepted steer answers with the receipt copy and reports its rpcId', async () => {
-  const f = dispatcherFixture();
+test('the request notice is sent before the RPC, and 👀 only after acceptance', async () => {
+  const gate = deferred();
+  const f = dispatcherFixture({ gate });
+  // 提交前：只发「正在加入」，没有任何表情。
+  while (!f.calls.steers.length) await new Promise((done) => setImmediate(done));
+  assert.deepEqual(f.calls.replies, ['已收到插话请求，正在加入当前任务队列。']);
+  assert.deepEqual(f.calls.reactions, [], 'no queued mark before the submission is accepted');
+  assert.equal(f.order[0], 'send:已收到插话请求，正在加入当前任务队列。',
+    'the notice really precedes the steer RPC');
+  // 接受之后才挂排队中。
+  gate.resolve();
   const result = await f.task;
   assert.deepEqual(result, { steered: true }, 'the accepted steer is not an ordinary queue completion');
-  assert.deepEqual(f.calls.replies, ['已收到插话，已加入当前任务，将在下一步执行。']);
+  assert.deepEqual(f.calls.reactions, ['start']);
+  assert.deepEqual(f.calls.replies, ['已收到插话请求，正在加入当前任务队列。'],
+    'acceptance itself sends no second text');
   assert.deepEqual(f.calls.steered, [{
     key: 'direct:chat',
     messageId: 'm1',
@@ -317,21 +365,41 @@ test('an accepted steer answers with the receipt copy and reports its rpcId', as
   await f.dispatcher.whenIdle();
 });
 
-test('a declined steer keeps the existing queue fallback untouched', async () => {
+test('a declined steer keeps the queue receipt and explains the fallback', async () => {
   const f = dispatcherFixture({ accepted: false });
   const result = await f.task;
-  assert.equal(f.calls.replies.some((text) => text.includes('已排队')), true);
-  assert.equal(f.calls.replies.some((text) => text.includes('已收到插话')), false);
+  assert.deepEqual(f.calls.replies.slice(0, 2), [
+    '已收到插话请求，正在加入当前任务队列。',
+    '插话未能加入当前任务队列，已改为排队。',
+  ]);
+  assert.equal(f.calls.replies.some((text) => text.includes('已排队')), true,
+    'the existing queue receipt is preserved');
+  assert.deepEqual(f.calls.reactions, ['start'], 'the message stays in the queued state');
   assert.deepEqual(f.calls.steered, [], 'nothing is tracked when no submission was accepted');
   assert.equal(f.calls.queued.length, 1);
   assert.notDeepEqual(result, { steered: true });
   await f.dispatcher.whenIdle();
 });
 
-test('a Harness that does not report its rpcId still answers the receipt once', async () => {
+test('a failed steer submission explains the reason, marks the failure and never queues', async () => {
+  const f = dispatcherFixture({ fail: Object.assign(new Error('session archived'), { code: 'session-not-found' }) });
+  await f.task;
+  assert.equal(f.calls.replies.length, 2);
+  assert.equal(f.calls.replies[0], '已收到插话请求，正在加入当前任务队列。');
+  assert.match(f.calls.replies[1], /^插话加入任务队列失败：.+。$/u);
+  assert.match(f.calls.replies[1], /会话已不存在/u, 'the readable failure reason is included');
+  assert.deepEqual(f.calls.reactions, ['error'],
+    'the failed submission shows an error mark and never a fake queued one');
+  assert.deepEqual(f.calls.queued, [], 'an uncertain submission is never re-queued');
+  assert.deepEqual(f.calls.steered, []);
+  await f.dispatcher.whenIdle();
+});
+
+test('a Harness that does not report its rpcId still sends the request notice once', async () => {
   const f = dispatcherFixture({ reportRpcId: false });
   await f.task;
-  assert.deepEqual(f.calls.replies, ['已收到插话，已加入当前任务，将在下一步执行。']);
+  assert.deepEqual(f.calls.replies, ['已收到插话请求，正在加入当前任务队列。']);
+  assert.deepEqual(f.calls.reactions, ['start']);
   assert.deepEqual(f.calls.steered, [{
     key: 'direct:chat',
     messageId: 'm1',
@@ -352,7 +420,7 @@ const TEST_DESCRIPTOR = Object.freeze({
   reactions: Object.freeze({ processing: '👀', success: '✅', error: '❌' }),
 });
 
-function bridgeFixture({ mode = 'steer', watch = true } = {}) {
+function bridgeFixture({ mode = 'steer', watch = true, gate = null, accepted = true, fail = null } = {}) {
   const sent = [];
   const added = [];
   const removed = [];
@@ -377,6 +445,9 @@ function bridgeFixture({ mode = 'steer', watch = true } = {}) {
       steerActiveTurn: async (text, control, options) => {
         const rpcId = `rpc-${++nextRpc}`;
         steers.push({ text, control, rpcId });
+        if (fail) throw fail;
+        if (gate) await gate.promise;
+        if (!accepted) return false;
         options?.onAccepted?.({ accepted: true, sessionId: id, turn: 7, rpcId });
         return true;
       },
@@ -428,8 +499,8 @@ const message = (id, content) => ({
 test('an automatic steer keeps 👀 on submit and turns ✅ only when the turn consumes it', async () => {
   const f = bridgeFixture();
   await f.bridge.accept(message('m1', '补充一点'));
-  assert.deepEqual(f.sent.map(({ text }) => text), ['已收到插话，已加入当前任务，将在下一步执行。']);
-  assert.deepEqual(f.added, ['👀'], 'the submission is acknowledged with the queued reaction');
+  assert.deepEqual(f.sent.map(({ text }) => text), ['已收到插话请求，正在加入当前任务队列。']);
+  assert.deepEqual(f.added, ['👀'], 'the queued reaction follows the accepted submission');
   assert.deepEqual(f.removed, [], 'the reaction must not flip to done on submit');
   assert.equal(f.watchers.length, 1, 'a pending steer holds exactly one mux subscription');
 
@@ -440,6 +511,47 @@ test('an automatic steer keeps 👀 on submit and turns ✅ only when the turn c
   await eventually(() => f.added.includes('✅'));
   assert.deepEqual(f.removed, [{ target: { id: 'reaction-m1' }, emoji: '👀' }]);
   assert.equal(f.watchers[0].signal.aborted, true, 'nothing pending releases the subscription');
+  await f.bridge.waitForIdle();
+});
+
+test('at message arrival the request notice is sent but no 👀 exists yet', async () => {
+  const gate = deferred();
+  const f = bridgeFixture({ gate });
+  const processing = f.bridge.accept(message('m1', '补充一点'));
+  // 提交被 RPC 卡住：文字已发出，表情必须还没挂。
+  await eventually(() => f.steers.length === 1);
+  assert.deepEqual(f.sent.map(({ text }) => text), ['已收到插话请求，正在加入当前任务队列。']);
+  assert.deepEqual(f.added, [], 'the queued mark only follows the accepted submission');
+  gate.resolve();
+  await processing;
+  await eventually(() => f.added.includes('👀'));
+  assert.deepEqual(f.removed, []);
+  assert.equal(f.sent.length, 1, 'acceptance adds no second text');
+});
+
+test('a message that falls back to the queue keeps 👀 and gets the fallback notice', async () => {
+  const f = bridgeFixture({ accepted: false });
+  await f.bridge.accept(message('m1', '补充一点'));
+  // 回落后的排队回执（以及随后这条消息作为普通任务的失败/回答）都在后面；
+  // 这里只钉住「提交前通知 + 回落说明」这两条时序文案。
+  assert.deepEqual(f.sent.slice(0, 2).map(({ text }) => text), [
+    '已收到插话请求，正在加入当前任务队列。',
+    '插话未能加入当前任务队列，已改为排队。',
+  ]);
+  assert.equal(f.added[0], '👀', 'the message is in the queued state');
+  assert.equal(f.added.includes('✅'), false);
+  await f.bridge.waitForIdle();
+});
+
+test('a failed steer submission reports the reason and never shows 👀', async () => {
+  const f = bridgeFixture({ fail: new Error('harness unreachable') });
+  await f.bridge.accept(message('m1', '补充一点'));
+  assert.equal(f.sent[0].text, '已收到插话请求，正在加入当前任务队列。',
+    'the request notice was already sent before the failure');
+  assert.equal(f.sent.some(({ text }) => /^插话加入任务队列失败：.+。$/u.test(text)), true,
+    'the failure reason is explained');
+  assert.deepEqual(f.added.filter((emoji) => emoji === '👀'), [], 'no fake queued mark');
+  assert.equal(f.added.includes('❌'), true, 'the failure is marked on the message');
   await f.bridge.waitForIdle();
 });
 
@@ -520,31 +632,55 @@ test('a reconnect replays history for a pending steer', async () => {
 test('a channel without an event stream settles the receipt immediately', async () => {
   const f = bridgeFixture({ watch: false });
   await f.bridge.accept(message('m1', '补充一点'));
-  assert.deepEqual(f.sent.map(({ text }) => text), ['已收到插话，已加入当前任务，将在下一步执行。']);
+  assert.deepEqual(f.sent.map(({ text }) => text), ['已收到插话请求，正在加入当前任务队列。']);
   await eventually(() => f.added.includes('✅'));
   assert.deepEqual(f.removed, [{ target: { id: 'reaction-m1' }, emoji: '👀' }],
     'without a way to observe consumption the reaction settles right away');
   await f.bridge.waitForIdle();
 });
 
+test('queue mode and steer-mode commands keep the arrival 👀', async () => {
+  // 排队模式：不是插话候选，消息一到就有 👀。
+  const queued = bridgeFixture({ mode: 'queue' });
+  const queuedRun = queued.bridge.accept(message('m1', '普通任务'));
+  await eventually(() => queued.added.length > 0);
+  assert.equal(queued.added[0], '👀', 'queue mode keeps the mark on arrival');
+  await queued.bridge.waitForIdle();
+  await queuedRun;
+
+  // 插话模式下的本地命令：延迟句柄在命令入口 start()，仍然立刻有 👀。
+  const command = bridgeFixture({ mode: 'steer' });
+  const commandRun = command.bridge.accept(message('c1', '/version'));
+  await eventually(() => command.added.length > 0);
+  assert.equal(command.added[0], '👀', 'a steer-mode command keeps the mark on arrival');
+  assert.equal(command.steers.length, 0, 'a command is never submitted as a steer');
+  await commandRun;
+  await command.bridge.waitForIdle();
+});
+
 // ── i18n ────────────────────────────────────────────────────────────────
 
-test('the new steer receipts are translated for English and Russian', (context) => {
+test('the steer receipts are translated for English and Russian', (context) => {
   context.after(() => setImHostLanguage('zh'));
   const keys = [
-    '已收到插话，已加入当前任务，将在下一步执行。',
+    '已收到插话请求，正在加入当前任务队列。',
+    '插话未能加入当前任务队列，已改为排队。',
+    '插话加入任务队列失败：{reason}。',
     '本轮任务已停止，插话已保留，将在新一轮继续执行。',
     '本轮任务失败，插话已保留，将在新一轮继续执行。',
   ];
   setImHostLanguage('zh');
   for (const key of keys) assert.equal(t(key), key);
   setImHostLanguage('en');
-  assert.equal(t(keys[0]), 'Instruction received; it has joined the current task and will run at the next step.');
-  assert.equal(t(keys[1]), 'This task was stopped. Your instruction is kept and will run in the next turn.');
-  assert.equal(t(keys[2]), 'This task failed. Your instruction is kept and will run in the next turn.');
-  assert.equal(steerTurnNoticeText('stopped'), t(keys[1]));
+  assert.equal(t(keys[0]), 'Instruction request received; it is being added to the current task.');
+  assert.equal(t(keys[1]), 'The instruction could not join the current task; it has been queued instead.');
+  assert.equal(t(keys[2], { reason: 'x' }), 'The instruction could not be added to the task queue: x.');
+  assert.equal(t(keys[3]), 'This task was stopped. Your instruction is kept and will run in the next turn.');
+  assert.equal(t(keys[4]), 'This task failed. Your instruction is kept and will run in the next turn.');
+  assert.equal(steerTurnNoticeText('stopped'), t(keys[3]));
   setImHostLanguage('ru');
-  assert.match(t(keys[0]), /Указание получено/u);
-  assert.match(t(keys[1]), /Указание сохранено/u);
-  assert.match(t(keys[2]), /Указание сохранено/u);
+  assert.match(t(keys[0]), /Запрос на указание получен/u);
+  assert.match(t(keys[1]), /поставлено в очередь/u);
+  assert.match(t(keys[3]), /Указание сохранено/u);
+  assert.match(t(keys[4]), /Указание сохранено/u);
 });

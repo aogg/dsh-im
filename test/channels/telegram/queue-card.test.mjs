@@ -67,6 +67,7 @@ function telegramFixture({
   stopResult = true,
   failCardSend = false,
   failCardEdit = false,
+  trackSteer = false,
 } = {}) {
   const sent = [];
   const edits = [];
@@ -76,6 +77,8 @@ function telegramFixture({
   const steers = [];
   const stops = [];
   const asked = [];
+  const reactions = [];
+  const watchers = [];
   const firstStarted = deferred();
   const releaseFirst = deferred();
   const session = {
@@ -88,8 +91,14 @@ function telegramFixture({
       }
       return `answer:${text}`;
     },
-    steerActiveTurn: async (text, control) => {
+    steerActiveTurn: async (text, control, options) => {
       steers.push({ text, control });
+      if (steerResult && typeof options?.onAccepted === 'function') {
+        options.onAccepted({
+          accepted: true, sessionId: 'session-queue-1', turn: 7,
+          rpcId: `rpc-queue-${steers.length}`,
+        });
+      }
       return steerResult;
     },
     stopActiveTurn: async (control) => {
@@ -99,7 +108,7 @@ function telegramFixture({
   };
   const api = {
     sendChatAction: async () => true,
-    setMessageReaction: async () => true,
+    setMessageReaction: async (payload) => { reactions.push(payload); return true; },
     answerCallbackQuery: async (payload) => { acknowledgements.push(payload); return true; },
     sendMessage: async (payload) => {
       if (failCardSend && payload.replyMarkup) throw new Error('inline keyboard refused');
@@ -121,11 +130,19 @@ function telegramFixture({
   // The bridge resolves steer/stop through the conversation's bound session.
   void state.setSession('direct:42:66', 'session-queue-1');
   const client = new TelegramBotClient({ api, logger: { warn() {} } });
+  const harness = { workspaceSession: () => session };
+  if (trackSteer) {
+    harness.watchHarnessEvents = ({ signal, onSessionEvent, onReconnect } = {}) => {
+      watchers.push({ onSessionEvent, onReconnect, signal });
+      return Promise.resolve();
+    };
+    harness.rpc = async () => ({ events: [] });
+  }
   const bridge = new TelegramHarnessBridge({
     bot: client,
     state,
     thinkingTraces: false,
-    harness: { workspaceSession: () => session },
+    harness,
     logger: { warn() {}, error() {} },
   });
   const pending = [];
@@ -135,6 +152,7 @@ function telegramFixture({
   };
   return {
     bridge, state, sent, edits, deleted, acknowledgements, keyboardEdits, steers, stops, asked,
+    reactions, watchers,
     firstStarted, releaseFirst, pending, finish,
     queueCards() { return sent.filter((entry) => entry.replyMarkup); },
     textSends() { return sent.filter((entry) => !entry.replyMarkup); },
@@ -306,4 +324,61 @@ test('the queue receipt is sent in the configured interface language', async (t)
     ['Send as guidance', 'Stop current and run now']);
   f.releaseFirst.resolve();
   await Promise.all([prompt, followUp]);
+});
+
+test('a qm1 steer press hands the queued message 👀 to the receipt, not the queue lane', async (t) => {
+  const f = telegramFixture({ trackSteer: true });
+  t.after(async () => { await f.finish(); });
+  const { prompt, followUp, card } = await queueOne(f);
+  const steerData = cardButtons(card).find((button) => button.callback_data.endsWith('|steer')).callback_data;
+
+  const queuedOps = () => f.reactions.filter((entry) => entry.messageId === 101);
+  assert.deepEqual(queuedOps().map((entry) => entry.emoji), ['👀'],
+    'a queued message keeps the arrival mark (queue mode is not deferred)');
+
+  await bounded(f.press(steerData), 'the steer press did not settle');
+  assert.equal(f.steers.length, 1);
+  assert.equal(queuedOps().length, 1, 'accepting the steer adds no second reaction');
+
+  // The queue lane reaches the steered message when the first turn ends: it must
+  // skip without clearing the receipt-owned mark.
+  f.releaseFirst.resolve();
+  await Promise.all([prompt, followUp]);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(queuedOps().length, 1, 'the skipped queue lane never clears 👀');
+
+  // Consumption settles it (Telegram has no success emoji: the 👀 is removed).
+  f.watchers[0].onSessionEvent({
+    sessionId: 'session-queue-1',
+    event: { type: 'user/message', data: { source: { rpcId: 'rpc-queue-1' } } },
+  });
+  await bounded((async () => {
+    while (!(queuedOps().length === 2 && queuedOps()[1].emoji === undefined)) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  })(), 'consumption never settled the queued mark');
+});
+
+test('a qm1 steer press that consumes first leaves the late queue lane a no-op', async (t) => {
+  const f = telegramFixture({ trackSteer: true });
+  t.after(async () => { await f.finish(); });
+  const { prompt, followUp, card } = await queueOne(f);
+  const steerData = cardButtons(card).find((button) => button.callback_data.endsWith('|steer')).callback_data;
+  await bounded(f.press(steerData), 'the steer press did not settle');
+
+  f.watchers[0].onSessionEvent({
+    sessionId: 'session-queue-1',
+    event: { type: 'user/message', data: { source: { rpcId: 'rpc-queue-1' } } },
+  });
+  await bounded((async () => {
+    while (f.reactions.filter((entry) => entry.messageId === 101).length < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  })(), 'consumption never settled the queued mark');
+
+  f.releaseFirst.resolve();
+  await Promise.all([prompt, followUp]);
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(f.reactions.filter((entry) => entry.messageId === 101).length, 2,
+    'one mark, one settler: the queue lane adds nothing after the receipt settled');
 });

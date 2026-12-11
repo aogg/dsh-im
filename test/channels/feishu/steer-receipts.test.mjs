@@ -16,7 +16,13 @@ async function eventually(predicate, timeoutMs = 1_000) {
   assert.fail('condition was not met before timeout');
 }
 
-function fixture({ mode = 'steer', history = [] } = {}) {
+function deferred() {
+  let resolve;
+  const promise = new Promise((done) => { resolve = done; });
+  return { promise, resolve };
+}
+
+function fixture({ mode = 'steer', history = [], gate = null, accepted = true, fail = null } = {}) {
   const sent = [];
   const addedReactions = [];
   const removedReactions = [];
@@ -53,6 +59,9 @@ function fixture({ mode = 'steer', history = [] } = {}) {
       steerActiveTurn: async (text, control, options) => {
         const rpcId = `rpc-${++nextRpc}`;
         steers.push({ text, control, rpcId });
+        if (fail) throw fail;
+        if (gate) await gate.promise;
+        if (!accepted) return false;
         options?.onAccepted?.({ accepted: true, sessionId: id, turn: 7, rpcId });
         return true;
       },
@@ -126,7 +135,7 @@ test('飞书：自动插话提交后保持 OnIt，消费后切 DONE', async (t) 
   await f.bridge.accept(event('om_user_1', '补充一点'));
   await f.bridge.waitForIdle();
 
-  assert.deepEqual(f.sent.map(({ text }) => text), ['已收到插话，已加入当前任务，将在下一步执行。']);
+  assert.deepEqual(f.sent.map(({ text }) => text), ['已收到插话请求，正在加入当前任务队列。']);
   assert.equal(f.sent[0].replyTo, 'om_user_1', 'the receipt replies to the original message');
   assert.deepEqual(f.addedReactions, [{ messageId: 'om_user_1', emoji: 'OnIt' }],
     'the submission acknowledges with the queued reaction only');
@@ -208,4 +217,45 @@ test('飞书：消费事件早于登记到达时，登记后的补扫仍然切 D
   await new Promise((done) => setTimeout(done, 20));
   assert.equal(f.addedReactions.filter(({ emoji }) => emoji === 'DONE').length, 1);
   assert.equal(f.removedReactions.length, 1);
+});
+
+test('飞书：提交前只发「正在加入」文字，接受后才挂 OnIt', async (t) => {
+  const gate = deferred();
+  const f = fixture({ gate });
+  t.after(() => f.bridge.close?.());
+  await tick();
+  const processing = f.bridge.accept(event('om_user_gate', '补充一点'));
+  await eventually(() => f.steers.length === 1);
+  assert.deepEqual(f.sent.map(({ text }) => text), ['已收到插话请求，正在加入当前任务队列。']);
+  assert.deepEqual(f.addedReactions, [], 'the OnIt mark must follow the accepted submission');
+  gate.resolve();
+  await processing;
+  await eventually(() => f.addedReactions.some(({ emoji }) => emoji === 'OnIt'));
+  assert.equal(f.sent.length, 1, 'acceptance adds no second text');
+});
+
+test('飞书：未接受时回落排队并补发说明，消息仍是排队表情', async (t) => {
+  const f = fixture({ accepted: false });
+  t.after(() => f.bridge.close?.());
+  await tick();
+  await f.bridge.accept(event('om_user_fallback', '补充一点'));
+  await f.bridge.waitForIdle();
+  assert.deepEqual(f.sent.slice(0, 2).map(({ text }) => text), [
+    '已收到插话请求，正在加入当前任务队列。',
+    '插话未能加入当前任务队列，已改为排队。',
+  ]);
+  assert.equal(f.addedReactions[0]?.emoji, 'OnIt', 'the message stays in the queued state');
+});
+
+test('飞书：提交失败时补发可读失败原因并置 ERROR，不留 OnIt', async (t) => {
+  const f = fixture({ fail: Object.assign(new Error('session archived'), { code: 'session-not-found' }) });
+  t.after(() => f.bridge.close?.());
+  await tick();
+  await f.bridge.accept(event('om_user_fail', '补充一点'));
+  await f.bridge.waitForIdle();
+  assert.equal(f.sent[0].text, '已收到插话请求，正在加入当前任务队列。');
+  assert.match(f.sent.at(-1).text, /^插话加入任务队列失败：.+。$/u);
+  assert.match(f.sent.at(-1).text, /会话已不存在/u);
+  assert.deepEqual(f.addedReactions.map(({ emoji }) => emoji), ['ERROR'],
+    'a failed submission is marked as an error, never as queued');
 });

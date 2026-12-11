@@ -6,7 +6,7 @@ import { evaluateInboundAccess } from './inbound-access.mjs';
 import { normalizeBusyMessageMode } from './message-mode.mjs';
 import { t } from './i18n.mjs';
 import {
-  messageFailureDiagnostic, messageFailureText, setLastMessageFailure,
+  classifyMessageFailure, messageFailureDiagnostic, messageFailureText, setLastMessageFailure,
 } from './message-failure.mjs';
 
 export function canAutomaticallySteer(policy, conversationType, senderIds) {
@@ -14,6 +14,18 @@ export function canAutomaticallySteer(policy, conversationType, senderIds) {
   return !policy || evaluateInboundAccess(policy, {
     conversationType, senderIds, text: '/steer', isCommand: true,
   }).allowed;
+}
+
+/**
+ * A readable reason for a failed steer submission: the existing user-facing
+ * failure copy, without its trailing full stop (the notice template supplies
+ * one). Never the raw transport error text — that is what the reference id and
+ * the log are for.
+ */
+function steerFailureReason(failure) {
+  const message = typeof failure?.message === 'string' ? failure.message.trim() : '';
+  if (!message) return t('未知原因');
+  return message.replace(/[。．.!！]+$/u, '');
 }
 
 /** Serialize only routing/submission, leaving the existing task queues intact. */
@@ -28,6 +40,11 @@ export class BusyMessageDispatcher {
     mode = harness.currentBusyMessageMode?.(), onFailure,
     enqueue, isQueued, send, logger = console, onSteered, onError,
     queueContext = null, presentQueueNotice = null,
+    // The message's status reaction. A channel defers its start for a message
+    // that may become a steer, so this is the one place that knows when it
+    // really joined the task (`start()`), never joined it (`start()` on the
+    // queue fallback) or failed (`error()`).
+    reaction = null,
   }) {
     // Read once, before any await: a settings change cannot reinterpret this input.
     const steer = normalizeBusyMessageMode(mode) === 'steer'
@@ -42,6 +59,9 @@ export class BusyMessageDispatcher {
       await Promise.resolve().then(() => send(messageFailureText(failure))).catch(() => undefined);
     };
     const queue = (alreadyRecorded = false) => {
+      // Whatever lane this message takes next, it is now real work: attach the
+      // queued mark if the channel deferred it (a no-op otherwise).
+      reaction?.start?.();
       const waiting = isQueued();
       // Only a message that really waits becomes a registry entry: the
       // receipt reports this message's own position, and a button press can
@@ -82,17 +102,54 @@ export class BusyMessageDispatcher {
       status.messagesReceived = (status.messagesReceived ?? 0) + 1;
       status.lastMessageAt = new Date().toISOString();
       signal?.throwIfAborted();
+      // 阶段一：在发起 steer RPC 之前就回复「正在加入」——此时还不能宣称已入队。
+      // 回执发送失败不能影响提交，这条消息的去向已经确定。
+      await Promise.resolve()
+        .then(() => send(t('已收到插话请求，正在加入当前任务队列。')))
+        .catch((error) => {
+          logger.warn?.('[dsh-im] failed to send the steer request notice:', error?.message ?? error);
+        });
       let accepted = null;
-      const submitted = await steerMessage(text, harness, state, key, {
-        signal,
-        control,
-        enhancement,
-        pendingInteraction: pendingInteraction(),
-        onAccepted: (info) => { if (info && typeof info === 'object') accepted = info; },
-      });
-      if (!submitted) return queue(true);
-      // Submission is final even if its receipt fails.
-      await send(t('已收到插话，已加入当前任务，将在下一步执行。'));
+      let submitted;
+      try {
+        submitted = await steerMessage(text, harness, state, key, {
+          signal,
+          control,
+          enhancement,
+          pendingInteraction: pendingInteraction(),
+          onAccepted: (info) => { if (info && typeof info === 'object') accepted = info; },
+        });
+      } catch (error) {
+        // 用户中断 / 已停止：沿用既有「不追发失败文案」的语义，只清掉表情。
+        if (signal?.aborted || error?.code === 'turn-stopped') {
+          reaction?.clear?.();
+          throw error;
+        }
+        // 确定性失败（RPC 抛错、会话归档/不存在等）：文字已提前发出，这里补发
+        // 失败原因，并把表情置为失败态——绝不留一个假的「排队中」。
+        const failure = setLastMessageFailure(status, error);
+        logger.error?.('[dsh-im] failed to submit a steer:', messageFailureDiagnostic(error, failure));
+        await Promise.resolve()
+          .then(() => send(t('插话加入任务队列失败：{reason}。', {
+            reason: steerFailureReason(failure),
+          })))
+          .catch(() => undefined);
+        reaction?.error?.();
+        onFailure?.(error);
+        // 不重新入队：提交结果不确定时重发会重复执行一次任务。
+        return {};
+      }
+      if (!submitted) {
+        // 阶段二·失败：明确未被接受（任务已结束、没有可插话的活动回合）。
+        // 回落排队回执保持不变，补一条说明，并把消息置回排队态（👀）。
+        reaction?.start?.();
+        await Promise.resolve()
+          .then(() => send(t('插话未能加入当前任务队列，已改为排队。')))
+          .catch(() => undefined);
+        return queue(true);
+      }
+      // 阶段二：确认进入 inbox next-step 之后才挂「排队中」。
+      reaction?.start?.();
       // The receipt is only fully settled once the running turn consumes this
       // submission, so hand its identity (rpcId) to the channel. A channel that
       // cannot observe events (or a Harness that never reports rpcId) keeps the

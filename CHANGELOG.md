@@ -20,6 +20,27 @@ This file records the notable changes in each dsh-im release. Its format follows
   `steer-receipt-expired` 日志，避免永久挂着一个「排队中」的表情。
 - 新增 `src/channels/shared/steer-receipts.mjs`（登记表 + 事件判定 + 定时清理 + 重连补扫），中/英/俄三套文案。
 
+### Changed / 变更（三段时序与排队卡插话回执）
+
+- **插话回执改为严格三段时序**：① 发起 steer RPC **之前**先回复原消息「已收到插话请求，正在加入
+  当前任务队列。」（此时不再宣称「已加入」）；② RPC 返回接受、确认进入 inbox next-step **之后**
+  才给原消息挂 👀（飞书 OnIt / 其它渠道 👀）；③ 观察到 rpcId 匹配的 `user/message` 才把 👀 换成
+  完成态。接受本身不再发第二条文字（原「已收到插话，已加入当前任务，将在下一步执行。」文案移除）。
+- **失败分支补发说明**：RPC 未接受 → 保留既有排队回执并补一条「插话未能加入当前任务队列，已改为
+  排队。」，消息进入排队态（👀）；RPC 抛错 / 会话已归档或不存在 → 补一条「插话加入任务队列失败：
+  <可读原因>。」并置失败表情（不留 👀、不重新入队）；用户 /stop 打断提交本身仍只清表情不追发文案。
+  回合停止/失败且未消费时的「插话已保留」说明、30 分钟清理、同回合去重均不变。
+- **排队卡「插入当前任务」也登记回执**：飞书 `#handleQueueCardPress` 与共用桥 `#handleQueuedMessagePress`
+  的 `steer:` 都传 `onSteerAccepted`，用排队消息自己的 id 登记，消费时才切完成（用户此前看到的
+  「回合完成才有表情」正是队列链在前一回合结束时顺带 DONE）。用户可见反馈沿用排队卡：接受后卡片
+  变「已插话发送」，未接受时保持既有「任务已结束，本条会按排队顺序开始执行。」。
+- **一条消息只有一个表情结算者**：队列链（飞书 `#enqueueMessage` 的 DONE、共用桥 `#enqueueMessage`
+  skip 分支的 `clear()`）与共用桥 `accept()` 的收尾都先查 `SteerReceiptTracker.isTracked(messageId)`，
+  被回执表接管时跳过；回执表先结算时句柄已终态，晚到的结算为 no-op。
+- **表情延迟启动**：`status-reaction.mjs` 新增 `deferStart` + `start()`（幂等、终态后 no-op）。只有
+  「模式 = 插话」的消息使用延迟句柄；排队模式、命令、审批、提问作答、批量输入、附件、引用消息以及
+  Matrix 同发送者 lane、合并窗口、卡片按钮路径都在各自入口 `start()`，保持「到达即 👀」不变。
+
 ### Fixed / 修复
 
 - **插话回执的结算竞态**：接受成功的 RPC 响应与「被消费」的 `user/message` mux 事件走两条通道、
@@ -43,11 +64,15 @@ This file records the notable changes in each dsh-im release. Its format follows
 
 ### Tests / 测试
 
-- 新增 `test/channels/shared/steer-receipts.test.mjs`（21 条）与 `test/channels/feishu/steer-receipts.test.mjs`
-  （4 条）：接收文案、提交瞬间不完成、rpcId 匹配转完成、abort/error 说明与表情保持、后续消费转完成、
+- 新增 `test/channels/shared/steer-receipts.test.mjs`（25 条）与 `test/channels/feishu/steer-receipts.test.mjs`
+  （7 条）：提交前文字早于 RPC 且接受前无表情、接受后才有 👀、未接受回落说明仍排队、抛错补发原因并置
+  失败表情；接收文案、提交瞬间不完成、rpcId 匹配转完成、abort/error 说明与表情保持、后续消费转完成、
   同回合去重、30 分钟清理、重连补扫、队列回落路径不变、无事件流/无 rpcId 时退回旧行为、显式 `/steer`
   一致、中英俄文案；**结算竞态**（消费事件早于登记 → 登记后补扫立即切完成、迟到事件不重复结算、
   不误发停止说明）、同会话连续插话只合并成最多两次历史读取、历史读取失败只 warn。
+- 扩展 `test/channels/feishu/queue-card.test.mjs` 与 `test/channels/telegram/queue-card.test.mjs` 各 2 条：
+  排队卡「插入当前任务」登记回执后表情只由消费结算，队列链跳过该消息时不清/不结算；两种到达顺序
+  （回执表先、队列链先）都只结算一次。
 - 更新 `test/channels/shared/busy-message-bridges.test.mjs` 中自动插话接收文案断言（13 渠道共用路径）。
 - 全量 `npm run check`（build + test + verify-package）通过，见本次交付说明。
 
@@ -76,7 +101,18 @@ This file records the notable changes in each dsh-im release. Its format follows
   messages, `user/message` only); reads are merged per session (one in flight plus at most one follow-up pass),
   a failed read only warns, and settlement stays idempotent (a late duplicate event never settles twice and
   never sends a stopped-turn notice). Reconnect `resume()` shares the same implementation.
-- The automatic-steer receipt copy changed to the wording above; explicit `/steer` keeps its existing reply.
+- **Strict three-stage timing**: the original message is answered with "Instruction request received; it is
+  being added to the current task." *before* the steer RPC, the 👀 (OnIt on Feishu) is attached only after the
+  submission is accepted, and it becomes the done mark only when the running turn consumes it. Acceptance sends
+  no second text. A rejected submission replies "The instruction could not join the current task; it has been
+  queued instead." and stays queued; a thrown submission replies "The instruction could not be added to the task
+  queue: <reason>." with an error mark and is never re-queued.
+- The queued-message card's "steer into the current task" button now registers a receipt too: its mark settles on
+  consumption instead of at the previous turn's end. One message has exactly one reaction settler — the queue
+  chain and `accept()` check `SteerReceiptTracker.isTracked(messageId)` and stand down.
+- `status-reaction.mjs` gained `deferStart` + `start()`; only steer-mode candidates defer, every other path
+  (queue mode, commands, approvals, question answers, batch input, attachments, quotes, Matrix same-sender lane,
+  coalescing window, card presses) keeps the arrival mark.
   DingTalk, QQ, WeCom, WeCom App and Weixin keep their previous "accepted means done" reaction behavior.
 
 ## [5.8.53] - 2026-12-04

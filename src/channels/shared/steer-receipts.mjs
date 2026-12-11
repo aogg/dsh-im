@@ -94,6 +94,17 @@ export class SteerReceiptTracker {
     return this.#entries.size;
   }
 
+  /**
+   * Whether this message already has a receipt waiting for consumption. The
+   * queue chain asks before clearing or finishing a queued message's reaction:
+   * a message whose "插入当前任务" press was accepted settles through its
+   * receipt (on consumption), never through the queue lane that now skips it.
+   */
+  isTracked(messageId) {
+    if (typeof messageId !== 'string' || !messageId) return false;
+    return this.#byMessageId.has(messageId);
+  }
+
   #warn(message, error) {
     if (error === undefined) this.#logger.warn?.(`[dsh-im:${this.#label}] ${message}`);
     else this.#logger.warn?.(`[dsh-im:${this.#label}] ${message}`, error?.message ?? error);
