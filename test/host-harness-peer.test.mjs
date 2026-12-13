@@ -36,6 +36,7 @@ function fixture() {
         accept(request);
         switch (`${request.namespace}/${request.method}`) {
           case 'session/create': return { sessionId: 'session' };
+          case 'models/catalog': return { groups: [], failures: [] };
           case 'session/modelCatalog': return { groups: [], failures: [] };
           case 'commands/execute': return { result: { kind: 'success' } };
           default: throw new Error(`Unexpected endpoint ${request.namespace}/${request.method}`);

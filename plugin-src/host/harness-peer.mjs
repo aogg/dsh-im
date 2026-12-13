@@ -1,8 +1,12 @@
+import { rootScope } from './root-scope.mjs';
+
 const peers = new WeakMap();
 
 /** One caller identity shared by the Host's session and command gateways. */
 export function harnessPeer(ctx) {
-  const scope = ctx?.root ?? ctx;
+  // rootScope：cordis 4.2（DSH 0.3）起根挂在 Symbol.for('cordis.root')，
+  // 直接读 ctx.root 会抛 without-inject。
+  const scope = rootScope(ctx);
   const cached = peers.get(scope);
   if (cached) return cached;
   const connection = ctx?.connection;

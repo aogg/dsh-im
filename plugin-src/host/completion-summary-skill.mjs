@@ -207,7 +207,7 @@ export function recordBreadcrumbFields(breadcrumbPath, patch, { logger } = {}) {
 // （inject 回调兜底）、'timer-retry'（定时兜底重试）。注册成功后异步补查
 // skills.list()，把 listContainsSelf 与 listNames（前 30 个技能名）回写进同一
 // 文件（保留其余字段，仅更新 at 与这两个观测字段）。usedRoot 标记本次注册用的
-// 注册表是否取自 ctx.root（由调用方判定并传入）。
+// 注册表是否取自根上下文（由调用方经 rootScope 解析并传入）。
 // 5.8.33 起同一文件还带 skillFile 字段（written/unchanged/failed，用户技能根文件
 // 交付的结果，由 recordBreadcrumbFields 合并写入）；两处写都做「读盘合并」，
 // 谁也不会冲掉谁的字段。
@@ -316,8 +316,8 @@ function createBreadcrumbWriter(breadcrumbPath) {
  * @param options.phase - 可选面包屑 phase 标记：'apply-direct'（apply 顶层
  *   直连，默认）、'inject-deferred'（inject 回调兜底）、'timer-retry'（定时重试）。
  * @param options.registry - 可选 skills 服务对象（由调用方选定，例如优先取
- *   ctx.root 的注册表）；不传则沿用 ctx.reflect.get('skills')。
- * @param options.usedRoot - 面包屑字段：registry 是否取自 ctx.root 的注册表。
+ *   根上下文的注册表，见 index.mjs 的 rootScope 解析）；不传则沿用 ctx.reflect.get('skills')。
+ * @param options.usedRoot - 面包屑字段：registry 是否取自根上下文的注册表。
  *   由调用方判定并传入（root 与 ctx 相同时调用方记 false）；缺省 false。
  * @returns `{ ok, registered, dispose, usedRoot }`：dispose 为清理函数（服务缺失或注册
  *   失败时为 null），调用方在卸载时执行一次即可。
@@ -331,8 +331,9 @@ export function installCompletionSummarySkill(ctx, {
 } = {}) {
   const log = logger ?? console;
   const breadcrumb = createBreadcrumbWriter(breadcrumbPath);
-  // 注册表来源：调用方显式传 registry 时用它（调用方可能取的是 ctx.root 的
-  // 注册表，见 index.mjs 的 usedRoot 判定），否则退回 ctx 自己的反射层。
+  // 注册表来源：调用方显式传 registry 时用它（调用方可能取的是根上下文的
+  // 注册表，见 index.mjs 的 rootScope 解析与 usedRoot 判定），否则退回 ctx
+  // 自己的反射层。
   const skills = registry ?? ctx?.reflect?.get?.('skills');
   const registryFromRoot = usedRoot === true;
   if (typeof skills?.register !== 'function') {

@@ -84,8 +84,13 @@ function catalogFixture() {
   const fake = fakeContext({
     stream() { assert.fail('model lists do not need streams'); },
     invoke(request) {
-      assert.equal(`${request.namespace}/${request.method}`, 'session/modelCatalog');
+      // DSH 0.3 起模型目录挂在 models.catalog（0.2.2 仍是 session.modelCatalog），
+      // 适配后的读取优先新命名空间；两种拼法都接受同一份目录数据。
       assert.deepEqual(request.args, {});
+      assert.ok(
+        ['models/catalog', 'session/modelCatalog'].includes(`${request.namespace}/${request.method}`),
+        `unexpected catalog endpoint ${request.namespace}/${request.method}`,
+      );
       reads.push(request);
       return read();
     },
@@ -178,6 +183,31 @@ test('failed and malformed catalog reads are retried; valid empty catalogs are c
   assert.deepEqual(await client.listModels(), { groups: [], failures: [] });
   await client.listModels();
   assert.equal(f.reads.length, 3);
+});
+
+test('model catalog falls back to the legacy session.modelCatalog on DSH 0.2 hosts', async (t) => {
+  // DSH < 0.3 没有 models 命名空间：首次探测 models/catalog 失败后，回退
+  // session.modelCatalog 并固定旧命名空间（TTL 过期后的重读也直达旧拼法，
+  // 不再重复探测新命名空间）。
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  const reads = [];
+  const catalog = { groups: [], failures: [] };
+  const { ctx } = fakeContext({
+    stream() { assert.fail('model lists do not need streams'); },
+    async invoke(request) {
+      const endpoint = `${request.namespace}/${request.method}`;
+      if (endpoint === 'models/catalog') throw new Error('unknown remote models/catalog');
+      assert.equal(endpoint, 'session/modelCatalog');
+      reads.push(endpoint);
+      return catalog;
+    },
+  });
+  const harness = new HarnessClient({ ...harnessConnection(ctx), workspace: '/workspace', autostart: false });
+  assert.deepEqual(await harness.listModels(), catalog);
+  t.mock.timers.tick(31_000);
+  assert.deepEqual(await harness.listModels(), catalog);
+  assert.deepEqual(reads, ['session/modelCatalog', 'session/modelCatalog'],
+    'the fallback pins the legacy namespace after one probe');
 });
 
 test('catalog cancellation affects only the caller; disposal aborts shared reads', async () => {
@@ -369,7 +399,7 @@ test('modern adapter maps the narrow legacy API without changing HarnessClient',
           }],
         };
       }
-      if (endpoint === 'session/modelCatalog') return catalog;
+      if (endpoint === 'models/catalog' || endpoint === 'session/modelCatalog') return catalog;
       if (endpoint === 'session/page') {
         pageCalls += 1;
         return {

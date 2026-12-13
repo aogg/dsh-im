@@ -4,6 +4,7 @@ import {
   textFromHarnessContent,
 } from '../../src/channels/shared/harness-client.mjs';
 import { deliverSessionSyncMirror } from '../../src/channels/shared/session-sync-registry.mjs';
+import { rootScope } from './root-scope.mjs';
 
 const DSH_USER_PREFIX = '[来自 DSH]\n';
 const DSH_ASSISTANT_PREFIX = '[DSH 助手]\n\n';
@@ -207,7 +208,8 @@ export function createSessionSyncCoordinator({ deliveryService, logger = console
 
 export function installSessionSyncCoordinator(ctx, deliveryService, {
   logger = console,
-  inputScope = ctx?.root ?? ctx,
+  // 根上下文事件入口（rootScope 兼容 cordis 4.1/4.2 两种根挂法）。
+  inputScope = rootScope(ctx),
 } = {}) {
   if (typeof ctx?.on !== 'function') {
     throw new TypeError('Session sync requires Host session events');

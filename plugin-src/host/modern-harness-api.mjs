@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { activeHarnessInteractionOwner, clearModelCatalogCache, hasActiveHarnessInteractionOwner, harnessToolCallFromEvent, HarnessInteractionError, invalidateModelCatalogCache } from '../../src/channels/shared/harness-client.mjs';
 import { extractConnectionEvidence } from '../../src/channels/shared/connection-error.mjs';
 import { harnessPeer } from './harness-peer.mjs';
+import { rootScope } from './root-scope.mjs';
 import { sameWorkspacePath } from '../../src/channels/shared/default-workspace.mjs';
 
 const modernApis = new WeakMap();
@@ -208,6 +209,12 @@ class ModernHarnessApi {
   #peer;
   #deliveryService;
   #scope;
+  // 模型目录的远端命名空间（探测一次后固定）：
+  //   'models'  — DSH 0.3 起挂在 models.catalog（upgrade-guide v0.2.3-alpha.3
+  //               models-remote：session.modelCatalog 移入 models 命名空间）；
+  //   'session' — DSH 0.2.2 及更早仍只有 session.modelCatalog。
+  // undefined 表示尚未探测。
+  #catalogNamespace;
   #mux = new Set();
   #pendingQuestions = new Map();
   #pendingApprovals = new Map();
@@ -490,8 +497,40 @@ class ModernHarnessApi {
     if (previous === undefined || cursor > previous) this.#sessionCursors.set(sessionId, cursor);
   }
 
-  #modelCatalog(signal) {
-    return this.#invoke('session', 'modelCatalog', {}, signal);
+  /**
+   * 读模型目录，双版本兼容（DSH 0.2.2 / 0.3.0）。
+   *
+   * 0.3 把目录从 session.modelCatalog 挪到 models.catalog（upgrade-guide
+   * v0.3 前最后一个变动点 models-remote）。这里首次调用先试新命名空间，失败
+   * （旧宿主没有 models 远端）再回退旧的 session.modelCatalog，并把探测结果
+   * 记进 #catalogNamespace，后续调用直达，不重复试错。两条路都失败时抛回退
+   * 调用的错误（旧命名空间的错误对老宿主更有诊断价值）；回退是结构性的
+   * （宿主版本决定命名空间，不是瞬时故障），所以记 warn 一次。
+   */
+  async #modelCatalog(signal) {
+    if (this.#catalogNamespace !== undefined) {
+      return this.#invoke(
+        this.#catalogNamespace,
+        this.#catalogNamespace === 'models' ? 'catalog' : 'modelCatalog',
+        {},
+        signal,
+      );
+    }
+    try {
+      const catalog = await this.#invoke('models', 'catalog', {}, signal);
+      this.#catalogNamespace = 'models';
+      return catalog;
+    } catch (modelsNamespaceError) {
+      if (signal?.aborted) throw modelsNamespaceError;
+      const catalog = await this.#invoke('session', 'modelCatalog', {}, signal);
+      this.#catalogNamespace = 'session';
+      console.warn(
+        '[dsh-im] the Host has no models.catalog remote (DSH < 0.3); '
+        + 'sticking to the legacy session.modelCatalog',
+        modelsNamespaceError?.message ?? modelsNamespaceError,
+      );
+      return catalog;
+    }
   }
 
   async #sessionPermissions(sessionId, signal) {
@@ -1063,7 +1102,10 @@ class ModernHarnessApi {
 
 /** Create one modern compatibility API per Cordis Host root. */
 export function modernHarnessApi(ctx, { deliveryService } = {}) {
-  const scope = ctx?.root ?? ctx;
+  // rootScope：cordis 4.2（DSH 0.3）起根挂在 Symbol.for('cordis.root')，
+  // 直接读 ctx.root 会抛 without-inject（升级指南
+  // v0.2.2-rc.2/cordis-root-and-intercept-metadata）。
+  const scope = rootScope(ctx);
   if (!scope || !['object', 'function'].includes(typeof scope)) {
     throw new TypeError('dsh-im requires a Cordis Host context');
   }

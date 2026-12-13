@@ -15,6 +15,7 @@ import {
 } from '../../src/channels/shared/notification-actions.mjs';
 import { normalizeBindingPath } from '../../src/channels/shared/workspace-binding.mjs';
 import { createNotificationQueue, notificationQueueOptions } from './notification-queue.mjs';
+import { rootScope } from './root-scope.mjs';
 import {
   DEFAULT_NOTIFICATION_RESOLVE_TIMEOUT_MS,
   runNotificationProviders,
@@ -2230,7 +2231,8 @@ export function createWorkspaceNotifier({
 
 export function installWorkspaceNotifier(ctx, deliveryService, {
   logger = console,
-  inputScope = ctx?.root ?? ctx,
+  // 根上下文事件入口（rootScope 兼容 cordis 4.1/4.2 两种根挂法）。
+  inputScope = rootScope(ctx),
   workspaceEntries = null,
   queue = null,
   notificationLimits = null,

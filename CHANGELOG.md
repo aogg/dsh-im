@@ -4,6 +4,31 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.55] - 2026-12-13
+
+### Changed / 变更（DSH 0.3 兼容）
+
+- **DSH 0.3.0-rc.1 兼容**（对应升级指南 `v0.2.2-rc.2/cordis-root-and-intercept-metadata`）：
+  Cordis 4.2（DSH 0.3）把根上下文从 `ctx.root` 挪到 `Symbol.for('cordis.root')`，直接读
+  `ctx.root` 会抛 `cannot get property "root" without inject`，插件在 0.3 下激活即失败。
+  新增 `plugin-src/host/root-scope.mjs` 的 `rootScope(ctx)`（移植上游
+  @xmanrui/dsh-im 5.14.0 的同名适配），并把全部根上下文读取改为它：
+  `index.mjs`（通知器/会话同步 inputScope、完成总结技能注册表）、`harness-connection.mjs`、
+  `harness-peer.mjs`、`modern-harness-api.mjs`、`workspace-notifier.mjs`、
+  `session-sync-coordinator.mjs`。DSH 0.2.2 行为不变（符号缺失时仍回退 `ctx.root`/自身）。
+- **模型目录远端双命名空间**（对应 `v0.2.3-alpha.3/models-remote`）：DSH 0.3 把模型目录从
+  `session.modelCatalog` 挪到 `models.catalog`。首次调用先试新命名空间，失败回退旧拼法并
+  固定（每宿主只探测一次），设置页模型列表与机器人模型选择在 0.2.2 与 0.3.0 上都能读取。
+- **元数据与预检**（对应 0.2.2-rc.5 / 0.3.0-rc.1 的 `@deepseek-ai/dsh-app-boot`
+  `evaluatePluginCompatibility`）：新增 `engines.dsh: ">=0.2.0-rc.2"`（0.3 起预检由
+  `engines.dsh` 单独决定，缺失时回退 peers，两代运行时规则一致）；`dsh.compatibility`
+  补记 `0.2.2-rc.5` 与 `0.3.0-rc.1`（该字段两代预检都不读，仅作声明）。
+- **client 依赖声明对齐**（对应 `v0.2.3-alpha.2/client-packages-dynamic-plugins`）：
+  `dsh.client.inject` 移除不存在的 `@deepseek-ai/dsh-client-runtime` 与已改为
+  `immediately` 动态包的 `@deepseek-ai/dsh-client-ui-slots`，补上
+  `@deepseek-ai/dsh-client-ui-renderer` 与 `@deepseek-ai/dsh-client-ui-workspace`
+  （与上游 5.14.0 一致；未知包名在新旧宿主上都会被静默跳过，此处只影响加载顺序声明）。
+
 ## [5.8.54] - 2026-12-11
 
 ### Added / 新增

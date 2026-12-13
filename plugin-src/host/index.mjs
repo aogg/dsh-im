@@ -6,6 +6,7 @@ import {
   lazyChannelApply,
   lazyChannelDirectory,
 } from './channel-lazy-load.mjs';
+import { rootScope } from './root-scope.mjs';
 import { probeChannelStartup } from './channels/shared/channel-startup-probe.mjs';
 import { installOutboundArtifactTool } from '../../src/channels/shared/semantic/artifact.mjs';
 import { installHostLanguage } from './host-language.mjs';
@@ -338,15 +339,17 @@ export function createImHostPlugin(internals = {}) {
       // 而 list() 只合并「全局层 + 读者自己的 scope 链」。5.8.31 的面包屑证明
       // registered:true 但 listContainsSelf:false，剩下的两种可能正好对应这两点：
       // ①注册进了非全局层；②list() 的实例不是全局视图。这里先把注册固定到
-      // ctx.root 的注册表上（scope 未定义 → 全局层），并用面包屑的 usedRoot /
+      // 根上下文（rootScope，见 root-scope.mjs：cordis 4.2 / DSH 0.3 起根挂在
+      // Symbol.for('cordis.root')，直接读 ctx.root 会抛 without-inject）的
+      // 注册表上（scope 未定义 → 全局层），并用面包屑的 usedRoot /
       // listNames 做决定性观测。
       // usedRoot 判定口径：只有 root 存在、root !== ctx、且 root 的注册表真能
       // register 时记 true；root === ctx（或取不到根注册表）时退回 ctx 自己的
       // 反射层并记 false——此时「用根」与「用自己」是同一个对象，记 true 反而
       // 会误导排查。
       const resolveSkillRegistry = (skillCtx) => {
-        const skillRoot = skillCtx?.root;
-        const rootSkills = (skillRoot ?? skillCtx)?.reflect?.get?.('skills');
+        const skillRoot = rootScope(skillCtx);
+        const rootSkills = skillRoot?.reflect?.get?.('skills');
         if (skillRoot && skillRoot !== skillCtx && typeof rootSkills?.register === 'function') {
           return { registry: rootSkills, usedRoot: true };
         }
@@ -431,7 +434,8 @@ export function createImHostPlugin(internals = {}) {
           });
           const notifier = startWorkspaceNotifier(ctx, deliveryService, {
             logger: notificationLogger,
-            inputScope: ctx.root ?? ctx,
+            // 事件入口挂根上下文（rootScope 兼容 cordis 4.1/4.2 两种根挂法）。
+            inputScope: rootScope(ctx),
             queue: notificationQueue,
             // Phase 2 collection: the process-wide provider registry lives on
             // the delivery service; the optional config overrides the 400ms
@@ -686,7 +690,8 @@ export function createImHostPlugin(internals = {}) {
       try {
         startSessionSync(ctx, deliveryService, {
           logger,
-          inputScope: ctx.root ?? ctx,
+          // 与 workspace-notifier 同口径：事件入口挂根上下文（rootScope）。
+          inputScope: rootScope(ctx),
         });
         // The notification queue, the workspace notifier, the host lifecycle
         // and the startup notice are installed in apply() BEFORE the channels
