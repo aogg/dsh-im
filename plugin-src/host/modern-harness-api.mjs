@@ -503,9 +503,11 @@ class ModernHarnessApi {
    * 0.3 把目录从 session.modelCatalog 挪到 models.catalog（upgrade-guide
    * v0.3 前最后一个变动点 models-remote）。这里首次调用先试新命名空间，失败
    * （旧宿主没有 models 远端）再回退旧的 session.modelCatalog，并把探测结果
-   * 记进 #catalogNamespace，后续调用直达，不重复试错。两条路都失败时抛回退
-   * 调用的错误（旧命名空间的错误对老宿主更有诊断价值）；回退是结构性的
-   * （宿主版本决定命名空间，不是瞬时故障），所以记 warn 一次。
+   * 记进 #catalogNamespace，后续调用直达，不重复试错。失败不钉命名空间：
+   * 结构性差异（旧宿主缺 models 远端）与瞬时故障无法从错误形态可靠区分，
+   * 下次调用重走探测即可；回退也失败时抛回**首次探测**的错误——0.3 宿主上
+   * 那才是真实原因（session.modelCatalog 在 0.3 必然「unknown remote」，会
+   * 把瞬时故障的现场盖掉），0.2.2 宿主上它同样指向真正的差异点。
    */
   async #modelCatalog(signal) {
     if (this.#catalogNamespace !== undefined) {
@@ -522,14 +524,20 @@ class ModernHarnessApi {
       return catalog;
     } catch (modelsNamespaceError) {
       if (signal?.aborted) throw modelsNamespaceError;
-      const catalog = await this.#invoke('session', 'modelCatalog', {}, signal);
-      this.#catalogNamespace = 'session';
-      console.warn(
-        '[dsh-im] the Host has no models.catalog remote (DSH < 0.3); '
-        + 'sticking to the legacy session.modelCatalog',
-        modelsNamespaceError?.message ?? modelsNamespaceError,
-      );
-      return catalog;
+      try {
+        const catalog = await this.#invoke('session', 'modelCatalog', {}, signal);
+        // 回退成功才钉旧命名空间：这是「宿主确无 models 远端」的证据。
+        this.#catalogNamespace = 'session';
+        console.warn(
+          '[dsh-im] the Host has no models.catalog remote (DSH < 0.3); '
+          + 'sticking to the legacy session.modelCatalog',
+          modelsNamespaceError?.message ?? modelsNamespaceError,
+        );
+        return catalog;
+      } catch {
+        // 回退也失败：抛首次探测的错误（见上），且不钉命名空间，下次调用重走探测。
+        throw modelsNamespaceError;
+      }
     }
   }
 

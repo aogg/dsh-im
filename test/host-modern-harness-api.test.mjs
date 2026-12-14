@@ -175,6 +175,10 @@ test('fresh model reads bypass pending work and prevent late cache repopulation'
 test('failed and malformed catalog reads are retried; valid empty catalogs are cached', async () => {
   const f = catalogFixture();
   const client = f.client();
+  // 命名空间未钉住前的失败读会探测两条远端拼法（models/catalog + 回退
+  // session/modelCatalog），所以抛错读记 2 次网关调用；远端**应答**（哪怕
+  // 内容不合法）即钉住 models，之后每次读只有 1 次。合计 2 + 1 + 1 = 4，
+  // 最后一次 listModels 命中缓存不产生新读。
   f.read = () => { throw new Error('offline'); };
   await assert.rejects(client.listModels(), /offline/);
   f.read = () => ({ groups: null, failures: [] });
@@ -182,7 +186,7 @@ test('failed and malformed catalog reads are retried; valid empty catalogs are c
   f.read = () => ({ groups: [], failures: [] });
   assert.deepEqual(await client.listModels(), { groups: [], failures: [] });
   await client.listModels();
-  assert.equal(f.reads.length, 3);
+  assert.equal(f.reads.length, 4);
 });
 
 test('model catalog falls back to the legacy session.modelCatalog on DSH 0.2 hosts', async (t) => {
@@ -208,6 +212,35 @@ test('model catalog falls back to the legacy session.modelCatalog on DSH 0.2 hos
   assert.deepEqual(await harness.listModels(), catalog);
   assert.deepEqual(reads, ['session/modelCatalog', 'session/modelCatalog'],
     'the fallback pins the legacy namespace after one probe');
+});
+
+test('model catalog probe failure keeps the caller seeing the primary remote error', async (t) => {
+  // 两条远端都失败（0.3 宿主 models/catalog 瞬时故障 + 回退拼法不存在）时，
+  // 调用方看到的必须是 models/catalog 的原始错误，且命名空间保持未钉住，
+  // 下次调用重走探测。
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000 });
+  let modelsFails = true;
+  const endpoints = [];
+  const { ctx } = fakeContext({
+    stream() { assert.fail('model lists do not need streams'); },
+    async invoke(request) {
+      const endpoint = `${request.namespace}/${request.method}`;
+      endpoints.push(endpoint);
+      if (endpoint === 'models/catalog') {
+        if (modelsFails) throw new Error('models gateway offline');
+        return { groups: [], failures: [] };
+      }
+      throw new Error('unknown remote session/modelCatalog');
+    },
+  });
+  const harness = new HarnessClient({ ...harnessConnection(ctx), workspace: '/workspace', autostart: false });
+  await assert.rejects(harness.listModels(), /models gateway offline/);
+  modelsFails = false;
+  t.mock.timers.tick(31_000);
+  assert.deepEqual(await harness.listModels(), { groups: [], failures: [] });
+  assert.deepEqual(endpoints,
+    ['models/catalog', 'session/modelCatalog', 'models/catalog'],
+    'an unpinned namespace probes the modern remote again on the next read');
 });
 
 test('catalog cancellation affects only the caller; disposal aborts shared reads', async () => {

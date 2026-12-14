@@ -17,8 +17,10 @@ This file records the notable changes in each dsh-im release. Its format follows
   `harness-peer.mjs`、`modern-harness-api.mjs`、`workspace-notifier.mjs`、
   `session-sync-coordinator.mjs`。DSH 0.2.2 行为不变（符号缺失时仍回退 `ctx.root`/自身）。
 - **模型目录远端双命名空间**（对应 `v0.2.3-alpha.3/models-remote`）：DSH 0.3 把模型目录从
-  `session.modelCatalog` 挪到 `models.catalog`。首次调用先试新命名空间，失败回退旧拼法并
-  固定（每宿主只探测一次），设置页模型列表与机器人模型选择在 0.2.2 与 0.3.0 上都能读取。
+  `session.modelCatalog` 挪到 `models.catalog`。首次调用先试新命名空间，失败回退旧拼法；
+  回退成功才固定旧命名空间（此后每宿主只探测一次），回退也失败则不固定、抛**首次探测**的
+  错误（0.3 宿主上那才是真实原因），下次调用重走探测，设置页模型列表与机器人模型选择在
+  0.2.2 与 0.3.0 上都能读取。
 - **元数据与预检**（对应 0.2.2-rc.5 / 0.3.0-rc.1 的 `@deepseek-ai/dsh-app-boot`
   `evaluatePluginCompatibility`）：新增 `engines.dsh: ">=0.2.0-rc.2"`（0.3 起预检由
   `engines.dsh` 单独决定，缺失时回退 peers，两代运行时规则一致）；`dsh.compatibility`
