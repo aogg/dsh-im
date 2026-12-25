@@ -1,6 +1,6 @@
 {
   "name": "@xmanrui/dsh-im",
-  "version": "5.8.55",
+  "version": "5.8.56",
   "icon": "./assets/logo-plugin-message-link-gradient.webp",
   "description": "把微信、飞书、企微、钉钉、QQ、Telegram、WhatsApp、Slack、Discord、Matrix接入DSH。 Connect Telegram, WhatsApp, Slack, Discord, Matrix, WeChat, Feishu, WeCom, DingTalk, and QQ to DSH.",
   "keywords": [
@@ -93,6 +93,7 @@
     "compatibility": {
       "dsh": "0.2.2-rc.5",
       "dshReleases": {
+        "0.1.3-alpha.38": "compatible",
         "0.2.0-rc.2": "compatible",
         "0.2.1-rc.2": "compatible",
         "0.2.2-rc.5": "compatible",
@@ -110,7 +111,7 @@
   },
   "engines": {
     "node": ">=22.19",
-    "dsh": ">=0.2.0-rc.2"
+    "dsh": ">=0.1.3-alpha.38 <0.1.4 || >=0.2.0-rc.2"
   },
   "dependencies": {
     "@matrix-org/olm": "3.2.15",

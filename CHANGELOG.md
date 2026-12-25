@@ -4,6 +4,28 @@
 
 This file records the notable changes in each dsh-im release. Its format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and its versions follow [Semantic Versioning](https://semver.org/lang/zh-CN/).
 
+## [5.8.56] - 2026-12-25
+
+### Changed / 变更（dsh-rs 宿主兼容）
+
+- **dsh-rs（deepseek-harness-rs `0.1.3-alpha.38`）宿主兼容**：`engines.dsh` 由
+  `">=0.2.0-rc.2"` 扩为 `">=0.1.3-alpha.38 <0.1.4 || >=0.2.0-rc.2"`。dsh-rs 是 Rust 宿主的
+  独立版本线（`0.1.3-alpha.N`），其预检同样由 `engines.dsh` 单独决定；新范围的下界
+  `>=0.1.3-alpha.38 <0.1.4` 只放行 dsh-rs `0.1.3-alpha.38` 及其后续补丁构建，不会把 JS 宿主
+  的旧 `0.1.3-alpha.x`（v4.x 时代基线）与 `0.2.0-rc.1` 重新放行。JS 宿主 `0.2.0-rc.2`、
+  `0.2.1-rc.2`、`0.2.2-rc.5`、`0.3.0-rc.1` 的判定结果与旧范围完全一致（并集只增不减）。
+  新增 `test/host-manifest-compat.test.mjs`：在 includePrerelease（JS 宿主实测语义）与默认
+  SemVer 规则（Rust 宿主 semver crate 语义）下分别断言上述收放行为。
+- **`dsh.compatibility.dshReleases` 补记 `"0.1.3-alpha.38": "compatible"`**（该字段仅作声明，
+  两代宿主预检都不读取）。
+- **安装形态说明**：dsh-rs 官方安装器（`dsh plugin --profile <name> add
+  github:owner/repo#<commit>`）当前仅安装纯 Web 插件——要求 `dsh.client.platform=web` 且
+  `exports["./client"]` 存在；声明了 Node Host bundle 的插件只安装其 Web client，
+  Host 侧服务不在 Rust 宿主内执行。dsh-im 满足纯 Web client 要求（`lib/client.js`
+  自包含单文件 ≈1.93MiB，低于 2MiB 上限），可安装进 dsh-rs web profile 作为客户端面板；
+  渠道机器人等 Host 侧服务仍需 JS 宿主（`@deepseek-ai/dsh` 0.2.x / 0.3.x）承载。
+  `dsh.client.inject` 无需调整：未知注入包名在两代宿主上都会被静默跳过。
+
 ## [5.8.55] - 2026-12-13
 
 ### Changed / 变更（DSH 0.3 兼容）
