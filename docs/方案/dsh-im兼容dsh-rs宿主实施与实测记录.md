@@ -21,6 +21,7 @@
    仅接受 GitHub 源 + 完整 commit SHA；`remove` / `list` / `recover` 可用。`add` 会把依赖以
    `github:owner/repo#<sha>` 形态钉入 profile `package.json`，登记进 `plugins.json`
    （enabled），并更新 `.dsh-plugins-last-good.json`。
+   （2026-12-26 起二进制升级，`add` 另接受本地绝对目录与 `file:` 形态，见五。）
 4. **版本预检在 add 阶段未生效（实测）**：5.8.55（`engines.dsh: ">=0.2.0-rc.2"`）与
    5.8.56（`">=0.1.3-alpha.38 <0.1.4 || >=0.2.0-rc.2"`）在 dsh-rs 上 add 均 native 通过，
    未出现二进制中存在的 `Cannot approve DSH X: this application runs DSH Y. Use --dsh-version`
@@ -114,3 +115,52 @@ packfile 中断均复现；325MB 仓库经 HTTPS/SSH 镜像代理均无法完成
   `[auto] feat(dsh-im): [[dsh-rs 宿主兼容]] [[engines.dsh 双线范围]] 5.8.56 兼容
   deepseek-harness-rs 0.1.3-alpha.38`，已推送 `aogg/dsh-im` 的 `main` 与 `main-dsh`。
 - 本记录所在提交随后追加，仅文档，不影响已安装产物。
+
+## 五、2026-12-26 dsh-rs 升级：支持本地安装插件
+
+dsh-rs 二进制于 2026-12-26 19:15 更新（`--version` 输出仍为 `0.1.3-alpha.38`，版本线未动，
+属同版本号重构建）。`dsh plugin` 由「仅接受 GitHub 源 + 完整 commit SHA」升级为支持本地
+安装。以下结论全部来自新二进制的字符串核验与隔离 HOME 实测（dsh-im 5.8.56）。
+
+### 5.1 新安装命令形态（取自新二进制用法串与 `--help`）
+
+```
+usage: dsh plugin --profile <name> add github:owner/repo#<commit> | <absolute-dir> | file:<absolute-dir> | remove <package> | list | recover
+dsh plugin --profile <name> <pnpm-args...>
+```
+
+1. **`add <绝对目录>` 与 `add file:<绝对目录>` 为新增的本地安装形态**；相对路径被明确拒绝：
+   `dsh: 本地路径必须是绝对路径（如 /abs/path/to/plugin 或 file:/abs/path/to/plugin）`，exit 1。
+2. 帮助文案同步改为「把剩余参数原样转发给 profile 目录中的 pnpm」，与 JS 宿主的 pnpm
+   转发模型（见 `docs/方案/Issue-61-npm更新检查与手动更新方案.md`）对齐。
+
+### 5.2 实测记录（隔离 HOME，干净 `git archive` 导出副本作源）
+
+1. `dsh plugin --profile web add <绝对目录>` 与 `add file:<绝对目录>` 均 exit 0，输出与
+   GitHub 安装一致：`installed @xmanrui/dsh-im (pure Web client)` + Node Host bundle 提示。
+2. **落盘钉扎形态**：裸绝对目录钉为 `"@xmanrui/dsh-im": "<绝对路径>"`；`file:` 形态保留
+   前缀钉为 `"file:<绝对路径>"`。`plugins.json` enabled 条目与 `.dsh-plugins-last-good.json`
+   的更新方式不变；`plugin --profile web list` 以本地路径（而非 GitHub spec）显示插件源。
+3. **安装语义是复制快照**：`node_modules/@xmanrui/dsh-im` 为独立目录（与源文件 inode 不同），
+   源目录后续修改不会自动生效，需重新 `add`。
+4. **「只装纯 Web client」不变**：安装输出仍是 `only its Web client was installed`；
+   dsh-im 的运行依赖（如 `undici`）不进 profile `node_modules`；纯 Web 门槛负例
+   （缺 `dsh.client.platform=web` 与 `exports["./client"]`）复现原文案拒绝（exit 1）：
+   `dsh: this Rust runtime currently installs pure Web plugins only; … are required`。
+5. 组合核验：`--dump-config` 无错误行；隔离实例（`web --host 127.0.0.1 --port 23190`）
+   HTTP 200、启动日志零错误；`plugin --profile web remove <本地安装包>` exit 0
+   （pnpm 会在 `node_modules` 留下空的 scope 父目录，属 pnpm 常态）。
+6. **边界与失败形态**：源目录含**符号链接**时硬失败——
+   `dsh: 复制本地插件失败：profile path is not a regular file: <源目录内符号链接>`，exit 1
+   （本工作区首测失败即因 `.dsh/tmp/dsh-im-mybuild/node_modules` 这一历史符号链接，非
+   dsh-im 元数据问题）；源目录内普通 `node_modules` 会被**整树复制**进安装副本（膨胀但
+   可用）。故本地安装应使用干净源目录：fresh checkout、`git archive` 导出或无符号链接目录。
+
+### 5.3 对 dsh-im 的影响
+
+- 元数据与代码零改动：`engines.dsh` 双线范围、`dsh.compatibility` 声明、纯 Web client
+  形态在本地安装下全部原样适配。本节为宿主能力记录，不伴随 dsh-im 版本变更。
+- 实际价值：GitHub 直连不稳的环境（见三.2 传输说明）不再依赖 env 级
+  `url.<镜像>.insteadOf` 中转，本地 checkout 可直接
+  `dsh plugin --profile web add <绝对目录>`；本地迭代 dsh-im client 面板时也可用
+  本地目录安装快速验证（每次改动后重装）。Host 侧渠道服务仍由 JS 宿主承载的结论不变。
